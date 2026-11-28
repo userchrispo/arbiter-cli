@@ -430,12 +430,20 @@ fn build_coverage_ledger(
     for r in remotes {
         let same_script_lines = lines_by_script.get(r.source_path.as_str());
         let is_multi_handler = same_script_lines.map(|v| v.len() > 1).unwrap_or(false);
+        let first_handler_line = same_script_lines.and_then(|v| v.first().copied());
         let next_handler_line = same_script_lines.and_then(|v| {
             v.iter().copied().find(|&l| l > r.line)
         });
         let matches_span = |line: usize| -> bool {
             if !is_multi_handler {
                 return true;
+            }
+            // Script-level findings reported before the first handler (e.g. line 1 ARB-016/ARB-005)
+            // apply to the script's surfaces so `ledger --strict` never drops them.
+            if let Some(first) = first_handler_line {
+                if line < first {
+                    return true;
+                }
             }
             if line < r.line {
                 return false;
@@ -585,22 +593,38 @@ fn strip_comments_preserving_lines(source: &str) -> String {
 }
 
 fn extract_first_handler_client_params(src: &str) -> Vec<String> {
-    if let Some(pos) = src.find("function(") {
+    let params_slice = if let Some(pos) = src.find("function(") {
         let rest = &src[pos + "function(".len()..];
-        if let Some(end) = rest.find(')') {
-            return rest[..end]
-                .split(',')
-                .skip(1) // skip `player`
-                .filter_map(|p| {
-                    let name = p.split(':').next()?.trim();
-                    if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                        Some(name.to_string())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-        }
+        rest.find(')').map(|end| &rest[..end])
+    } else if let Some(pos) = src.find("function ") {
+        // Named methods such as Knit `function ShopService.Client:BuyItem(player, itemId, qty)`
+        let after_fn = &src[pos + "function ".len()..];
+        let first_line = after_fn.lines().next().unwrap_or(after_fn);
+        first_line.find('(').and_then(|open| {
+            let rest = &first_line[open + 1..];
+            rest.find(')').map(|end| &rest[..end])
+        })
+    } else {
+        None
+    };
+
+    if let Some(raw_params) = params_slice {
+        return raw_params
+            .split(',')
+            .skip(1) // skip `player` (or `self` if dot-called; client args follow)
+            .filter_map(|p| {
+                let name = p.split(':').next()?.trim();
+                if !name.is_empty()
+                    && name != "player"
+                    && name != "self"
+                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    Some(name.to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
     }
     Vec::new()
 }
@@ -627,7 +651,8 @@ fn extract_enclosing_handler_client_params(lines: &[&str], target_idx: usize) ->
             || line.contains(".Triggered")
             || line.contains(".MouseClick")
             || line.contains(".listen(")
-            || line.contains(".SetCallback(");
+            || line.contains(".SetCallback(")
+            || line.contains(".Client:");
         if is_handler {
             let slice = lines[i..=start].join("\n");
             let params = extract_first_handler_client_params(&slice);
@@ -877,18 +902,37 @@ fn check_economy_nan(
             .or_else(|| cparams.last())
             .cloned();
 
-        // Only flag if at least one client param actually reaches numeric/economy math in this handler
-        let param_used_in_math = target_param.as_deref().map(|p| {
+        // Track local aliases of client parameters (e.g. `local count = qty`) so
+        // aliased values reaching economy math are not missed.
+        let mut tainted_idents: Vec<String> = target_param.iter().cloned().collect();
+        for l in block_lines {
+            let trimmed = l.trim();
+            if let Some(rest) = trimmed.strip_prefix("local ") {
+                if let Some((lhs, rhs)) = rest.split_once('=') {
+                    let alias = lhs.split(':').next().unwrap_or("").trim();
+                    if !alias.is_empty()
+                        && alias.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        && tainted_idents.iter().any(|t| contains_ident(rhs, t))
+                        && !tainted_idents.iter().any(|t| t == alias)
+                    {
+                        tainted_idents.push(alias.to_string());
+                    }
+                }
+            }
+        }
+        let param_used_in_math = if tainted_idents.is_empty() {
+            true
+        } else {
             block_lines.iter().any(|l| {
                 let clean_l = strip_brackets(l);
-                contains_ident(&clean_l, p)
+                tainted_idents.iter().any(|p| contains_ident(&clean_l, p))
                     && (clean_l.contains('*')
                         || clean_l.contains("-=")
                         || clean_l.contains("+=")
                         || clean_l.contains('/')
                         || clean_l.contains("grant"))
             })
-        }).unwrap_or(true);
+        };
         if !param_used_in_math && is_handler_start_line(lines[block_start]) {
             continue;
         }
