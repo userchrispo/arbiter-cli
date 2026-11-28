@@ -5,16 +5,11 @@ use arbiter_taint::ScanReport;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum FuzzMode {
+    #[default]
     StudioClient,
     OpenCloudServer,
-}
-
-impl Default for FuzzMode {
-    fn default() -> Self {
-        FuzzMode::StudioClient
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

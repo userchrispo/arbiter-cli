@@ -183,18 +183,13 @@ pub struct RedTeamSummary {
     pub unproven: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RedTeamMode {
     Explore,
+    #[default]
     Attack,
     Collusion,
-}
-
-impl Default for RedTeamMode {
-    fn default() -> Self {
-        RedTeamMode::Attack
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
