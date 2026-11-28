@@ -109,6 +109,7 @@ dependencies = [
  "arbiter-adapters",
  "arbiter-dom",
  "arbiter-taint",
+ "full_moon",
  "serde",
  "serde_json",
 ]

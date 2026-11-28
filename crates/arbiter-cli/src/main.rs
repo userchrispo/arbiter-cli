@@ -1,8 +1,9 @@
 use arbiter_dom::{write_demo_vulnerable_rbxl, ProjectGraph};
-use arbiter_fuzzer::generate_fuzz_harness;
-use arbiter_patcher::{apply_patch, generate_patches};
+use arbiter_fuzzer::{generate_fuzz_harness_with_mode, FuzzMode};
+use arbiter_patcher::{apply_all_patches, generate_merged_patches, generate_patches};
 use arbiter_taint::{all_rules, scan_project, scan_project_with_diff, to_sarif_json, Confidence};
 use clap::{Parser, Subcommand, ValueEnum};
+use serde_json::json;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
@@ -23,6 +24,12 @@ enum OutputFormat {
     Human,
     Json,
     Sarif,
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum CliFuzzMode {
+    Studio,
+    OpenCloud,
 }
 
 #[derive(Subcommand)]
@@ -61,9 +68,18 @@ enum Commands {
     /// Generate a batched Roblox Studio / Open Cloud Luau fuzzer harness
     Fuzz {
         path: PathBuf,
+        /// Execution runtime: studio (LocalScript Playtest) or open-cloud (server-side)
+        #[arg(long, value_enum, default_value_t = CliFuzzMode::Studio)]
+        mode: CliFuzzMode,
         /// Optional output file for the generated Luau fuzzer harness
         #[arg(short, long)]
         out: Option<PathBuf>,
+    },
+    /// Run a single-pass combined scan + patch preview + fuzzer synthesis (JSON output)
+    Analyze {
+        path: PathBuf,
+        #[arg(long, value_enum, default_value_t = CliFuzzMode::Studio)]
+        mode: CliFuzzMode,
     },
     /// Run the JSON-RPC 2.0 MCP server over stdio for Cursor, Claude Code, and Devin
     Mcp,
@@ -222,41 +238,63 @@ fn main() -> ExitCode {
                 }
             };
             let report = scan_project(&graph);
-            let patches = generate_patches(&graph, &report);
 
             if apply {
-                for p in &patches {
-                    match apply_patch(p) {
-                        Ok(true) => eprintln!("Applied {} to {}", p.rule_id, p.roblox_path),
-                        Ok(false) => eprintln!(
-                            "Skipped {} ({}): binary .rbxl files are patched via Roblox Studio Plugin",
-                            p.rule_id, p.roblox_path
-                        ),
-                        Err(e) => {
-                            eprintln!("Failed to apply {}: {}", p.rule_id, e);
-                            return ExitCode::from(2);
+                match apply_all_patches(&graph, &report) {
+                    Ok(merged) => {
+                        for p in &merged {
+                            if p.disk_path.is_some() {
+                                eprintln!("Applied {} to {}", p.rule_id, p.roblox_path);
+                            } else {
+                                eprintln!(
+                                    "Skipped {} ({}): binary .rbxl files are patched via Roblox Studio Plugin",
+                                    p.rule_id, p.roblox_path
+                                );
+                            }
+                        }
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&merged).unwrap());
+                        } else if merged.is_empty() {
+                            println!("No auto-patchable findings.");
+                        } else {
+                            for p in &merged {
+                                println!(
+                                    "=== {} ({}) [AST verified: {}] ===",
+                                    p.rule_id, p.roblox_path, p.ast_verified
+                                );
+                                println!("{}", p.unified_diff);
+                            }
                         }
                     }
+                    Err(e) => {
+                        eprintln!("Failed to apply patches: {}", e);
+                        return ExitCode::from(2);
+                    }
                 }
-            }
-
-            if json {
-                println!("{}", serde_json::to_string_pretty(&patches).unwrap());
-            } else if patches.is_empty() {
-                println!("No auto-patchable findings.");
             } else {
-                for p in &patches {
-                    println!(
-                        "=== {} ({}) [AST verified: {}] ===",
-                        p.rule_id, p.roblox_path, p.ast_verified
-                    );
-                    println!("{}", p.unified_diff);
+                let patches = if json {
+                    generate_patches(&graph, &report)
+                } else {
+                    generate_merged_patches(&graph, &report)
+                };
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&patches).unwrap());
+                } else if patches.is_empty() {
+                    println!("No auto-patchable findings.");
+                } else {
+                    for p in &patches {
+                        println!(
+                            "=== {} ({}) [AST verified: {}] ===",
+                            p.rule_id, p.roblox_path, p.ast_verified
+                        );
+                        println!("{}", p.unified_diff);
+                    }
                 }
             }
             ExitCode::SUCCESS
         }
 
-        Commands::Fuzz { path, out } => {
+        Commands::Fuzz { path, mode, out } => {
             let graph = match ProjectGraph::load(&path) {
                 Ok(g) => g,
                 Err(e) => {
@@ -265,7 +303,11 @@ fn main() -> ExitCode {
                 }
             };
             let report = scan_project(&graph);
-            let plan = generate_fuzz_harness(&report);
+            let fuzz_mode = match mode {
+                CliFuzzMode::Studio => FuzzMode::StudioClient,
+                CliFuzzMode::OpenCloud => FuzzMode::OpenCloudServer,
+            };
+            let plan = generate_fuzz_harness_with_mode(&report, fuzz_mode);
 
             if let Some(out_path) = out {
                 if let Err(e) = fs::write(&out_path, &plan.harness_luau) {
@@ -281,6 +323,30 @@ fn main() -> ExitCode {
             } else {
                 print!("{}", plan.harness_luau);
             }
+            ExitCode::SUCCESS
+        }
+
+        Commands::Analyze { path, mode } => {
+            let graph = match ProjectGraph::load(&path) {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    return ExitCode::from(2);
+                }
+            };
+            let report = scan_project(&graph);
+            let patches = generate_patches(&graph, &report);
+            let fuzz_mode = match mode {
+                CliFuzzMode::Studio => FuzzMode::StudioClient,
+                CliFuzzMode::OpenCloud => FuzzMode::OpenCloudServer,
+            };
+            let fuzz = generate_fuzz_harness_with_mode(&report, fuzz_mode);
+            let combined = json!({
+                "report": report,
+                "patches": patches,
+                "fuzz": fuzz,
+            });
+            println!("{}", serde_json::to_string_pretty(&combined).unwrap());
             ExitCode::SUCCESS
         }
 

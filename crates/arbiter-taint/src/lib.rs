@@ -82,6 +82,8 @@ pub struct Finding {
     pub roblox_path: String,
     pub disk_path: Option<String>,
     pub line: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_param: Option<String>,
     pub code_excerpt: String,
     pub message: String,
     pub remediation: String,
@@ -452,41 +454,191 @@ fn build_coverage_ledger(
     }
 }
 
+/// Strip all Luau single-line (`--`) and multi-line (`--[=[...]=]`) comments while
+/// preserving string literals and exact 1:1 line numbers.
+fn strip_comments_preserving_lines(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+
+    fn match_long_bracket(b: &[u8], pos: usize) -> Option<(usize, usize)> {
+        if pos >= b.len() || b[pos] != b'[' {
+            return None;
+        }
+        let mut j = pos + 1;
+        while j < b.len() && b[j] == b'=' {
+            j += 1;
+        }
+        if j < b.len() && b[j] == b'[' {
+            Some((j - pos - 1, j + 1))
+        } else {
+            None
+        }
+    }
+
+    fn find_long_bracket_end(b: &[u8], start: usize, eqs: usize) -> usize {
+        let mut i = start;
+        while i < b.len() {
+            if b[i] == b']' {
+                let mut j = i + 1;
+                let mut count = 0;
+                while j < b.len() && b[j] == b'=' && count < eqs {
+                    j += 1;
+                    count += 1;
+                }
+                if count == eqs && j < b.len() && b[j] == b']' {
+                    return j + 1;
+                }
+            }
+            i += 1;
+        }
+        b.len()
+    }
+
+    while i < len {
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&source[start..i]);
+            continue;
+        }
+        if let Some((eqs, body_start)) = match_long_bracket(bytes, i) {
+            let end = find_long_bracket_end(bytes, body_start, eqs);
+            out.push_str(&source[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            if let Some((eqs, body_start)) = match_long_bracket(bytes, i + 2) {
+                let end = find_long_bracket_end(bytes, body_start, eqs);
+                for &ch in &bytes[i..end] {
+                    if ch == b'\n' {
+                        out.push('\n');
+                    }
+                }
+                i = end;
+            } else {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        let ch = source[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn extract_first_handler_client_params(src: &str) -> Vec<String> {
+    if let Some(pos) = src.find("function(") {
+        let rest = &src[pos + "function(".len()..];
+        if let Some(end) = rest.find(')') {
+            return rest[..end]
+                .split(',')
+                .skip(1) // skip `player`
+                .filter_map(|p| {
+                    let name = p.split(':').next()?.trim();
+                    if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        Some(name.to_string())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+fn extract_first_call_arg(line: &str, call_prefix: &str) -> Option<String> {
+    let pos = line.find(call_prefix)?;
+    let after = &line[pos + call_prefix.len()..];
+    let open = after.find('(')?;
+    let arg_part = &after[open + 1..];
+    let first = arg_part.split([',', ')']).next()?.trim();
+    if !first.is_empty() && first.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        Some(first.to_string())
+    } else {
+        None
+    }
+}
+
+fn contains_ident(code: &str, ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    let bytes = code.as_bytes();
+    let ib = ident.as_bytes();
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0;
+    while i + ib.len() <= bytes.len() {
+        if &bytes[i..i + ib.len()] == ib {
+            let before_ok = i == 0 || !is_id(bytes[i - 1]);
+            let after_ok = i + ib.len() == bytes.len() || !is_id(bytes[i + ib.len()]);
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn analyze_script(script: &ScriptUnit, graph: &ProjectGraph, findings: &mut Vec<Finding>) {
     let ast_verified = full_moon::parse(&script.source).is_ok();
-    let src = &script.source;
-    let lines: Vec<&str> = src.lines().collect();
+    let clean_source = strip_comments_preserving_lines(&script.source);
+    let mut clean_script = script.clone();
+    clean_script.source = clean_source;
+    let lines: Vec<&str> = clean_script.source.lines().collect();
 
     // ARB-005: Backdoors (checked in ALL scripts, especially Workspace free models)
-    check_backdoors(script, &lines, ast_verified, findings);
+    check_backdoors(&clean_script, &lines, ast_verified, findings);
 
     // ARB-010: Secrets leaked in ReplicatedStorage or Client scripts
-    if script.top_service.eq_ignore_ascii_case("ReplicatedStorage")
-        || script.exec_context == ExecContext::Client
+    if clean_script.top_service.eq_ignore_ascii_case("ReplicatedStorage")
+        || clean_script.exec_context == ExecContext::Client
     {
-        check_replicated_secrets(script, &lines, ast_verified, findings);
+        check_replicated_secrets(&clean_script, &lines, ast_verified, findings);
     }
 
     // Server & shared module checks
-    if script.exec_context != ExecContext::Client {
-        check_economy_nan(script, &lines, ast_verified, &graph.config.sanitizers, findings);
-        check_utf8_datastore(script, &lines, ast_verified, &graph.config.sanitizers, findings);
-        check_race_condition(script, &lines, ast_verified, findings);
-        check_missing_distance(script, &lines, ast_verified, findings);
-        check_process_receipt(script, &lines, ast_verified, findings);
-        check_invoke_client(script, &lines, ast_verified, findings);
-        check_teleport_data(script, &lines, ast_verified, findings);
-        check_network_owner(script, &lines, ast_verified, findings);
-        check_buffer_bounds(script, &lines, ast_verified, findings);
-        check_cframe_nan(script, &lines, ast_verified, findings);
-        check_shared_table_race(script, &lines, ast_verified, findings);
-        check_memory_store_race(script, &lines, ast_verified, findings);
-        check_datastore_pcall(script, &lines, ast_verified, findings);
-        check_workspace_server_script(script, &lines, ast_verified, findings);
+    if clean_script.exec_context != ExecContext::Client {
+        check_economy_nan(&clean_script, &lines, ast_verified, &graph.config.sanitizers, findings);
+        check_utf8_datastore(&clean_script, &lines, ast_verified, &graph.config.sanitizers, findings);
+        check_race_condition(&clean_script, &lines, ast_verified, findings);
+        check_missing_distance(&clean_script, &lines, ast_verified, findings);
+        check_process_receipt(&clean_script, &lines, ast_verified, findings);
+        check_invoke_client(&clean_script, &lines, ast_verified, findings);
+        check_teleport_data(&clean_script, &lines, ast_verified, findings);
+        check_network_owner(&clean_script, &lines, ast_verified, findings);
+        check_buffer_bounds(&clean_script, &lines, ast_verified, findings);
+        check_cframe_nan(&clean_script, &lines, ast_verified, findings);
+        check_shared_table_race(&clean_script, &lines, ast_verified, findings);
+        check_memory_store_race(&clean_script, &lines, ast_verified, findings);
+        check_datastore_pcall(&clean_script, &lines, ast_verified, findings);
+        check_workspace_server_script(&clean_script, &lines, ast_verified, findings);
         if !graph.server_authority {
-            check_humanoid_trust(script, &lines, ast_verified, findings);
+            check_humanoid_trust(&clean_script, &lines, ast_verified, findings);
         }
-        check_yield_hazard_toctou(script, &lines, ast_verified, findings);
+        check_yield_hazard_toctou(&clean_script, &lines, ast_verified, findings);
     }
 }
 
@@ -549,6 +701,40 @@ fn check_economy_nan(
     });
     let Some(idx) = sink_line else { return };
 
+    let cparams = extract_first_handler_client_params(src);
+    let strip_brackets = |s: &str| -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut depth = 0usize;
+        for ch in s.chars() {
+            match ch {
+                '[' => depth += 1,
+                ']' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => out.push(ch),
+                _ => {}
+            }
+        }
+        out
+    };
+    let sink_no_idx = strip_brackets(lines[idx]);
+    let target_param: Option<String> = cparams
+        .iter()
+        .find(|p| contains_ident(&sink_no_idx, p))
+        .or_else(|| {
+            cparams.iter().find(|p| {
+                lines.iter().any(|l| {
+                    let clean_l = strip_brackets(l);
+                    contains_ident(&clean_l, p)
+                        && (clean_l.contains('*')
+                            || clean_l.contains("-=")
+                            || clean_l.contains("+=")
+                            || clean_l.contains("<= 0")
+                            || clean_l.contains("< 1"))
+                })
+            })
+        })
+        .or_else(|| cparams.last())
+        .cloned();
+
     let mut mask = TaintMask::UNTRUSTED_TYPE
         | TaintMask::MAY_BE_NAN
         | TaintMask::MAY_BE_INF
@@ -558,12 +744,18 @@ fn check_economy_nan(
     if src.contains("typeof(") && src.contains("\"number\"") {
         mask.remove(TaintMask::UNTRUSTED_TYPE);
     }
-    if src.contains("~= qty")
+    let compact: String = src.chars().filter(|c| !c.is_whitespace()).collect();
+    let has_param_nan = target_param
+        .as_deref()
+        .map(|p| compact.contains(&format!("{p}~={p}")) || compact.contains(&format!("{p}=={p}")))
+        .unwrap_or(false);
+    if has_param_nan
+        || src.contains("~= qty")
         || src.contains("~= amount")
         || src.contains("~= count")
         || src.contains("math.isnan")
         || src.contains("math.isfinite")
-        || (src.contains("x ~= x"))
+        || src.contains("x ~= x")
     {
         mask.remove(TaintMask::MAY_BE_NAN);
     }
@@ -597,6 +789,7 @@ fn check_economy_nan(
             roblox_path: script.roblox_path.clone(),
             disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
             line: report_idx + 1,
+            target_param: target_param.clone(),
             code_excerpt: lines[report_idx].trim().to_string(),
             message: "Untrusted numeric argument reaches currency/inventory math without NaN (qty ~= qty) and typeof(qty) == \"number\" checks.".into(),
             remediation: "Guard with: if typeof(qty) ~= \"number\" or qty ~= qty or qty <= 0 or qty > 99 or math.floor(qty) ~= qty then return end".into(),
@@ -625,7 +818,23 @@ fn check_utf8_datastore(
     });
     let Some(idx) = has_ds_write else { return };
 
-    let handles_string = src.contains("\"string\"")
+    let cparams = extract_first_handler_client_params(src);
+    let target_param = cparams
+        .iter()
+        .rev()
+        .find(|p| {
+            let lp = p.to_ascii_lowercase();
+            contains_ident(lines[idx], p)
+                && lp != "qty"
+                && lp != "amount"
+                && lp != "count"
+                && lp != "coins"
+                && lp != "price"
+        })
+        .cloned();
+
+    let handles_string = target_param.is_some()
+        || src.contains("\"string\"")
         || src.to_ascii_lowercase().contains("name")
         || src.to_ascii_lowercase().contains("bio")
         || src.to_ascii_lowercase().contains("title");
@@ -641,6 +850,7 @@ fn check_utf8_datastore(
             disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
             line: idx + 1,
             code_excerpt: lines[idx].trim().to_string(),
+            target_param,
             message: "Client-controlled string reaches DataStore persistence without utf8.len() validation; invalid bytes force SetAsync to fail and can roll back traded items.".into(),
             remediation: "Validate strings before saving: if typeof(str) ~= \"string\" or not utf8.len(str) or #str > 24 then return end".into(),
             remaining_taint: mask_to_labels(TaintMask::INVALID_UTF8 | TaintMask::UNBOUNDED_LEN),
@@ -683,6 +893,7 @@ fn check_race_condition(
                 disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
                 line: idx + 1,
                 code_excerpt: lines[idx].trim().to_string(),
+            target_param: None,
                 message: "Trade/reward remote yields without a per-player atomic lock, allowing 20x concurrent bursts inside one Heartbeat to duplicate grants.".into(),
                 remediation: "Acquire a per-player lock before yielding and release it in a protected block after completion.".into(),
                 remaining_taint: vec!["UNSYNCHRONIZED_YIELD".into()],
@@ -721,6 +932,7 @@ fn check_missing_distance(
             disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
             line: idx + 1,
             code_excerpt: lines[idx].trim().to_string(),
+            target_param: None,
             message: "World pickup/chest remote grants rewards without verifying server-side HumanoidRootPart distance.".into(),
             remediation: "Compute (root.Position - target.Position).Magnitude <= MAX_INTERACT_STUDS on the server before granting rewards.".into(),
             remaining_taint: mask_to_labels(TaintMask::UNVERIFIED_DIST),
@@ -740,10 +952,17 @@ fn check_backdoors(
         if trimmed.starts_with("--") {
             continue;
         }
-        let suspicious_getfenv = trimmed.contains("getfenv(") || trimmed.contains("setfenv(");
-        let suspicious_loadstring = trimmed.contains("loadstring(");
-        let suspicious_byte_escape = trimmed.contains("\\114\\101\\113");
-        let suspicious_insert = trimmed.contains("InsertService:LoadAsset(") || trimmed.contains(":LoadAsset(");
+        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        let low = compact.to_ascii_lowercase();
+        let suspicious_getfenv = compact.contains("getfenv(")
+            || compact.contains("setfenv(")
+            || low.contains("[\"getfenv\"]")
+            || low.contains("['getfenv']");
+        let suspicious_loadstring = compact.contains("loadstring(");
+        let suspicious_byte_escape = trimmed.contains("\\114\\101\\113")
+            || low.contains("\\x72\\x65\\x71")
+            || compact.contains("string.char(114,101,113");
+        let suspicious_insert = compact.contains("InsertService:LoadAsset(") || compact.contains(":LoadAsset(");
         let suspicious_numeric_require = has_numeric_require(trimmed);
 
         if suspicious_getfenv
@@ -766,28 +985,36 @@ fn check_backdoors(
                 title: "Obfuscated backdoor or external asset loader".into(),
                 category: "Supply Chain".into(),
                 severity: Severity::Critical,
-            confidence: Confidence::HighStatic,
-            roblox_path: script.roblox_path.clone(),
+                confidence: Confidence::HighStatic,
+                roblox_path: script.roblox_path.clone(),
                 disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
                 line: idx + 1,
+                target_param: None,
                 code_excerpt: trimmed.to_string(),
                 message: reason.into(),
                 remediation: "Quarantine and remove the script or replace external numeric require() with a vendored ModuleScript.".into(),
                 remaining_taint: vec!["UNTRUSTED_CODE_EXEC".into()],
                 ast_verified,
             });
-            break;
         }
     }
 }
 
 fn has_numeric_require(line: &str) -> bool {
-    let Some(pos) = line.find("require(") else {
-        return false;
-    };
-    let rest = line[pos + "require(".len()..].trim_start();
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.len() >= 5
+    let mut rest = line;
+    while let Some(pos) = rest.find("require(") {
+        let after = rest[pos + "require(".len()..].trim_start();
+        let digits: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '_')
+            .filter(|c| c.is_ascii_digit())
+            .collect();
+        if digits.len() >= 5 {
+            return true;
+        }
+        rest = after;
+    }
+    false
 }
 
 fn check_process_receipt(
@@ -812,6 +1039,7 @@ fn check_process_receipt(
             disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
             line: idx + 1,
             code_excerpt: lines[idx].trim().to_string(),
+            target_param: None,
             message: "MarketplaceService.ProcessReceipt does not record or check receiptInfo.PurchaseId, allowing duplicate Developer Product grants across retries.".into(),
             remediation: "Persist receiptInfo.PurchaseId atomically via UpdateAsync before returning Enum.ProductPurchaseDecision.PurchaseGranted.".into(),
             remaining_taint: vec!["NON_IDEMPOTENT_RECEIPT".into()],
@@ -837,6 +1065,7 @@ fn check_invoke_client(
             disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
             line: idx + 1,
             code_excerpt: lines[idx].trim().to_string(),
+            target_param: None,
             message: "Calling InvokeClient from the server lets a modified client yield forever, leaking server threads or deadlocking game loops.".into(),
             remediation: "Replace server-to-client InvokeClient with asynchronous RemoteEvent:FireClient + server-side timeout tracking.".into(),
             remaining_taint: vec!["UNBOUNDED_CLIENT_YIELD".into()],
@@ -867,6 +1096,7 @@ fn check_teleport_data(
             disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
             line: idx + 1,
             code_excerpt: lines[idx].trim().to_string(),
+            target_param: None,
             message: "GetJoinData().TeleportData is transmitted through the client and can be forged; never trust it for items, currency, or permissions.".into(),
             remediation: "Store cross-place state in MemoryStoreService or DataStoreService keyed by player.UserId instead of TeleportData.".into(),
             remaining_taint: vec!["CLIENT_CONTROLLED_JOIN_DATA".into()],
@@ -886,7 +1116,17 @@ fn check_network_owner(
         return;
     }
     if let Some(idx) = lines.iter().position(|l| !l.trim().starts_with("--") && l.contains(":SetNetworkOwner(")) {
-        if !src.contains(".Magnitude") && !src.contains("Owner") {
+        // Strip the method name `SetNetworkOwner` so `"Owner"` inside the call doesn't make ARB-009 dead code!
+        let without_method = src.replace("SetNetworkOwner", "");
+        let low = without_method.to_ascii_lowercase();
+        let has_guard = low.contains(".magnitude")
+            || low.contains("distance")
+            || low.contains("ownerid")
+            || low.contains("getattribute(")
+            || low.contains("isdescendantof(")
+            || low.contains("owner ==")
+            || low.contains("owner ~=");
+        if !has_guard {
             findings.push(Finding {
                 rule_id: "ARB-009".into(),
                 title: "Unvalidated SetNetworkOwner authority transfer".into(),
@@ -897,6 +1137,7 @@ fn check_network_owner(
                 disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
                 line: idx + 1,
                 code_excerpt: lines[idx].trim().to_string(),
+            target_param: None,
                 message: "Transferring BasePart network ownership inside a remote handler without distance/ownership checks enables fling and teleport abuse.".into(),
                 remediation: "Verify player ownership and server-side distance before calling SetNetworkOwner, or keep physics under Server Authority.".into(),
                 remaining_taint: vec!["UNVERIFIED_OWNER".into()],
@@ -932,6 +1173,7 @@ fn check_replicated_secrets(
             roblox_path: script.roblox_path.clone(),
                 disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
                 line: idx + 1,
+                target_param: None,
                 code_excerpt: trimmed.to_string(),
                 message: "Credential or webhook URL is stored in client-replicated storage where any player can decompile and abuse it.".into(),
                 remediation: "Move secrets into ServerStorage or HttpService:GetSecret() in server-only scripts.".into(),
@@ -955,16 +1197,18 @@ fn check_buffer_bounds(
     }
     if let Some(idx) = lines.iter().position(|l| !l.trim().starts_with("--") && l.contains("buffer.read")) {
         if !src.contains("buffer.len(") {
+            let buf_param = extract_first_call_arg(lines[idx], "buffer.read");
             findings.push(Finding {
                 rule_id: "ARB-011".into(),
                 title: "Unvalidated binary buffer read on remote payload".into(),
                 category: "Networking".into(),
                 severity: Severity::High,
-            confidence: Confidence::HighStatic,
-            roblox_path: script.roblox_path.clone(),
+                confidence: Confidence::HighStatic,
+                roblox_path: script.roblox_path.clone(),
                 disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
                 line: idx + 1,
                 code_excerpt: lines[idx].trim().to_string(),
+                target_param: buf_param,
                 message: "Handler calls buffer.read* on a client payload without verifying typeof(buf) == \"buffer\" and buffer.len(buf), enabling OOB server errors.".into(),
                 remediation: "Validate typeof(buf) == \"buffer\" and buffer.len(buf) >= expectedBytes before reading.".into(),
                 remaining_taint: vec!["UNBOUNDED_BUFFER".into()],
@@ -999,6 +1243,7 @@ fn check_cframe_nan(
                 disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
                 line: idx + 1,
                 code_excerpt: lines[idx].trim().to_string(),
+            target_param: None,
                 message: "Client-supplied Vector3/CFrame is applied to server transforms without verifying all components are finite (non-NaN, non-Inf).".into(),
                 remediation: "Validate typeof(pos) == \"Vector3\" and pos == pos and math.abs(pos.X) < 1e4 before applying transforms.".into(),
                 remaining_taint: mask_to_labels(TaintMask::MAY_BE_NAN | TaintMask::MAY_BE_INF),
@@ -1035,6 +1280,7 @@ fn check_shared_table_race(
             disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
             line: idx + 1,
             code_excerpt: lines[idx].trim().to_string(),
+            target_param: None,
             message: "Desynchronized Parallel Luau code mutates SharedTable without SharedTable.update() or SharedTable.increment(), enabling OS-thread TOCTOU races.".into(),
             remediation: "Use SharedTable.update(tbl, key, function(current) ... end) or synchronize via task.synchronize() before mutating.".into(),
             remaining_taint: vec!["PARALLEL_TOCTOU".into()],
@@ -1070,6 +1316,7 @@ fn check_memory_store_race(
             disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
             line: idx + 1,
             code_excerpt: lines[idx].trim().to_string(),
+            target_param: None,
             message: "MemoryStoreService read-then-write (GetAsync + SetAsync) is not atomic across servers and can duplicate cross-server transfers.".into(),
             remediation: "Replace GetAsync + SetAsync with atomic MemoryStore:UpdateAsync() with a bounded TTL.".into(),
             remaining_taint: vec!["CROSS_SERVER_RACE".into()],
@@ -1088,11 +1335,18 @@ fn check_datastore_pcall(
     if !has_remote_entry(src) {
         return;
     }
+    let uses_datastore = src.contains("DataStoreService")
+        || src.contains("GetDataStore")
+        || src.contains("GetOrderedDataStore")
+        || src.contains("DataStore:SetAsync(");
+    if !uses_datastore {
+        return;
+    }
     if let Some(idx) = lines
         .iter()
-        .position(|l| !l.trim().starts_with("--") && l.contains("DataStore:SetAsync("))
+        .position(|l| !l.trim().starts_with("--") && l.contains(":SetAsync("))
     {
-        if !src.contains("pcall(") {
+        if !src.contains("pcall(") && !src.contains("xpcall(") {
             findings.push(Finding {
                 rule_id: "ARB-015".into(),
                 title: "Unguarded DataStore:SetAsync without pcall".into(),
@@ -1103,6 +1357,7 @@ fn check_datastore_pcall(
                 disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
                 line: idx + 1,
                 code_excerpt: lines[idx].trim().to_string(),
+            target_param: None,
                 message: "DataStore:SetAsync is called without pcall(), so throttles or invalid payloads throw unhandled errors and leave partial economy state.".into(),
                 remediation: "Wrap DataStore writes in pcall() with retry/backoff or use ProfileStore/UpdateAsync.".into(),
                 remaining_taint: vec!["UNHANDLED_DATASTORE_ERROR".into()],
@@ -1128,6 +1383,7 @@ fn check_workspace_server_script(
             roblox_path: script.roblox_path.clone(),
             disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
             line: 1,
+            target_param: None,
             code_excerpt: lines.first().copied().unwrap_or("").trim().to_string(),
             message: "Executable Server Script lives inside Workspace (a common hiding spot for free-model backdoors) instead of ServerScriptService.".into(),
             remediation: "Audit the script source and move legitimate server logic into ServerScriptService.".into(),
@@ -1162,6 +1418,7 @@ fn check_humanoid_trust(
             disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
             line: idx + 1,
             code_excerpt: lines[idx].trim().to_string(),
+            target_param: None,
             message: "Server checks Humanoid.WalkSpeed/JumpPower inside a remote handler; clients can spoof physics state locally without replicating changes.".into(),
             remediation: "Track authoritative player stats on the server instead of reading Humanoid properties.".into(),
             remaining_taint: vec!["CLIENT_OWNED_HUMANOID".into()],
@@ -1225,6 +1482,7 @@ fn check_yield_hazard_toctou(
             roblox_path: script.roblox_path.clone(),
             disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
             line: y_idx + 1,
+            target_param: None,
             code_excerpt: lines[y_idx].trim().to_string(),
             message: "Handler mutates economy/profile state across a yielding call without both a per-player inFlight lock and a post-yield Profile:IsActive()/player.Parent check, enabling trade-then-leave and coroutine re-entrancy dupes.".into(),
             remediation: "Guard entry with inFlight[player] and immediately re-verify `if not player.Parent or not profile:IsActive() then return end` after every yielding call.".into(),

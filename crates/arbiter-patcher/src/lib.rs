@@ -1,7 +1,8 @@
-use arbiter_dom::ProjectGraph;
+use arbiter_dom::{ProjectGraph, ScriptUnit};
 use arbiter_taint::{Finding, ScanReport};
 use serde::{Deserialize, Serialize};
 use similar::TextDiff;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use thiserror::Error;
@@ -26,6 +27,14 @@ pub struct PatchProposal {
     pub ast_verified: bool,
 }
 
+fn unified_diff(roblox_path: &str, original: &str, patched: &str) -> String {
+    TextDiff::from_lines(original, patched)
+        .unified_diff()
+        .context_radius(2)
+        .header(&format!("a/{roblox_path}"), &format!("b/{roblox_path}"))
+        .to_string()
+}
+
 pub fn generate_patches(graph: &ProjectGraph, report: &ScanReport) -> Vec<PatchProposal> {
     let mut proposals = Vec::new();
 
@@ -43,14 +52,7 @@ pub fn generate_patches(graph: &ProjectGraph, report: &ScanReport) -> Vec<PatchP
                 continue;
             }
             let ast_verified = full_moon::parse(&patched).is_ok();
-            let diff = TextDiff::from_lines(&script.source, &patched)
-                .unified_diff()
-                .context_radius(2)
-                .header(
-                    &format!("a/{}", script.roblox_path),
-                    &format!("b/{}", script.roblox_path),
-                )
-                .to_string();
+            let diff = unified_diff(&script.roblox_path, &script.source, &patched);
 
             proposals.push(PatchProposal {
                 rule_id: finding.rule_id.clone(),
@@ -68,6 +70,76 @@ pub fn generate_patches(graph: &ProjectGraph, report: &ScanReport) -> Vec<PatchP
     proposals
 }
 
+/// Generate merged per-script patches that apply ALL patchable findings in a file
+/// cumulatively (bottom-up by line number, with in-place transforms before inserts
+/// on the same line) so no fix ever clobbers another.
+pub fn generate_merged_patches(graph: &ProjectGraph, report: &ScanReport) -> Vec<PatchProposal> {
+    let mut by_script: BTreeMap<String, (&ScriptUnit, Vec<&Finding>)> = BTreeMap::new();
+
+    for finding in &report.findings {
+        let Some(script) = graph
+            .scripts
+            .iter()
+            .find(|s| s.roblox_path == finding.roblox_path)
+        else {
+            continue;
+        };
+        by_script
+            .entry(script.id.clone())
+            .or_insert_with(|| (script, Vec::new()))
+            .1
+            .push(finding);
+    }
+
+    let same_line_priority = |rule_id: &str| match rule_id {
+        "ARB-015" | "ARB-005" => 0,
+        _ => 1,
+    };
+
+    let mut merged = Vec::new();
+    for (_sid, (script, mut findings)) in by_script {
+        findings.sort_by(|a, b| {
+            b.line
+                .cmp(&a.line)
+                .then_with(|| same_line_priority(&a.rule_id).cmp(&same_line_priority(&b.rule_id)))
+                .then_with(|| a.rule_id.cmp(&b.rule_id))
+        });
+
+        let mut current = script.source.clone();
+        let mut applied_rules: Vec<String> = Vec::new();
+        let mut first_line = usize::MAX;
+
+        for f in findings {
+            if let Some(next) = build_patched_source(&current, f) {
+                if next != current && full_moon::parse(&next).is_ok() {
+                    current = next;
+                    applied_rules.push(f.rule_id.clone());
+                    first_line = first_line.min(f.line);
+                }
+            }
+        }
+
+        if current != script.source {
+            let ast_verified = full_moon::parse(&current).is_ok();
+            let diff = unified_diff(&script.roblox_path, &script.source, &current);
+            applied_rules.sort();
+            applied_rules.dedup();
+            merged.push(PatchProposal {
+                rule_id: applied_rules.join("+"),
+                roblox_path: script.roblox_path.clone(),
+                disk_path: script.disk_path.clone(),
+                line: if first_line == usize::MAX { 1 } else { first_line },
+                original_source: script.source.clone(),
+                patched_source: current,
+                unified_diff: diff,
+                ast_verified,
+            });
+        }
+    }
+
+    merged
+}
+
 pub fn apply_patch(proposal: &PatchProposal) -> Result<bool, PatchError> {
     if !proposal.ast_verified {
         return Err(PatchError::InvalidLuau(proposal.roblox_path.clone()));
@@ -77,6 +149,26 @@ pub fn apply_patch(proposal: &PatchProposal) -> Result<bool, PatchError> {
     };
     fs::write(path, &proposal.patched_source)?;
     Ok(true)
+}
+
+pub fn apply_all_patches(
+    graph: &ProjectGraph,
+    report: &ScanReport,
+) -> Result<Vec<PatchProposal>, PatchError> {
+    let merged = generate_merged_patches(graph, report);
+    for proposal in &merged {
+        apply_patch(proposal)?;
+    }
+    Ok(merged)
+}
+
+fn is_valid_luau_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn build_patched_source(source: &str, finding: &Finding) -> Option<String> {
@@ -95,36 +187,36 @@ fn build_patched_source(source: &str, finding: &Finding) -> Option<String> {
 
     match finding.rule_id.as_str() {
         "ARB-001" => {
-            if target_line.contains("qty <= 0") {
-                out[idx] = format!(
-                    "{indent}if typeof(qty) ~= \"number\" or not math.isfinite(qty) or qty <= 0 or qty > 99 or math.floor(qty) ~= qty then return end"
-                );
-                if target_line.contains("not item") {
-                    out.insert(idx, format!("{indent}if not item then return end"));
-                }
-            } else {
-                out.insert(
-                    idx,
-                    format!(
-                        "{indent}if typeof(qty) ~= \"number\" or not math.isfinite(qty) or qty <= 0 or qty > 99 or math.floor(qty) ~= qty then return end"
-                    ),
-                );
+            let param = finding.target_param.as_deref().unwrap_or("qty");
+            if !is_valid_luau_ident(param) {
+                return None;
             }
+            // Insert strict guard BEFORE target line so sibling conditions are NEVER deleted.
+            out.insert(
+                idx,
+                format!(
+                    "{indent}if typeof({param}) ~= \"number\" or {param} ~= {param} or {param} <= 0 or {param} > 99 or math.floor({param}) ~= {param} then return end"
+                ),
+            );
         }
         "ARB-002" => {
+            let param = finding.target_param.as_deref().unwrap_or("newName");
+            if !is_valid_luau_ident(param) {
+                return None;
+            }
             let prev_checks_string = idx > 0
-                && lines[idx - 1].contains("typeof(")
+                && lines[idx - 1].contains(&format!("typeof({param})"))
                 && lines[idx - 1].contains("\"string\"");
             if prev_checks_string {
                 out.insert(
                     idx,
-                    format!("{indent}if not utf8.len(newName) or #newName > 24 then return end"),
+                    format!("{indent}if not utf8.len({param}) or #{param} > 24 then return end"),
                 );
             } else {
                 out.insert(
                     idx,
                     format!(
-                        "{indent}if typeof(newName) ~= \"string\" or not utf8.len(newName) or #newName > 24 then return end"
+                        "{indent}if typeof({param}) ~= \"string\" or not utf8.len({param}) or #{param} > 24 then return end"
                     ),
                 );
             }
@@ -136,18 +228,29 @@ fn build_patched_source(source: &str, finding: &Finding) -> Option<String> {
             );
         }
         "ARB-011" => {
+            let param = finding.target_param.as_deref().unwrap_or("buf");
+            if !is_valid_luau_ident(param) {
+                return None;
+            }
             out.insert(
                 idx,
                 format!(
-                    "{indent}if typeof(buf) ~= \"buffer\" or buffer.len(buf) < 4 then return end"
+                    "{indent}if typeof({param}) ~= \"buffer\" or buffer.len({param}) < 4 then return end"
                 ),
             );
         }
-        "ARB-018" => {
-            out.insert(
-                idx + 1,
-                format!("{indent}if not player.Parent then return end -- [Arbiter ARB-018] post-yield liveness re-check"),
-            );
+        "ARB-015" => {
+            let trimmed = target_line.trim();
+            if trimmed.contains(":SetAsync(")
+                && !trimmed.starts_with("local ")
+                && !trimmed.starts_with("return ")
+            {
+                out[idx] = format!(
+                    "{indent}local _ok, _err = pcall(function() {trimmed} end)\n{indent}if not _ok then warn(\"[Arbiter] DataStore write failed:\", _err) end"
+                );
+            } else {
+                return None;
+            }
         }
         _ => return None,
     }
@@ -162,7 +265,7 @@ fn build_patched_source(source: &str, finding: &Finding) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arbiter_dom::{ExecContext, ScriptUnit};
+    use arbiter_dom::{ArbiterConfig, ExecContext, ScriptUnit};
     use arbiter_taint::scan_project;
 
     #[test]
@@ -195,7 +298,7 @@ end)
             blink_files: Vec::new(),
             zap_files: Vec::new(),
             server_authority: false,
-            config: Default::default(),
+            config: ArbiterConfig::default(),
         };
 
         let report = scan_project(&graph);
@@ -204,7 +307,6 @@ end)
         assert!(patches[0].ast_verified);
         assert!(patches[0].patched_source.contains("-- Keep this comment intact!"));
 
-        // Re-scan patched code and verify ARB-001 is completely gone!
         let mut patched_graph = graph.clone();
         patched_graph.scripts[0].source = patches[0].patched_source.clone();
         let after = scan_project(&patched_graph);

@@ -1,14 +1,13 @@
 use arbiter_dom::ProjectGraph;
-use arbiter_fuzzer::generate_fuzz_harness;
-use arbiter_patcher::generate_patches;
-use arbiter_taint::{all_rules, scan_project};
+use arbiter_fuzzer::{generate_fuzz_harness_with_mode, FuzzMode};
+use arbiter_patcher::{apply_all_patches, generate_patches};
+use arbiter_taint::{all_rules, scan_project, to_sarif_json};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// Runs a standards-compliant JSON-RPC 2.0 MCP server over stdio so AI coding agents
-/// (Cursor, Claude Code, Devin) can call Arbiter for deterministic .rbxl scanning,
-/// lossless patch generation, and Roblox Studio fuzzer harness synthesis.
+const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+
 pub fn run_stdio_server() -> io::Result<()> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -19,8 +18,18 @@ pub fn run_stdio_server() -> io::Result<()> {
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
+        let req = match serde_json::from_str::<Value>(trimmed) {
+            Ok(v) => v,
+            Err(err) => {
+                let parse_err = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("Parse error: {}", err) }
+                });
+                writeln!(stdout, "{}", parse_err)?;
+                stdout.flush()?;
+                continue;
+            }
         };
         if let Some(resp) = handle_request(&req) {
             writeln!(stdout, "{}", resp)?;
@@ -31,19 +40,20 @@ pub fn run_stdio_server() -> io::Result<()> {
 }
 
 pub fn handle_request(req: &Value) -> Option<Value> {
-    let id = req.get("id")?.clone();
+    let id = match req.get("id") {
+        Some(id) if !id.is_null() => id.clone(),
+        _ => return None,
+    };
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
     let result = match method {
         "initialize" => json!({
-            "protocolVersion": "2024-11-05",
-            "capabilities": { "tools": {} },
-            "serverInfo": {
-                "name": "arbiter-mcp",
-                "version": "0.1.0"
-            }
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": { "tools": { "listChanged": false } },
+            "serverInfo": { "name": "arbiter-mcp", "version": env!("CARGO_PKG_VERSION") }
         }),
+        "ping" => json!({}),
         "tools/list" => json!({
             "tools": [
                 {
@@ -52,7 +62,8 @@ pub fn handle_request(req: &Value) -> Option<Value> {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "path": { "type": "string", "description": "Path to .rbxl, .rbxlx, Rojo directory, or .luau file" }
+                            "path": { "type": "string", "description": "Path to .rbxl, .rbxlx, Rojo directory, or .luau file" },
+                            "format": { "type": "string", "enum": ["json", "sarif"] }
                         },
                         "required": ["path"]
                     }
@@ -67,19 +78,27 @@ pub fn handle_request(req: &Value) -> Option<Value> {
                     "description": "Generate full_moon-verified lossless Luau unified diffs for vulnerabilities in a target path.",
                     "inputSchema": {
                         "type": "object",
-                        "properties": {
-                            "path": { "type": "string" }
-                        },
+                        "properties": { "path": { "type": "string" } },
+                        "required": ["path"]
+                    }
+                },
+                {
+                    "name": "apply_patch",
+                    "description": "Apply cumulative full_moon-verified lossless security patches to .luau / Rojo files on disk.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": { "path": { "type": "string" } },
                         "required": ["path"]
                     }
                 },
                 {
                     "name": "generate_fuzz_harness",
-                    "description": "Generate a batched Roblox Studio / Open Cloud Luau fuzzer harness for all discovered RemoteEvents.",
+                    "description": "Generate a Roblox Studio Playtest or Open Cloud Luau fuzzer harness for all discovered remotes.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "path": { "type": "string" }
+                            "path": { "type": "string" },
+                            "mode": { "type": "string", "enum": ["studio", "open-cloud"] }
                         },
                         "required": ["path"]
                     }
@@ -89,11 +108,14 @@ pub fn handle_request(req: &Value) -> Option<Value> {
                     "description": "Return the deterministic parser-enforced Coverage Ledger verifying every RemoteEvent, ProximityPrompt, ClickDetector, Blink/Zap/ByteNet schema, and TeleportData surface.",
                     "inputSchema": {
                         "type": "object",
-                        "properties": {
-                            "path": { "type": "string" }
-                        },
+                        "properties": { "path": { "type": "string" } },
                         "required": ["path"]
                     }
+                },
+                {
+                    "name": "get_security_guide",
+                    "description": "Return Arbiter's concise Roblox Luau security guardrails for writing exploit-free RemoteEvent, DataStore, and Parallel Luau code.",
+                    "inputSchema": { "type": "object", "properties": {} }
                 }
             ]
         }),
@@ -118,59 +140,153 @@ pub fn handle_request(req: &Value) -> Option<Value> {
     }))
 }
 
+fn validate_target_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Missing required `path` argument".into());
+    }
+    let canonical = Path::new(trimmed)
+        .canonicalize()
+        .map_err(|e| format!("Invalid target path `{}`: {}", trimmed, e))?;
+
+    for prefix in ["/etc", "/proc", "/sys", "/dev", "/root", "/boot"] {
+        if canonical.starts_with(prefix) {
+            return Err(format!(
+                "Access denied: `{}` is inside a restricted system directory",
+                canonical.display()
+            ));
+        }
+    }
+
+    if let Ok(root_env) = std::env::var("ARBITER_MCP_ROOT") {
+        if !root_env.trim().is_empty() {
+            let root = Path::new(&root_env)
+                .canonicalize()
+                .map_err(|e| format!("Invalid ARBITER_MCP_ROOT: {}", e))?;
+            if !canonical.starts_with(&root) {
+                return Err(format!(
+                    "Access denied: `{}` is outside ARBITER_MCP_ROOT (`{}`)",
+                    canonical.display(),
+                    root.display()
+                ));
+            }
+        }
+    }
+    Ok(canonical)
+}
+
+fn tool_error(msg: impl Into<String>) -> Value {
+    json!({ "isError": true, "content": [{ "type": "text", "text": msg.into() }] })
+}
+
 fn call_tool(name: &str, args: &Value) -> Value {
     match name {
         "list_rules" => {
             let text = serde_json::to_string_pretty(&all_rules()).unwrap_or_default();
             json!({ "content": [{ "type": "text", "text": text }] })
         }
+        "get_security_guide" => {
+            let guide = "# Arbiter Roblox Luau Security Guardrails\n\
+1. Fixed RemoteEvent guard order: rate limit / re-entrancy lock -> typeof() -> finite/bounds (x ~= x, <= 0, > MAX, math.floor) -> utf8.len + length cap -> server-side ownership & Magnitude distance -> state mutation.\n\
+2. DataStore / ProfileStore: Validate utf8.len(str) before persisting client strings; wrap :SetAsync() in pcall() or use UpdateAsync().\n\
+3. Developer Products: Deduplicate receiptInfo.PurchaseId atomically via UpdateAsync before returning PurchaseGranted.\n\
+4. Binary buffers: Check typeof(buf) == \"buffer\" and buffer.len(buf) >= expectedBytes before buffer.read*.\n\
+5. Concurrency: Use MemoryStore:UpdateAsync() cross-server and SharedTable.update()/increment() under task.desynchronize().";
+            json!({ "content": [{ "type": "text", "text": guide }] })
+        }
         "scan_place" => {
-            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            match ProjectGraph::load(Path::new(path)) {
+            let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let path = match validate_target_path(raw) {
+                Ok(p) => p,
+                Err(e) => return tool_error(e),
+            };
+            let format = args.get("format").and_then(|v| v.as_str()).unwrap_or("json");
+            match ProjectGraph::load(&path) {
                 Ok(graph) => {
                     let report = scan_project(&graph);
-                    let text = serde_json::to_string_pretty(&report).unwrap_or_default();
+                    let text = if format.eq_ignore_ascii_case("sarif") {
+                        serde_json::to_string_pretty(&to_sarif_json(&report)).unwrap_or_default()
+                    } else {
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    };
                     json!({ "content": [{ "type": "text", "text": text }] })
                 }
-                Err(e) => json!({ "isError": true, "content": [{ "type": "text", "text": e.to_string() }] }),
+                Err(e) => tool_error(e.to_string()),
             }
         }
         "generate_patch" => {
-            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            match ProjectGraph::load(Path::new(path)) {
+            let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let path = match validate_target_path(raw) {
+                Ok(p) => p,
+                Err(e) => return tool_error(e),
+            };
+            match ProjectGraph::load(&path) {
                 Ok(graph) => {
                     let report = scan_project(&graph);
                     let patches = generate_patches(&graph, &report);
                     let text = serde_json::to_string_pretty(&patches).unwrap_or_default();
                     json!({ "content": [{ "type": "text", "text": text }] })
                 }
-                Err(e) => json!({ "isError": true, "content": [{ "type": "text", "text": e.to_string() }] }),
+                Err(e) => tool_error(e.to_string()),
+            }
+        }
+        "apply_patch" => {
+            let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let path = match validate_target_path(raw) {
+                Ok(p) => p,
+                Err(e) => return tool_error(e),
+            };
+            match ProjectGraph::load(&path) {
+                Ok(graph) => {
+                    let report = scan_project(&graph);
+                    match apply_all_patches(&graph, &report) {
+                        Ok(applied) => {
+                            let text = serde_json::to_string_pretty(&applied).unwrap_or_default();
+                            json!({ "content": [{ "type": "text", "text": text }] })
+                        }
+                        Err(e) => tool_error(e.to_string()),
+                    }
+                }
+                Err(e) => tool_error(e.to_string()),
             }
         }
         "generate_fuzz_harness" => {
-            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            match ProjectGraph::load(Path::new(path)) {
+            let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let path = match validate_target_path(raw) {
+                Ok(p) => p,
+                Err(e) => return tool_error(e),
+            };
+            let mode = match args.get("mode").and_then(|v| v.as_str()) {
+                Some("open-cloud") => FuzzMode::OpenCloudServer,
+                _ => FuzzMode::StudioClient,
+            };
+            match ProjectGraph::load(&path) {
                 Ok(graph) => {
                     let report = scan_project(&graph);
-                    let plan = generate_fuzz_harness(&report);
+                    let plan = generate_fuzz_harness_with_mode(&report, mode);
                     let text = serde_json::to_string_pretty(&plan).unwrap_or_default();
                     json!({ "content": [{ "type": "text", "text": text }] })
                 }
-                Err(e) => json!({ "isError": true, "content": [{ "type": "text", "text": e.to_string() }] }),
+                Err(e) => tool_error(e.to_string()),
             }
         }
         "check_ledger" => {
-            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            match ProjectGraph::load(Path::new(path)) {
+            let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let path = match validate_target_path(raw) {
+                Ok(p) => p,
+                Err(e) => return tool_error(e),
+            };
+            match ProjectGraph::load(&path) {
                 Ok(graph) => {
                     let report = scan_project(&graph);
-                    let text = serde_json::to_string_pretty(&report.coverage_ledger).unwrap_or_default();
+                    let text =
+                        serde_json::to_string_pretty(&report.coverage_ledger).unwrap_or_default();
                     json!({ "content": [{ "type": "text", "text": text }] })
                 }
-                Err(e) => json!({ "isError": true, "content": [{ "type": "text", "text": e.to_string() }] }),
+                Err(e) => tool_error(e.to_string()),
             }
         }
-        _ => json!({ "isError": true, "content": [{ "type": "text", "text": format!("Unknown tool: {}", name) }] }),
+        _ => tool_error(format!("Unknown tool: {}", name)),
     }
 }
 
@@ -179,11 +295,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_initialize_and_list_tools_succeed() {
-        let init = handle_request(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"})).unwrap();
+    fn mcp_initialize_ping_list_tools_and_sandboxing() {
+        let init =
+            handle_request(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"})).unwrap();
         assert_eq!(init["result"]["serverInfo"]["name"], "arbiter-mcp");
+        assert_eq!(init["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
 
-        let tools = handle_request(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).unwrap();
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 5);
+        let ping = handle_request(&json!({"jsonrpc": "2.0", "id": 2, "method": "ping"})).unwrap();
+        assert_eq!(ping["result"], json!({}));
+
+        assert!(handle_request(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).is_none());
+
+        let tools =
+            handle_request(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})).unwrap();
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 7);
+
+        let denied = handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "scan_place", "arguments": { "path": "/etc" } }
+        }))
+        .unwrap();
+        assert_eq!(denied["result"]["isError"], json!(true));
     }
 }

@@ -9,3 +9,6 @@ arbiter-dom = { path = "../arbiter-dom" }
 arbiter-taint = { path = "../arbiter-taint" }
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+full_moon.workspace = true

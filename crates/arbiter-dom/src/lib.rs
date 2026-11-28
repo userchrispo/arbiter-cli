@@ -288,8 +288,16 @@ fn extract_dom_graph(target_name: String, source_format: String, dom: &WeakDom) 
     }
 }
 
+fn read_source_lossy(path: &Path) -> Result<String, DomError> {
+    let bytes = fs::read(path)?;
+    match String::from_utf8(bytes) {
+        Ok(s) => Ok(s),
+        Err(err) => Ok(String::from_utf8_lossy(err.as_bytes()).into_owned()),
+    }
+}
+
 fn load_single_script(path: &Path) -> Result<ProjectGraph, DomError> {
-    let source = fs::read_to_string(path)?;
+    let source = read_source_lossy(path)?;
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -326,19 +334,26 @@ fn load_directory(root: &Path) -> Result<ProjectGraph, DomError> {
     let mut blink_files = Vec::new();
     let mut zap_files = Vec::new();
 
+    let mut scanned_files = 0usize;
     for entry in WalkDir::new(root)
+        .max_depth(32)
+        .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
             !matches!(
                 name.as_ref(),
-                ".git" | "node_modules" | "target" | "Packages" | "ServerPackages" | "DevPackages"
+                ".git" | "node_modules" | "target" | "Packages" | "ServerPackages" | "DevPackages" | "luau_packages" | "roblox_packages"
             )
         })
         .flatten()
     {
         if !entry.file_type().is_file() {
             continue;
+        }
+        scanned_files += 1;
+        if scanned_files > 25_000 {
+            break;
         }
         let path = entry.path();
         let ext = path
@@ -348,7 +363,7 @@ fn load_directory(root: &Path) -> Result<ProjectGraph, DomError> {
             .to_ascii_lowercase();
 
         if ext == "blink" {
-            if let Ok(source) = fs::read_to_string(path) {
+            if let Ok(source) = read_source_lossy(path) {
                 blink_files.push(BlinkFile {
                     path: path.to_path_buf(),
                     source,
@@ -358,7 +373,7 @@ fn load_directory(root: &Path) -> Result<ProjectGraph, DomError> {
         }
 
         if ext == "zap" {
-            if let Ok(source) = fs::read_to_string(path) {
+            if let Ok(source) = read_source_lossy(path) {
                 zap_files.push(BlinkFile {
                     path: path.to_path_buf(),
                     source,
@@ -371,7 +386,9 @@ fn load_directory(root: &Path) -> Result<ProjectGraph, DomError> {
             continue;
         }
 
-        let source = fs::read_to_string(path)?;
+        let Ok(source) = read_source_lossy(path) else {
+            continue;
+        };
         let rel = path.strip_prefix(root).unwrap_or(path);
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         let name = path
