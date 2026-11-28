@@ -1,6 +1,7 @@
 use arbiter_dom::ProjectGraph;
 use arbiter_fuzzer::redteam::{
-    apply_verification_results, generate_redteam_report, RedTeamGoal, StudioVerificationBatch,
+    apply_verification_results, build_autonomous_explorer_harness, generate_redteam_report,
+    generate_redteam_report_with_options, RedTeamGoal, RedTeamMode, StudioVerificationBatch,
     TraceSession,
 };
 use arbiter_fuzzer::{generate_fuzz_harness_with_mode, FuzzMode};
@@ -123,13 +124,27 @@ pub fn handle_request(req: &Value) -> Option<Value> {
                 },
                 {
                     "name": "redteam_plan",
-                    "description": "Synthesize deterministic Phase-2 Red-Team attack scenarios and a Studio Play Solo attack harness from a place/Rojo path and optional Phase-1 trace.json.",
+                    "description": "Synthesize deterministic Phase-2 Red-Team attack scenarios, autonomous explorer harness, and optional 2-client collusion harness from a place/Rojo path and optional Phase-1 trace.json.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
                             "path": { "type": "string" },
                             "trace_path": { "type": "string" },
-                            "goals": { "type": "string", "description": "Comma-separated goals: dupe,currency,bypass,dos" }
+                            "goals": { "type": "string", "description": "Comma-separated goals: dupe,currency,bypass,dos" },
+                            "mode": { "type": "string", "enum": ["explore", "attack", "collusion"] },
+                            "clients": { "type": "integer", "minimum": 1, "maximum": 4 }
+                        },
+                        "required": ["path"]
+                    }
+                },
+                {
+                    "name": "redteam_explorer_harness",
+                    "description": "Generate an autonomous Phase-1 Roblox Studio Play Solo explorer LocalScript that walks to ProximityPrompts, ClickDetectors, and shop/trade UI buttons and emits a signed TRACE_JSON payload.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "max_duration_sec": { "type": "integer", "minimum": 5, "maximum": 180 }
                         },
                         "required": ["path"]
                     }
@@ -342,15 +357,49 @@ fn call_tool(name: &str, args: &Value) -> Value {
                     .and_then(|v| v.as_str())
                     .unwrap_or("dupe,currency,bypass,dos"),
             );
+            let mode = match args.get("mode").and_then(|v| v.as_str()) {
+                Some("explore") => RedTeamMode::Explore,
+                Some("collusion") => RedTeamMode::Collusion,
+                _ => RedTeamMode::Attack,
+            };
+            let clients = args
+                .get("clients")
+                .and_then(|v| v.as_u64())
+                .map(|c| c.clamp(1, 4) as u8)
+                .unwrap_or(1);
             match ProjectGraph::load(&path) {
                 Ok(graph) => {
                     let report = scan_project(&graph);
-                    let rt = generate_redteam_report(&report, trace_session.as_ref(), &goals);
+                    let rt = generate_redteam_report_with_options(
+                        &report,
+                        trace_session.as_ref(),
+                        &goals,
+                        mode,
+                        clients,
+                    );
                     let text = serde_json::to_string_pretty(&rt).unwrap_or_default();
                     json!({ "content": [{ "type": "text", "text": text }] })
                 }
                 Err(e) => tool_error(e.to_string()),
             }
+        }
+        "redteam_explorer_harness" => {
+            let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let path = match validate_target_path(raw) {
+                Ok(p) => p,
+                Err(e) => return tool_error(e),
+            };
+            let max_dur = args
+                .get("max_duration_sec")
+                .and_then(|v| v.as_u64())
+                .map(|d| d.clamp(5, 180) as u32)
+                .unwrap_or(30);
+            let target_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Place");
+            let harness = build_autonomous_explorer_harness(target_name, max_dur);
+            json!({ "content": [{ "type": "text", "text": harness }] })
         }
         "redteam_verify_poc" => {
             let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
@@ -417,7 +466,7 @@ mod tests {
 
         let tools =
             handle_request(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})).unwrap();
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 10);
 
         let denied = handle_request(&json!({
             "jsonrpc": "2.0",

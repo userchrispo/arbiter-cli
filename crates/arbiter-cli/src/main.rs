@@ -1,7 +1,8 @@
 use arbiter_dom::{write_demo_vulnerable_rbxl, ProjectGraph};
 use arbiter_fuzzer::redteam::{
-    apply_verification_results, generate_redteam_report, render_redteam_markdown,
-    sample_trace_session, RedTeamGoal, StudioVerificationBatch, TraceSession,
+    apply_verification_results, export_ci_regressions, generate_redteam_report_with_options,
+    render_redteam_markdown, sample_trace_session, RedTeamGoal, RedTeamMode,
+    StudioVerificationBatch, TraceSession,
 };
 use arbiter_fuzzer::{generate_fuzz_harness_with_mode, FuzzMode};
 use arbiter_patcher::{apply_all_patches, generate_merged_patches, generate_patches};
@@ -40,6 +41,13 @@ enum CliFuzzMode {
 enum RedTeamFormat {
     Markdown,
     Json,
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum CliRedTeamMode {
+    Explore,
+    Attack,
+    Collusion,
 }
 
 #[derive(Subcommand)]
@@ -103,6 +111,12 @@ enum Commands {
         /// Comma-separated attacker goals: dupe,currency,bypass,dos
         #[arg(long, default_value = "dupe,currency,bypass,dos")]
         goals: String,
+        /// Red-team mode: explore (Phase 1), attack (Phase 2), or collusion (2-client Local Server)
+        #[arg(long, value_enum, default_value_t = CliRedTeamMode::Attack)]
+        mode: CliRedTeamMode,
+        /// Number of simulated Studio clients (1 for Play Solo, 2 for Local Server collusion)
+        #[arg(long, default_value_t = 1)]
+        clients: u8,
         #[arg(long, value_enum, default_value_t = RedTeamFormat::Markdown)]
         format: RedTeamFormat,
         /// Optional output path for the Red-Team Field Report (Markdown or JSON)
@@ -111,6 +125,15 @@ enum Commands {
         /// Optional output path for the Studio Play Solo Phase-2 attack harness (.luau)
         #[arg(long)]
         harness_out: Option<PathBuf>,
+        /// Optional output path for the Autonomous Phase-1 Explorer harness (.luau)
+        #[arg(long)]
+        explorer_out: Option<PathBuf>,
+        /// Optional output path for the 2-Client Local Server Collusion harness (.luau)
+        #[arg(long)]
+        collusion_out: Option<PathBuf>,
+        /// Export verified exploits (or high-risk candidates) as CI regression files into this directory
+        #[arg(long)]
+        export_ci: Option<PathBuf>,
         /// Write a sample Phase-1 trace.json for local testing and exit
         #[arg(long)]
         sample_trace: Option<PathBuf>,
@@ -392,9 +415,14 @@ fn main() -> ExitCode {
             trace,
             verify_results,
             goals,
+            mode,
+            clients,
             format,
             out,
             harness_out,
+            explorer_out,
+            collusion_out,
+            export_ci,
             sample_trace,
             fail_on_verified,
         } => {
@@ -435,8 +463,23 @@ fn main() -> ExitCode {
             };
 
             let parsed_goals = RedTeamGoal::parse_csv(&goals);
-            let mut rt_report =
-                generate_redteam_report(&scan_report, trace_session.as_ref(), &parsed_goals);
+            let rt_mode = match mode {
+                CliRedTeamMode::Explore => RedTeamMode::Explore,
+                CliRedTeamMode::Attack => RedTeamMode::Attack,
+                CliRedTeamMode::Collusion => RedTeamMode::Collusion,
+            };
+            let effective_clients = if collusion_out.is_some() {
+                clients.max(2)
+            } else {
+                clients
+            };
+            let mut rt_report = generate_redteam_report_with_options(
+                &scan_report,
+                trace_session.as_ref(),
+                &parsed_goals,
+                rt_mode,
+                effective_clients,
+            );
 
             if let Some(ref vpath) = verify_results {
                 match fs::read_to_string(vpath)
@@ -457,6 +500,35 @@ fn main() -> ExitCode {
                 if let Err(e) = fs::write(h_out, &rt_report.studio_attack_harness_luau) {
                     eprintln!("error writing harness {}: {}", h_out.display(), e);
                     return ExitCode::from(2);
+                }
+            }
+
+            if let Some(ref e_out) = explorer_out {
+                if let Err(e) = fs::write(e_out, &rt_report.explorer_harness_luau) {
+                    eprintln!("error writing explorer harness {}: {}", e_out.display(), e);
+                    return ExitCode::from(2);
+                }
+            }
+
+            if let Some(ref c_out) = collusion_out {
+                let src = rt_report.collusion_harness_luau.as_deref().unwrap_or("");
+                if let Err(e) = fs::write(c_out, src) {
+                    eprintln!("error writing collusion harness {}: {}", c_out.display(), e);
+                    return ExitCode::from(2);
+                }
+            }
+
+            if let Some(ref ci_dir) = export_ci {
+                match export_ci_regressions(&rt_report, ci_dir) {
+                    Ok(count) => eprintln!(
+                        "Exported {} CI regression test(s) to {}",
+                        count,
+                        ci_dir.display()
+                    ),
+                    Err(e) => {
+                        eprintln!("error exporting CI regressions to {}: {}", ci_dir.display(), e);
+                        return ExitCode::from(2);
+                    }
                 }
             }
 

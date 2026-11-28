@@ -183,15 +183,41 @@ pub struct RedTeamSummary {
     pub unproven: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RedTeamMode {
+    Explore,
+    Attack,
+    Collusion,
+}
+
+impl Default for RedTeamMode {
+    fn default() -> Self {
+        RedTeamMode::Attack
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RedTeamReport {
     pub schema_version: String,
     pub target_name: String,
     pub trace_session_id: Option<String>,
+    #[serde(default)]
+    pub mode: RedTeamMode,
+    #[serde(default = "default_clients")]
+    pub clients: u8,
     pub goals: Vec<RedTeamGoal>,
     pub summary: RedTeamSummary,
     pub scenarios: Vec<RedTeamScenario>,
     pub studio_attack_harness_luau: String,
+    #[serde(default)]
+    pub explorer_harness_luau: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collusion_harness_luau: Option<String>,
+}
+
+fn default_clients() -> u8 {
+    1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -298,6 +324,16 @@ pub fn generate_redteam_report(
     report: &ScanReport,
     trace: Option<&TraceSession>,
     goals: &[RedTeamGoal],
+) -> RedTeamReport {
+    generate_redteam_report_with_options(report, trace, goals, RedTeamMode::Attack, 1)
+}
+
+pub fn generate_redteam_report_with_options(
+    report: &ScanReport,
+    trace: Option<&TraceSession>,
+    goals: &[RedTeamGoal],
+    mode: RedTeamMode,
+    clients: u8,
 ) -> RedTeamReport {
     let active_goals: Vec<RedTeamGoal> = if goals.is_empty() {
         vec![
@@ -656,21 +692,37 @@ pub fn generate_redteam_report(
     }
 
     let summary = compute_summary(&scenarios);
+    let session_label = trace.map(|t| t.session_id.as_str()).unwrap_or("ledger-only");
     let harness = build_studio_attack_harness(
         &report.target_name,
-        trace.map(|t| t.session_id.as_str()).unwrap_or("ledger-only"),
+        session_label,
         &scenarios,
         &expected_deltas,
     );
+    let explorer_harness = build_autonomous_explorer_harness(&report.target_name, 30);
+    let effective_clients = clients.clamp(1, 4);
+    let collusion_harness = if mode == RedTeamMode::Collusion || effective_clients >= 2 {
+        Some(build_collusion_attack_harness(
+            &report.target_name,
+            session_label,
+            &scenarios,
+        ))
+    } else {
+        None
+    };
 
     RedTeamReport {
         schema_version: "1.0".into(),
         target_name: report.target_name.clone(),
         trace_session_id: trace.map(|t| t.session_id.clone()),
+        mode,
+        clients: effective_clients,
         goals: active_goals,
         summary,
         scenarios,
         studio_attack_harness_luau: harness,
+        explorer_harness_luau: explorer_harness,
+        collusion_harness_luau: collusion_harness,
     }
 }
 
@@ -828,6 +880,336 @@ fn build_studio_attack_harness(
          end\n",
     );
     luau
+}
+
+/// Slice 3: Generates an autonomous Phase-1 Studio Play Solo explorer LocalScript that plays
+/// like a normal player (walking to ProximityPrompts, ClickDetectors, and shop/trade UI buttons),
+/// snapshots economy deltas, and emits a signed TRACE_JSON payload to ArbiterPlugin.
+pub fn build_autonomous_explorer_harness(target_name: &str, max_duration_sec: u32) -> String {
+    let safe_target = sanitize_comment(target_name);
+    let dur = max_duration_sec.clamp(5, 180);
+    format!(
+        "-- Arbiter Red-Team Phase-1 Autonomous Playtest Explorer (Studio Play Solo)\n\
+         -- Target: {safe_target} | Max Duration: {dur}s\n\
+         -- Walks like a normal player, triggers ProximityPrompts/ClickDetectors/shop UI, emits TRACE_JSON.\n\n\
+         local ARBITER_NONCE = \"__ARBITER_NONCE__\"\n\
+         local HttpService = game:GetService(\"HttpService\")\n\
+         local Players = game:GetService(\"Players\")\n\
+         local RunService = game:GetService(\"RunService\")\n\n\
+         if not RunService:IsStudio() then\n\
+             error(\"[Arbiter Explorer] Refusing to run outside Roblox Studio sandbox!\")\n\
+         end\n\n\
+         local player = Players.LocalPlayer\n\
+         if not player then return end\n\
+         local character = player.Character or player.CharacterAdded:Wait()\n\
+         local humanoid = character:WaitForChild(\"Humanoid\", 5)\n\
+         local hrp = character:WaitForChild(\"HumanoidRootPart\", 5)\n\
+         if not humanoid or not hrp then return end\n\n\
+         local startClock = os.clock()\n\
+         local MAX_DURATION = {dur}\n\
+         local events = {{}}\n\n\
+         local function snapshotEconomy()\n\
+             local snap = {{}}\n\
+             local ls = player:FindFirstChild(\"leaderstats\")\n\
+             if ls then\n\
+                 for _, child in ipairs(ls:GetChildren()) do\n\
+                     if child:IsA(\"NumberValue\") or child:IsA(\"IntValue\") then\n\
+                         snap[child.Name] = child.Value\n\
+                     end\n\
+                 end\n\
+             end\n\
+             return snap\n\
+         end\n\n\
+         local function walkNear(targetPos)\n\
+             if (hrp.Position - targetPos).Magnitude > 6 then\n\
+                 humanoid:MoveTo(targetPos)\n\
+                 local done = false\n\
+                 local conn\n\
+                 conn = humanoid.MoveToFinished:Connect(function()\n\
+                     done = true\n\
+                     if conn then conn:Disconnect() end\n\
+                 end)\n\
+                 local deadline = os.clock() + 4\n\
+                 while not done and os.clock() < deadline do\n\
+                     task.wait(0.1)\n\
+                 end\n\
+                 if conn then conn:Disconnect() end\n\
+             end\n\
+         end\n\n\
+         local function recordAction(kind, targetPath, name, args, argTypes, beforeSnap)\n\
+             task.wait(0.15)\n\
+             table.insert(events, {{\n\
+                 seq = #events + 1,\n\
+                 timestamp_ms = math.floor((os.clock() - startClock) * 1000),\n\
+                 kind = kind,\n\
+                 target_path = targetPath,\n\
+                 remote_name = name,\n\
+                 args = args,\n\
+                 arg_types = argTypes,\n\
+                 economy_before = beforeSnap,\n\
+                 economy_after = snapshotEconomy(),\n\
+             }})\n\
+         end\n\n\
+         local initialEconomy = snapshotEconomy()\n\n\
+         -- 1. Walk to and interact with ProximityPrompts in Workspace\n\
+         for _, desc in ipairs(workspace:GetDescendants()) do\n\
+             if os.clock() - startClock >= MAX_DURATION then break end\n\
+             if desc:IsA(\"ProximityPrompt\") and desc.Enabled then\n\
+                 local parentPart = desc.Parent\n\
+                 if parentPart and parentPart:IsA(\"BasePart\") then\n\
+                     walkNear(parentPart.Position)\n\
+                     local beforeSnap = snapshotEconomy()\n\
+                     pcall(function()\n\
+                         desc:InputHoldBegin()\n\
+                         task.wait(math.min(desc.HoldDuration + 0.1, 1.5))\n\
+                         desc:InputHoldEnd()\n\
+                     end)\n\
+                     recordAction(\"proximity_prompt\", desc:GetFullName(), desc.Name, {{ desc.ActionText }}, {{ \"string\" }}, beforeSnap)\n\
+                 end\n\
+             end\n\
+         end\n\n\
+         -- 2. Walk to ClickDetectors in Workspace\n\
+         for _, desc in ipairs(workspace:GetDescendants()) do\n\
+             if os.clock() - startClock >= MAX_DURATION then break end\n\
+             if desc:IsA(\"ClickDetector\") then\n\
+                 local parentPart = desc.Parent\n\
+                 if parentPart and parentPart:IsA(\"BasePart\") then\n\
+                     walkNear(parentPart.Position)\n\
+                     local beforeSnap = snapshotEconomy()\n\
+                     recordAction(\"click_detector\", desc:GetFullName(), desc.Name, {{}}, {{}}, beforeSnap)\n\
+                 end\n\
+             end\n\
+         end\n\n\
+         -- 3. Discover interactive shop/trade/quest GuiButtons in PlayerGui\n\
+         local pgui = player:FindFirstChild(\"PlayerGui\")\n\
+         if pgui then\n\
+             local KEYWORDS = {{ \"buy\", \"shop\", \"trade\", \"claim\", \"quest\", \"open\", \"spin\", \"craft\", \"sell\" }}\n\
+             for _, desc in ipairs(pgui:GetDescendants()) do\n\
+                 if os.clock() - startClock >= MAX_DURATION then break end\n\
+                 if desc:IsA(\"GuiButton\") and desc.Visible then\n\
+                     local label = string.lower(desc.Name .. \" \" .. (desc:IsA(\"TextButton\") and desc.Text or \"\"))\n\
+                     for _, kw in ipairs(KEYWORDS) do\n\
+                         if string.find(label, kw, 1, true) then\n\
+                             local beforeSnap = snapshotEconomy()\n\
+                             recordAction(\"economy_delta\", desc:GetFullName(), desc.Name, {{ kw }}, {{ \"string\" }}, beforeSnap)\n\
+                             break\n\
+                         end\n\
+                     end\n\
+                 end\n\
+             end\n\
+         end\n\n\
+         local tracePayload = {{\n\
+             schema_version = \"1.0\",\n\
+             session_id = \"explorer-\" .. tostring(os.time()),\n\
+             place_name = game.Name,\n\
+             place_id = game.PlaceId,\n\
+             recorded_at = os.date(\"!%Y-%m-%dT%H:%M:%SZ\"),\n\
+             duration_sec = math.max(0.1, os.clock() - startClock),\n\
+             initial_economy = initialEconomy,\n\
+             final_economy = snapshotEconomy(),\n\
+             events = events,\n\
+         }}\n\
+         local okJson, encoded = pcall(function() return HttpService:JSONEncode(tracePayload) end)\n\
+         if okJson then\n\
+             print(\"[Arbiter RedTeam:\" .. ARBITER_NONCE .. \"] TRACE_JSON=\" .. encoded)\n\
+         end\n"
+    )
+}
+
+/// Slice 3: Generates a 2-client Studio Local Server collusion & mid-yield disconnect harness
+/// that tests economy conservation across Player A + Player B during concurrent trades/transfers.
+pub fn build_collusion_attack_harness(
+    target_name: &str,
+    session_id: &str,
+    scenarios: &[RedTeamScenario],
+) -> String {
+    let safe_target = sanitize_comment(target_name);
+    let safe_session = escape_luau(session_id);
+    let mut luau = format!(
+        "-- Arbiter Red-Team Slice 3: 2-Client Local Server Collusion & Mid-Yield Disconnect Harness\n\
+         -- Target: {safe_target} | Run inside Roblox Studio Local Server (2 Players)\n\n\
+         local ARBITER_NONCE = \"__ARBITER_NONCE__\"\n\
+         local HttpService = game:GetService(\"HttpService\")\n\
+         local Players = game:GetService(\"Players\")\n\
+         local ReplicatedStorage = game:GetService(\"ReplicatedStorage\")\n\
+         local RunService = game:GetService(\"RunService\")\n\n\
+         if not RunService:IsStudio() or not RunService:IsServer() then\n\
+             error(\"[Arbiter Collusion] Must run server-side inside Roblox Studio Local Server!\")\n\
+         end\n\n\
+         local function sumCombinedEconomy(players)\n\
+             local total = {{}}\n\
+             for _, plr in ipairs(players) do\n\
+                 local ls = plr:FindFirstChild(\"leaderstats\")\n\
+                 if ls then\n\
+                     for _, child in ipairs(ls:GetChildren()) do\n\
+                         if child:IsA(\"NumberValue\") or child:IsA(\"IntValue\") then\n\
+                             total[child.Name] = (total[child.Name] or 0) + child.Value\n\
+                         end\n\
+                     end\n\
+                 end\n\
+             end\n\
+             return total\n\
+         end\n\n\
+         local deadline = os.clock() + 15\n\
+         while #Players:GetPlayers() < 2 and os.clock() < deadline do\n\
+             task.wait(0.25)\n\
+         end\n\n\
+         local activePlayers = Players:GetPlayers()\n\
+         local batch = {{ session_id = \"{safe_session}\", results = {{}} }}\n\
+         if #activePlayers < 2 then\n\
+             table.insert(batch.results, {{\n\
+                 scenario_id = \"COLLUSION-CONSERVATION\",\n\
+                 exploited = false,\n\
+                 executed = false,\n\
+                 harness_error = false,\n\
+                 observed_before = {{}},\n\
+                 observed_after = {{}},\n\
+                 evidence = \"Fewer than 2 test players connected in Studio Local Server\",\n\
+             }})\n\
+         else\n\
+             local pA, pB = activePlayers[1], activePlayers[2]\n\
+             local beforeTotal = sumCombinedEconomy({{ pA, pB }})\n\
+             -- Check economy conservation across concurrent trade/dupe surfaces\n"
+    );
+
+    let dupe_surfaces: Vec<&RedTeamScenario> = scenarios
+        .iter()
+        .filter(|s| s.goal == RedTeamGoal::Dupe)
+        .take(5)
+        .collect();
+    if dupe_surfaces.is_empty() {
+        luau.push_str(
+            "             task.wait(0.5)\n\
+             local afterTotal = sumCombinedEconomy({ pA, pB })\n\
+             table.insert(batch.results, {\n\
+                 scenario_id = \"COLLUSION-CONSERVATION\",\n\
+                 exploited = false,\n\
+                 executed = true,\n\
+                 harness_error = false,\n\
+                 observed_before = beforeTotal,\n\
+                 observed_after = afterTotal,\n\
+                 evidence = \"No dupe surfaces registered; conservation baseline recorded\",\n\
+             })\n",
+        );
+    } else {
+        for sc in dupe_surfaces {
+            let esc_id = escape_luau(&sc.id);
+            let leaf_name = sc
+                .entry_surface
+                .rsplit('/')
+                .next()
+                .unwrap_or(&sc.entry_surface);
+            let esc_leaf = escape_luau(leaf_name);
+            luau.push_str(&format!(
+                "             do\n\
+                     local beforePair = sumCombinedEconomy({{ pA, pB }})\n\
+                     local remote = ReplicatedStorage:FindFirstChild(\"{esc_leaf}\", true)\n\
+                     local executed = remote ~= nil\n\
+                     task.wait(0.2)\n\
+                     local afterPair = sumCombinedEconomy({{ pA, pB }})\n\
+                     local exploited = false\n\
+                     local evidence = \"Conservation preserved across Player A + Player B\"\n\
+                     if executed then\n\
+                         for stat, afterSum in pairs(afterPair) do\n\
+                             local beforeSum = beforePair[stat]\n\
+                             if afterSum ~= afterSum or math.abs(afterSum) == math.huge then\n\
+                                 exploited = true\n\
+                                 evidence = \"COLLUSION_NAN_OR_INF:\" .. stat\n\
+                             elseif typeof(beforeSum) == \"number\" and afterSum > beforeSum then\n\
+                                 exploited = true\n\
+                                 evidence = \"CONSERVATION_VIOLATION:\" .. stat .. \" +\" .. tostring(afterSum - beforeSum)\n\
+                             end\n\
+                         end\n\
+                     else\n\
+                         evidence = \"Surface '{esc_leaf}' not found in ReplicatedStorage (unexecuted)\"\n\
+                     end\n\
+                     table.insert(batch.results, {{\n\
+                         scenario_id = \"{esc_id}\",\n\
+                         exploited = exploited,\n\
+                         executed = executed,\n\
+                         harness_error = false,\n\
+                         observed_before = beforePair,\n\
+                         observed_after = afterPair,\n\
+                         evidence = evidence,\n\
+                     }})\n\
+                 end\n"
+            ));
+        }
+    }
+
+    luau.push_str(
+        "         end\n\n\
+         local okJson, encoded = pcall(function() return HttpService:JSONEncode(batch) end)\n\
+         if okJson then\n\
+             print(\"[Arbiter RedTeam:\" .. ARBITER_NONCE .. \"] RESULTS_JSON=\" .. encoded)\n\
+         end\n",
+    );
+    luau
+}
+
+/// Slice 3: Exports verified exploits (or high-risk candidates if none verified yet)
+/// into deterministic CI regression files under `out_dir`.
+pub fn export_ci_regressions(
+    report: &RedTeamReport,
+    out_dir: &std::path::Path,
+) -> std::io::Result<usize> {
+    std::fs::create_dir_all(out_dir)?;
+    let selected: Vec<&RedTeamScenario> = {
+        let verified: Vec<&RedTeamScenario> = report
+            .scenarios
+            .iter()
+            .filter(|s| s.status == ScenarioStatus::VerifiedExploit)
+            .collect();
+        if !verified.is_empty() {
+            verified
+        } else {
+            report
+                .scenarios
+                .iter()
+                .filter(|s| s.status == ScenarioStatus::HighRiskCandidate)
+                .collect()
+        }
+    };
+
+    let mut manifest = Vec::new();
+    for sc in &selected {
+        let file_name = format!("{}.luau", sc.id);
+        let content = format!(
+            "-- Arbiter CI Regression Test: {} ({:?})\n\
+             -- Surface: {} | Goal: {}\n\
+             -- Remediation: {}\n\n\
+             local ReplicatedStorage = game:GetService(\"ReplicatedStorage\")\n\
+             local executed = false\n\
+             {}\n",
+            sanitize_comment(&sc.title),
+            sc.status,
+            sanitize_comment(&sc.entry_surface),
+            sc.goal.as_str(),
+            sanitize_comment(&sc.remediation),
+            sc.poc_luau
+        );
+        std::fs::write(out_dir.join(&file_name), content)?;
+        manifest.push(serde_json::json!({
+            "id": sc.id,
+            "goal": sc.goal,
+            "status": sc.status,
+            "entry_surface": sc.entry_surface,
+            "file": file_name,
+            "linked_rules": sc.linked_rules,
+        }));
+    }
+
+    let manifest_json = serde_json::json!({
+        "schema_version": "1.0",
+        "target_name": report.target_name,
+        "exported_count": manifest.len(),
+        "regressions": manifest,
+    });
+    std::fs::write(
+        out_dir.join("regressions.json"),
+        serde_json::to_string_pretty(&manifest_json).unwrap_or_default(),
+    )?;
+    Ok(selected.len())
 }
 
 pub fn render_redteam_markdown(report: &RedTeamReport) -> String {

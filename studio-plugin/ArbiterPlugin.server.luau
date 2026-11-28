@@ -11,6 +11,7 @@ local ProximityPromptService = game:GetService("ProximityPromptService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local ScriptEditorService = game:GetService("ScriptEditorService")
+local ServerScriptService = game:GetService("ServerScriptService")
 local StarterPlayer = game:GetService("StarterPlayer")
 
 local LOOPBACK_BASE = "http://127.0.0.1:49122"
@@ -282,23 +283,26 @@ local function applyVerifiedPatch(robloxPath: string, patchedSource: string): (b
 	return false, tostring(err)
 end
 
-local function installRedTeamHarness(harnessSource: string): (boolean, string)
-	local sps = StarterPlayer:FindFirstChild("StarterPlayerScripts")
-	if not sps then
-		return false, "StarterPlayerScripts not found"
-	end
-	local nonce = HttpService:GenerateGUID(false)
+local function installHarnessScript(
+	parentInst: Instance,
+	scriptName: string,
+	className: string,
+	harnessSource: string,
+	label: string
+): (boolean, string)
+	local nonce = if activeRedTeamNonce ~= "" then activeRedTeamNonce else HttpService:GenerateGUID(false)
 	local authenticatedSource = string.gsub(harnessSource, "__ARBITER_NONCE__", nonce)
-	local recording = ChangeHistoryService:TryBeginRecording("ArbiterRedTeam", "Install Arbiter Red-Team harness")
+	local recording = ChangeHistoryService:TryBeginRecording("ArbiterRedTeam", label)
 	local ok, err = pcall(function()
-		local existing = sps:FindFirstChild("ArbiterRedTeamHarness")
-		local scriptInst: LocalScript
-		if existing and existing:IsA("LocalScript") then
-			scriptInst = existing
+		local existing = parentInst:FindFirstChild(scriptName)
+		local scriptInst: LuaSourceContainer
+		if existing and existing:IsA(className) then
+			scriptInst = existing :: LuaSourceContainer
 		else
-			scriptInst = Instance.new("LocalScript")
-			scriptInst.Name = "ArbiterRedTeamHarness"
-			scriptInst.Parent = sps
+			local created = Instance.new(className) :: LuaSourceContainer
+			created.Name = scriptName
+			created.Parent = parentInst
+			scriptInst = created
 		end
 		ScriptEditorService:UpdateSourceAsync(scriptInst, function(_old: string)
 			return authenticatedSource
@@ -313,9 +317,29 @@ local function installRedTeamHarness(harnessSource: string): (boolean, string)
 	if ok then
 		activeRedTeamNonce = nonce
 		plugin:SetSetting("ArbiterRedTeamNonce", nonce)
-		return true, "Installed StarterPlayerScripts/ArbiterRedTeamHarness (press Play Solo to run)"
+		return true, "Installed " .. parentInst.Name .. "/" .. scriptName
 	end
 	return false, tostring(err)
+end
+
+local function installRedTeamHarness(harnessSource: string): (boolean, string)
+	local sps = StarterPlayer:FindFirstChild("StarterPlayerScripts")
+	if not sps then
+		return false, "StarterPlayerScripts not found"
+	end
+	return installHarnessScript(sps, "ArbiterRedTeamHarness", "LocalScript", harnessSource, "Install Arbiter Red-Team harness")
+end
+
+local function installExplorerHarness(harnessSource: string): (boolean, string)
+	local sps = StarterPlayer:FindFirstChild("StarterPlayerScripts")
+	if not sps then
+		return false, "StarterPlayerScripts not found"
+	end
+	return installHarnessScript(sps, "ArbiterExplorerHarness", "LocalScript", harnessSource, "Install Arbiter Autonomous Explorer")
+end
+
+local function installCollusionHarness(harnessSource: string): (boolean, string)
+	return installHarnessScript(ServerScriptService, "ArbiterCollusionHarness", "Script", harnessSource, "Install Arbiter 2-Client Collusion harness")
 end
 
 local function ackCommand(sessionToken: string, cmdId: any, applied: boolean, msg: string)
@@ -374,6 +398,14 @@ local function pollOnce(sessionToken: string)
 		local applied, msg = installRedTeamHarness(cmd.harness_luau)
 		statusLabel.Text = (if applied then " [REDTEAM] " else " [ERR] ") .. msg
 		ackCommand(sessionToken, cmd.id, applied, msg)
+	elseif cmd.action == "run_explorer_harness" and type(cmd.harness_luau) == "string" then
+		local applied, msg = installExplorerHarness(cmd.harness_luau)
+		statusLabel.Text = (if applied then " [EXPLORE] " else " [ERR] ") .. msg
+		ackCommand(sessionToken, cmd.id, applied, msg)
+	elseif cmd.action == "run_collusion_harness" and type(cmd.harness_luau) == "string" then
+		local applied, msg = installCollusionHarness(cmd.harness_luau)
+		statusLabel.Text = (if applied then " [COLLUSION] " else " [ERR] ") .. msg
+		ackCommand(sessionToken, cmd.id, applied, msg)
 	end
 end
 
@@ -428,15 +460,28 @@ local logConn = LogService.MessageOut:Connect(function(message: string, _msgType
 	if activeToken == "" or activeRedTeamNonce == "" then
 		return
 	end
-	local expectedPrefix = "[Arbiter RedTeam:" .. activeRedTeamNonce .. "] RESULTS_JSON="
-	local pos = string.find(message, expectedPrefix, 1, true)
-	if not pos then
-		return
+	local resultsPrefix = "[Arbiter RedTeam:" .. activeRedTeamNonce .. "] RESULTS_JSON="
+	local tracePrefix = "[Arbiter RedTeam:" .. activeRedTeamNonce .. "] TRACE_JSON="
+	local endpoint = ""
+	local jsonBody = ""
+
+	local rPos = string.find(message, resultsPrefix, 1, true)
+	if rPos then
+		endpoint = "/api/studio/redteam-result"
+		jsonBody = string.sub(message, rPos + #resultsPrefix)
+	else
+		local tPos = string.find(message, tracePrefix, 1, true)
+		if tPos then
+			endpoint = "/api/studio/trace"
+			jsonBody = string.sub(message, tPos + #tracePrefix)
+		else
+			return
+		end
 	end
-	local jsonBody = string.sub(message, pos + #expectedPrefix)
+
 	pcall(function()
 		HttpService:RequestAsync({
-			Url = LOOPBACK_BASE .. "/api/studio/redteam-result",
+			Url = LOOPBACK_BASE .. endpoint,
 			Method = "POST",
 			Headers = {
 				["Content-Type"] = "application/json",
@@ -445,7 +490,9 @@ local logConn = LogService.MessageOut:Connect(function(message: string, _msgType
 			Body = jsonBody,
 		})
 	end)
-	statusLabel.Text = " [REDTEAM] Posted verified Studio results to Arbiter!"
+	statusLabel.Text = if endpoint == "/api/studio/trace"
+		then " [EXPLORE] Uploaded autonomous Phase-1 trace to Arbiter!"
+		else " [REDTEAM] Posted verified Studio results to Arbiter!"
 end)
 
 plugin.Unloading:Connect(function()

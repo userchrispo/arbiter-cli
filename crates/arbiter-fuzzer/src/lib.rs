@@ -261,5 +261,18 @@ mod tests {
         );
         let md = redteam::render_redteam_markdown(&rt);
         assert!(md.contains(&first_id) && md.contains("VerifiedExploit"));
+
+        // Slice 3: Explorer & 2-Client Collusion harnesses parse cleanly with full_moon
+        let rt_collusion = redteam::generate_redteam_report_with_options(
+            &report,
+            Some(&trace),
+            &goals,
+            redteam::RedTeamMode::Collusion,
+            2,
+        );
+        assert!(full_moon::parse(&rt_collusion.explorer_harness_luau).is_ok());
+        let collusion_src = rt_collusion.collusion_harness_luau.as_deref().unwrap();
+        assert!(full_moon::parse(collusion_src).is_ok());
+        assert!(collusion_src.contains("RunService:IsServer()"));
     }
 }
