@@ -891,32 +891,12 @@ fn check_economy_nan(
             continue;
         }
         let sink_no_idx = strip_brackets(lines[idx]);
-        let target_param: Option<String> = cparams
+        // Map each tainted identifier (client param or local alias) back to its root client parameter.
+        // Bracketed table lookups (e.g. `REWARD_TABLE[itemId]`) are stripped so server catalogs stay safe.
+        let mut tainted_map: Vec<(String, String)> = cparams
             .iter()
-            .find(|p| contains_ident(&sink_no_idx, p))
-            .or_else(|| {
-                cparams.iter().find(|p| {
-                    block_lines.iter().any(|l| {
-                        let clean_l = strip_brackets(l);
-                        contains_ident(&clean_l, p)
-                            && (clean_l.contains('*')
-                                || clean_l.contains("-=")
-                                || clean_l.contains("+=")
-                                || clean_l.contains("<= 0")
-                                || clean_l.contains("< 1"))
-                    })
-                })
-            })
-            .or_else(|| cparams.last())
-            .cloned();
-
-        // Track local aliases of all client parameters (e.g. `local count = qty` or
-        // `local debit = payload[itemId]`) while ignoring server-table lookups like `REWARD_TABLE[itemId]`.
-        let mut tainted_idents: Vec<String> = if !cparams.is_empty() {
-            cparams.clone()
-        } else {
-            target_param.iter().cloned().collect()
-        };
+            .map(|p| (p.clone(), p.clone()))
+            .collect();
         for l in block_lines {
             let trimmed = l.trim();
             if let Some(rest) = trimmed.strip_prefix("local ") {
@@ -925,20 +905,53 @@ fn check_economy_nan(
                     let clean_rhs = strip_brackets(rhs);
                     if !alias.is_empty()
                         && alias.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                        && tainted_idents.iter().any(|t| contains_ident(&clean_rhs, t))
-                        && !tainted_idents.iter().any(|t| t == alias)
+                        && !tainted_map.iter().any(|(id, _)| id == alias)
                     {
-                        tainted_idents.push(alias.to_string());
+                        if let Some((_, root)) = tainted_map
+                            .iter()
+                            .find(|(id, _)| contains_ident(&clean_rhs, id))
+                            .cloned()
+                        {
+                            tainted_map.push((alias.to_string(), root));
+                        }
                     }
                 }
             }
         }
-        let param_used_in_math = if tainted_idents.is_empty() {
+
+        // Resolve target_param via the sink line or arithmetic lines (including aliases),
+        // and omit target_param when the parameter is a struct/table (e.g. ByteNet `data.quantity`)
+        // so `arbiter-patcher` never inserts a scalar `typeof(data) ~= "number"` guard on a table.
+        let target_param: Option<String> = tainted_map
+            .iter()
+            .find(|(id, _)| contains_ident(&sink_no_idx, id))
+            .map(|(_, root)| root)
+            .or_else(|| {
+                tainted_map
+                    .iter()
+                    .find(|(id, _)| {
+                        block_lines.iter().any(|l| {
+                            let clean_l = strip_brackets(l);
+                            contains_ident(&clean_l, id)
+                                && (clean_l.contains('*')
+                                    || clean_l.contains("-=")
+                                    || clean_l.contains("+=")
+                                    || clean_l.contains("<= 0")
+                                    || clean_l.contains("< 1"))
+                        })
+                    })
+                    .map(|(_, root)| root)
+            })
+            .or_else(|| cparams.last())
+            .filter(|p| !block_src.contains(&format!("{p}.")))
+            .cloned();
+
+        let param_used_in_math = if tainted_map.is_empty() {
             true
         } else {
             block_lines.iter().any(|l| {
                 let clean_l = strip_brackets(l);
-                tainted_idents.iter().any(|p| contains_ident(&clean_l, p))
+                tainted_map.iter().any(|(id, _)| contains_ident(&clean_l, id))
                     && (clean_l.contains('*')
                         || clean_l.contains("-=")
                         || clean_l.contains("+=")
