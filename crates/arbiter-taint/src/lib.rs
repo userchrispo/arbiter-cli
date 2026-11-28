@@ -609,17 +609,8 @@ fn extract_first_handler_client_params(src: &str) -> Vec<String> {
     };
 
     if let Some(raw_params) = params_slice {
-        let first_param = raw_params
+        let all_params: Vec<String> = raw_params
             .split(',')
-            .next()
-            .and_then(|p| p.split(':').next())
-            .map(str::trim)
-            .unwrap_or("");
-        // Skip sender (`player`), or both `self` and `player` for dot-defined methods `fn Svc.Client.Foo(self, player, ...)`
-        let skip_count = if first_param == "self" { 2 } else { 1 };
-        return raw_params
-            .split(',')
-            .skip(skip_count)
             .filter_map(|p| {
                 let name = p.split(':').next()?.trim();
                 if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
@@ -629,6 +620,21 @@ fn extract_first_handler_client_params(src: &str) -> Vec<String> {
                 }
             })
             .collect();
+        // ByteNet `.listen(function(data, player))` passes client payload first and `player` second.
+        if src.contains(".listen(") {
+            return match all_params.len() {
+                0 => Vec::new(),
+                1 => all_params,
+                _ => all_params[..1].to_vec(),
+            };
+        }
+        // Skip sender (`player`), or both `self` and `player` for dot-defined methods `fn Svc.Client.Foo(self, player, ...)`
+        let skip_count = if all_params.first().map(String::as_str) == Some("self") {
+            2
+        } else {
+            1
+        };
+        return all_params.into_iter().skip(skip_count).collect();
     }
     Vec::new()
 }
@@ -650,13 +656,14 @@ fn extract_enclosing_handler_client_params(lines: &[&str], target_idx: usize) ->
     let start = target_idx.min(lines.len().saturating_sub(1));
     for i in (0..=start).rev() {
         let line = lines[i];
-        let is_handler = line.contains(".OnServerEvent")
-            || line.contains(".OnServerInvoke")
-            || line.contains(".Triggered")
-            || line.contains(".MouseClick")
-            || line.contains(".listen(")
-            || line.contains(".SetCallback(")
-            || line.contains(".Client:");
+        let is_handler = !line.contains(":Wait()")
+            && (line.contains(".OnServerEvent")
+                || line.contains(".OnServerInvoke")
+                || line.contains(".Triggered:Connect")
+                || line.contains(".MouseClick:Connect")
+                || line.contains(".listen(")
+                || line.contains(".SetCallback(")
+                || line.contains(".Client:"));
         if is_handler {
             let slice = lines[i..=start].join("\n");
             return extract_first_handler_client_params(&slice);
@@ -903,9 +910,13 @@ fn check_economy_nan(
             .or_else(|| cparams.last())
             .cloned();
 
-        // Track local aliases of client parameters (e.g. `local count = qty`) so
-        // aliased values reaching economy math are not missed.
-        let mut tainted_idents: Vec<String> = target_param.iter().cloned().collect();
+        // Track local aliases of all client parameters (e.g. `local count = qty` or
+        // `local debit = payload[itemId]`) while ignoring server-table lookups like `REWARD_TABLE[itemId]`.
+        let mut tainted_idents: Vec<String> = if !cparams.is_empty() {
+            cparams.clone()
+        } else {
+            target_param.iter().cloned().collect()
+        };
         for l in block_lines {
             let trimmed = l.trim();
             if let Some(rest) = trimmed.strip_prefix("local ") {
