@@ -83,6 +83,7 @@ traceBtn.Parent = widget
 
 local activeToken: string = tokenBox.Text
 local activeRedTeamNonce: string = tostring(plugin:GetSetting("ArbiterRedTeamNonce") or "")
+local activeRedTeamRunId: string = tostring(plugin:GetSetting("ArbiterRedTeamRunId") or "")
 local polling = false
 local recordingTrace = false
 local traceStartClock = 0
@@ -395,14 +396,29 @@ local function pollOnce(sessionToken: string)
 		statusLabel.Text = (if applied then " [OK] " else " [ERR] ") .. msg
 		ackCommand(sessionToken, cmd.id, applied, msg)
 	elseif cmd.action == "run_redteam_harness" and type(cmd.harness_luau) == "string" then
+		local runId = if type(cmd.runId) == "string" and cmd.runId ~= "" then cmd.runId elseif type(cmd.run_id) == "string" and cmd.run_id ~= "" then cmd.run_id else ""
+		if runId ~= "" then
+			activeRedTeamRunId = runId
+			plugin:SetSetting("ArbiterRedTeamRunId", runId)
+		end
 		local applied, msg = installRedTeamHarness(cmd.harness_luau)
 		statusLabel.Text = (if applied then " [REDTEAM] " else " [ERR] ") .. msg
 		ackCommand(sessionToken, cmd.id, applied, msg)
 	elseif cmd.action == "run_explorer_harness" and type(cmd.harness_luau) == "string" then
+		local runId = if type(cmd.runId) == "string" and cmd.runId ~= "" then cmd.runId elseif type(cmd.run_id) == "string" and cmd.run_id ~= "" then cmd.run_id else ""
+		if runId ~= "" then
+			activeRedTeamRunId = runId
+			plugin:SetSetting("ArbiterRedTeamRunId", runId)
+		end
 		local applied, msg = installExplorerHarness(cmd.harness_luau)
 		statusLabel.Text = (if applied then " [EXPLORE] " else " [ERR] ") .. msg
 		ackCommand(sessionToken, cmd.id, applied, msg)
 	elseif cmd.action == "run_collusion_harness" and type(cmd.harness_luau) == "string" then
+		local runId = if type(cmd.runId) == "string" and cmd.runId ~= "" then cmd.runId elseif type(cmd.run_id) == "string" and cmd.run_id ~= "" then cmd.run_id else ""
+		if runId ~= "" then
+			activeRedTeamRunId = runId
+			plugin:SetSetting("ArbiterRedTeamRunId", runId)
+		end
 		local applied, msg = installCollusionHarness(cmd.harness_luau)
 		statusLabel.Text = (if applied then " [COLLUSION] " else " [ERR] ") .. msg
 		ackCommand(sessionToken, cmd.id, applied, msg)
@@ -479,6 +495,24 @@ local logConn = LogService.MessageOut:Connect(function(message: string, _msgType
 		end
 	end
 
+	local postBody = jsonBody
+	if activeRedTeamRunId ~= "" then
+		local decOk, decoded = pcall(function()
+			return HttpService:JSONDecode(jsonBody)
+		end)
+		if decOk and type(decoded) == "table" then
+			if decoded.run_id == nil or decoded.run_id == "" then
+				decoded.run_id = activeRedTeamRunId
+			end
+			local encOk, reencoded = pcall(function()
+				return HttpService:JSONEncode(decoded)
+			end)
+			if encOk then
+				postBody = reencoded
+			end
+		end
+	end
+
 	pcall(function()
 		HttpService:RequestAsync({
 			Url = LOOPBACK_BASE .. endpoint,
@@ -487,7 +521,7 @@ local logConn = LogService.MessageOut:Connect(function(message: string, _msgType
 				["Content-Type"] = "application/json",
 				["Authorization"] = "Bearer " .. activeToken,
 			},
-			Body = jsonBody,
+			Body = postBody,
 		})
 	end)
 	statusLabel.Text = if endpoint == "/api/studio/trace"

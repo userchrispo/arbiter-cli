@@ -29,6 +29,28 @@ where
     }
 }
 
+/// Accept JSON arrays OR empty JSON objects `{}` (produced by some Luau/Lune encoders for `{}`).
+fn deserialize_luau_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::Object(map) if map.is_empty() => Ok(Vec::new()),
+        serde_json::Value::Array(arr) => arr
+            .into_iter()
+            .map(serde_json::from_value)
+            .collect::<Result<Vec<T>, _>>()
+            .map_err(serde::de::Error::custom),
+        other => Err(serde::de::Error::custom(format!(
+            "expected JSON array or empty object, got {}",
+            other
+        ))),
+    }
+}
+
 fn stable_scenario_id(goal: RedTeamGoal, technique: &str, entry_surface: &str, title: &str) -> String {
     // Deterministic 64-bit FNV-1a hash so scenario IDs stay stable across plan/goal changes
     let mut hash: u64 = 0xcbf29ce484222325;
@@ -59,9 +81,9 @@ pub struct TraceEvent {
     pub kind: TraceEventKind,
     pub target_path: String,
     pub remote_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_luau_vec")]
     pub args: Vec<serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_luau_vec")]
     pub arg_types: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_economy_map")]
     pub economy_before: BTreeMap<String, f64>,
@@ -86,7 +108,7 @@ pub struct TraceSession {
     pub initial_economy: BTreeMap<String, f64>,
     #[serde(default, deserialize_with = "deserialize_economy_map")]
     pub final_economy: BTreeMap<String, f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_luau_vec")]
     pub events: Vec<TraceEvent>,
 }
 
@@ -503,7 +525,7 @@ pub fn generate_redteam_report_with_options(
                 } else {
                     format!(
                         "local target = workspace:FindFirstChild(\"{esc_remote}\", true)\n\
-                         local fireClick = (getfenv and getfenv(0) and getfenv(0).fireclickdetector) or nil\n\
+                         local fireClick = (getfenv and ((getfenv(1) and getfenv(1).fireclickdetector) or (getfenv(0) and getfenv(0).fireclickdetector))) or _G.fireclickdetector or nil\n\
                          if target and target:IsA(\"ClickDetector\") and typeof(fireClick) == \"function\" then\n\
                              executed = true\n\
                              pcall(function() fireClick(target) end)\n\
@@ -713,18 +735,33 @@ pub fn generate_redteam_report_with_options(
             "FireServer"
         };
         let linked = find_linked_rules(report, &r.name, &[]);
+        let low_name = r.name.to_ascii_lowercase();
+        let is_dupe_surface = low_name.contains("trade")
+            || low_name.contains("claim")
+            || low_name.contains("daily")
+            || low_name.contains("reward")
+            || low_name.contains("transfer")
+            || low_name.contains("dupe")
+            || linked.iter().any(|id| id == "ARB-003" || id == "ARB-018");
+        let probe_goal = if is_dupe_surface && active_goals.contains(&RedTeamGoal::Dupe) {
+            RedTeamGoal::Dupe
+        } else {
+            RedTeamGoal::Currency
+        };
         let poc = format!(
             "local remote = ReplicatedStorage:FindFirstChild(\"{esc}\", true)\n\
              if remote then\n\
                  executed = true\n\
+                 pcall(function() remote:{call_method}(\"ArbiterRedTeam\", -1000000) end)\n\
+                 pcall(function() remote:{call_method}(-1000000) end)\n\
                  pcall(function() remote:{call_method}(\"ArbiterRedTeam\", 0/0, -1000000) end)\n\
                  pcall(function() remote:{call_method}(\"\\255\\254ArbiterDup\", buffer.create(1)) end)\n\
              end"
         );
         push_scenario(
-            RedTeamGoal::Currency,
+            probe_goal,
             format!("Unexercised surface probe on {} ({:?})", r.name, r.adapter),
-            r.source_path.clone(),
+            format!("ReplicatedStorage/{}", r.name),
             "ledger_surface_probe",
             linked,
             vec![
@@ -856,11 +893,12 @@ fn build_studio_attack_harness(
          local function detectExploit(technique, beforeSnap, afterSnap, expectedDelta)\n\
              for stat, afterVal in pairs(afterSnap) do\n\
                  local beforeVal = beforeSnap[stat]\n\
-                 if afterVal ~= afterVal or math.abs(afterVal) == math.huge then\n\
+                 local wasAlreadyCorrupt = typeof(beforeVal) == \"number\" and (beforeVal ~= beforeVal or math.abs(beforeVal) == math.huge)\n\
+                 if (afterVal ~= afterVal or math.abs(afterVal) == math.huge) and not wasAlreadyCorrupt then\n\
                      return true, \"ECONOMY_NAN_OR_INF:\" .. stat\n\
-                 elseif typeof(beforeVal) == \"number\" and technique == \"payload_tampering\" and afterVal > beforeVal then\n\
-                     return true, \"NEGATIVE_QTY_GAIN:\" .. stat\n\
-                 elseif typeof(beforeVal) == \"number\" and technique == \"heartbeat_race_burst\" then\n\
+                 elseif typeof(beforeVal) == \"number\" and not wasAlreadyCorrupt and (technique == \"payload_tampering\" or technique == \"ledger_surface_probe\" or technique == \"out_of_order_sequence\") and afterVal > beforeVal then\n\
+                     return true, \"UNEXPECTED_GAIN:\" .. stat .. \"=\" .. tostring(afterVal - beforeVal)\n\
+                 elseif typeof(beforeVal) == \"number\" and not wasAlreadyCorrupt and technique == \"heartbeat_race_burst\" then\n\
                      local delta = afterVal - beforeVal\n\
                      local expected = expectedDelta and expectedDelta[stat] or nil\n\
                      if typeof(expected) == \"number\" and expected > 0 and delta > expected * 1.5 then\n\
@@ -1030,22 +1068,22 @@ pub fn build_autonomous_explorer_harness(target_name: &str, max_duration_sec: u3
          -- 1. Walk to and interact with ProximityPrompts in Workspace\n\
          for _, desc in ipairs(workspace:GetDescendants()) do\n\
              if os.clock() - startClock >= MAX_DURATION then break end\n\
-             if desc:IsA(\"ProximityPrompt\") and desc.Enabled then\n\
+             if desc:IsA(\"ProximityPrompt\") and desc.Enabled and desc.HoldDuration <= 5 then\n\
                  local parentPart = desc.Parent\n\
                  if parentPart and parentPart:IsA(\"BasePart\") then\n\
                      walkNear(parentPart.Position)\n\
                      local beforeSnap = snapshotEconomy()\n\
                      pcall(function()\n\
                          desc:InputHoldBegin()\n\
-                         task.wait(math.min(desc.HoldDuration + 0.1, 1.5))\n\
+                         task.wait(desc.HoldDuration + 0.1)\n\
                          desc:InputHoldEnd()\n\
                      end)\n\
                      recordAction(\"proximity_prompt\", desc:GetFullName(), desc.Name, {{ desc.ActionText }}, {{ \"string\" }}, beforeSnap)\n\
                  end\n\
              end\n\
          end\n\n\
-         -- 2. Walk to ClickDetectors in Workspace (only record if test runner exposes fireclickdetector)
-         local fireClick = (getfenv and getfenv(0) and getfenv(0).fireclickdetector) or nil
+         -- 2. Walk to ClickDetectors in Workspace (only record if test runner exposes fireclickdetector)\n\
+         local fireClick = (getfenv and ((getfenv(1) and getfenv(1).fireclickdetector) or (getfenv(0) and getfenv(0).fireclickdetector))) or _G.fireclickdetector or nil\n\
          for _, desc in ipairs(workspace:GetDescendants()) do
              if os.clock() - startClock >= MAX_DURATION then break end
              if desc:IsA(\"ClickDetector\") then
