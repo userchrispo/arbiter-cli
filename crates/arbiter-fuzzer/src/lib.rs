@@ -1,3 +1,5 @@
+pub mod redteam;
+
 use arbiter_adapters::{AdapterKind, DiscoveredRemote};
 use arbiter_taint::ScanReport;
 use serde::{Deserialize, Serialize};
@@ -211,5 +213,28 @@ mod tests {
         let oc = generate_fuzz_harness_with_mode(&report, FuzzMode::OpenCloudServer);
         assert!(!oc.harness_luau.contains(":FireServer("));
         assert!(full_moon::parse(&oc.harness_luau).is_ok());
+
+        let trace = redteam::sample_trace_session();
+        let goals = redteam::RedTeamGoal::parse_csv("dupe,currency,bypass,dos");
+        let mut rt = redteam::generate_redteam_report(&report, Some(&trace), &goals);
+        assert!(rt.scenarios.len() >= 5);
+        assert!(full_moon::parse(&rt.studio_attack_harness_luau).is_ok());
+
+        let first_id = rt.scenarios[0].id.clone();
+        let batch = redteam::StudioVerificationBatch {
+            session_id: trace.session_id.clone(),
+            results: vec![redteam::StudioScenarioResult {
+                scenario_id: first_id.clone(),
+                exploited: true,
+                harness_error: false,
+                observed_before: trace.initial_economy.clone(),
+                observed_after: [("Coins".to_string(), 999999.0)].into_iter().collect(),
+                evidence: "NEGATIVE_QTY_GAIN:Coins".into(),
+            }],
+        };
+        redteam::apply_verification_results(&mut rt, &batch);
+        assert_eq!(rt.summary.verified_exploits, 1);
+        let md = redteam::render_redteam_markdown(&rt);
+        assert!(md.contains(&first_id) && md.contains("VerifiedExploit"));
     }
 }

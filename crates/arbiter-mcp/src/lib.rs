@@ -1,4 +1,8 @@
 use arbiter_dom::ProjectGraph;
+use arbiter_fuzzer::redteam::{
+    apply_verification_results, generate_redteam_report, RedTeamGoal, StudioVerificationBatch,
+    TraceSession,
+};
 use arbiter_fuzzer::{generate_fuzz_harness_with_mode, FuzzMode};
 use arbiter_patcher::{apply_all_patches, generate_patches};
 use arbiter_taint::{all_rules, scan_project, to_sarif_json};
@@ -116,6 +120,33 @@ pub fn handle_request(req: &Value) -> Option<Value> {
                     "name": "get_security_guide",
                     "description": "Return Arbiter's concise Roblox Luau security guardrails for writing exploit-free RemoteEvent, DataStore, and Parallel Luau code.",
                     "inputSchema": { "type": "object", "properties": {} }
+                },
+                {
+                    "name": "redteam_plan",
+                    "description": "Synthesize deterministic Phase-2 Red-Team attack scenarios and a Studio Play Solo attack harness from a place/Rojo path and optional Phase-1 trace.json.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "trace_path": { "type": "string" },
+                            "goals": { "type": "string", "description": "Comma-separated goals: dupe,currency,bypass,dos" }
+                        },
+                        "required": ["path"]
+                    }
+                },
+                {
+                    "name": "redteam_verify_poc",
+                    "description": "Merge Studio Play Solo red-team verification results JSON into a RedTeamReport to separate Verified Exploits from Blocked scenarios.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "results_path": { "type": "string" },
+                            "trace_path": { "type": "string" },
+                            "goals": { "type": "string" }
+                        },
+                        "required": ["path", "results_path"]
+                    }
                 }
             ]
         }),
@@ -287,6 +318,83 @@ fn call_tool(name: &str, args: &Value) -> Value {
                 Err(e) => tool_error(e.to_string()),
             }
         }
+        "redteam_plan" => {
+            let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let path = match validate_target_path(raw) {
+                Ok(p) => p,
+                Err(e) => return tool_error(e),
+            };
+            let trace_session = match args.get("trace_path").and_then(|v| v.as_str()) {
+                Some(tp) if !tp.trim().is_empty() => match validate_target_path(tp) {
+                    Ok(valid_tp) => match std::fs::read_to_string(&valid_tp)
+                        .map_err(|e| e.to_string())
+                        .and_then(|s| serde_json::from_str::<TraceSession>(&s).map_err(|e| e.to_string()))
+                    {
+                        Ok(t) => Some(t),
+                        Err(e) => return tool_error(format!("Invalid trace_path: {}", e)),
+                    },
+                    Err(e) => return tool_error(e),
+                },
+                _ => None,
+            };
+            let goals = RedTeamGoal::parse_csv(
+                args.get("goals")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("dupe,currency,bypass,dos"),
+            );
+            match ProjectGraph::load(&path) {
+                Ok(graph) => {
+                    let report = scan_project(&graph);
+                    let rt = generate_redteam_report(&report, trace_session.as_ref(), &goals);
+                    let text = serde_json::to_string_pretty(&rt).unwrap_or_default();
+                    json!({ "content": [{ "type": "text", "text": text }] })
+                }
+                Err(e) => tool_error(e.to_string()),
+            }
+        }
+        "redteam_verify_poc" => {
+            let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let path = match validate_target_path(raw) {
+                Ok(p) => p,
+                Err(e) => return tool_error(e),
+            };
+            let raw_res = args.get("results_path").and_then(|v| v.as_str()).unwrap_or("");
+            let res_path = match validate_target_path(raw_res) {
+                Ok(p) => p,
+                Err(e) => return tool_error(e),
+            };
+            let batch = match std::fs::read_to_string(&res_path)
+                .map_err(|e| e.to_string())
+                .and_then(|s| serde_json::from_str::<StudioVerificationBatch>(&s).map_err(|e| e.to_string()))
+            {
+                Ok(b) => b,
+                Err(e) => return tool_error(format!("Invalid results_path: {}", e)),
+            };
+            let trace_session = match args.get("trace_path").and_then(|v| v.as_str()) {
+                Some(tp) if !tp.trim().is_empty() => match validate_target_path(tp) {
+                    Ok(valid_tp) => std::fs::read_to_string(&valid_tp)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<TraceSession>(&s).ok()),
+                    Err(e) => return tool_error(e),
+                },
+                _ => None,
+            };
+            let goals = RedTeamGoal::parse_csv(
+                args.get("goals")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("dupe,currency,bypass,dos"),
+            );
+            match ProjectGraph::load(&path) {
+                Ok(graph) => {
+                    let report = scan_project(&graph);
+                    let mut rt = generate_redteam_report(&report, trace_session.as_ref(), &goals);
+                    apply_verification_results(&mut rt, &batch);
+                    let text = serde_json::to_string_pretty(&rt).unwrap_or_default();
+                    json!({ "content": [{ "type": "text", "text": text }] })
+                }
+                Err(e) => tool_error(e.to_string()),
+            }
+        }
         _ => tool_error(format!("Unknown tool: {}", name)),
     }
 }
@@ -309,7 +417,7 @@ mod tests {
 
         let tools =
             handle_request(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})).unwrap();
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 9);
 
         let denied = handle_request(&json!({
             "jsonrpc": "2.0",

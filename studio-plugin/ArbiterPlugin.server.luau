@@ -1,19 +1,26 @@
 --!strict
--- Arbiter Open-Source Roblox Studio Plugin (<200 LOC, auditable)
--- Zero external internet access: strictly loopback 127.0.0.1:49122 with per-session Bearer token.
+-- Arbiter Open-Source Roblox Studio Plugin (auditable, zero external internet access)
+-- Strictly loopback 127.0.0.1:49122 with per-session Bearer token.
+-- Features: Lossless patch bridge + Phase-1 Playtest Trace Recorder + Phase-2 Red-Team Harness runner.
 
 local ChangeHistoryService = game:GetService("ChangeHistoryService")
 local HttpService = game:GetService("HttpService")
+local LogService = game:GetService("LogService")
+local Players = game:GetService("Players")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local ScriptEditorService = game:GetService("ScriptEditorService")
+local StarterPlayer = game:GetService("StarterPlayer")
 
 local LOOPBACK_BASE = "http://127.0.0.1:49122"
 local POLL_INTERVAL_SEC = 1.5
+local MAX_TRACE_EVENTS = 250
 
 local toolbar = plugin:CreateToolbar("Arbiter")
 local scanBtn = toolbar:CreateButton(
 	"Arbiter",
-	"Open Arbiter local security workbench & Studio patch bridge",
+	"Open Arbiter local security workbench, Trace Recorder & Studio patch bridge",
 	"rbxassetid://4458901886"
 )
 
@@ -63,8 +70,23 @@ saveBtn.TextSize = 13
 saveBtn.Text = "Pair"
 saveBtn.Parent = widget
 
+local traceBtn = Instance.new("TextButton")
+traceBtn.Size = UDim2.new(1, -24, 0, 34)
+traceBtn.Position = UDim2.new(0, 12, 0, 140)
+traceBtn.BackgroundColor3 = Color3.fromRGB(59, 130, 246)
+traceBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+traceBtn.Font = Enum.Font.SourceSansBold
+traceBtn.TextSize = 13
+traceBtn.Text = "Record Phase-1 Playtest Trace"
+traceBtn.Parent = widget
+
 local activeToken: string = tokenBox.Text
 local polling = false
+local recordingTrace = false
+local traceStartClock = 0
+local traceInitialEconomy: { [string]: number } = {}
+local traceEvents: { any } = {}
+local traceConns: { RBXScriptConnection } = {}
 
 local function findScriptByPath(robloxPath: string): LuaSourceContainer?
 	local current: Instance = game
@@ -79,6 +101,156 @@ local function findScriptByPath(robloxPath: string): LuaSourceContainer?
 		return current
 	end
 	return nil
+end
+
+local function snapshotEconomy(): { [string]: number }
+	local snap: { [string]: number } = {}
+	local player = Players.LocalPlayer or Players:GetPlayers()[1]
+	if not player then
+		return snap
+	end
+	local ls = player:FindFirstChild("leaderstats")
+	if ls then
+		for _, child in ipairs(ls:GetChildren()) do
+			if child:IsA("NumberValue") or child:IsA("IntValue") then
+				snap[child.Name] = child.Value
+			end
+		end
+	end
+	return snap
+end
+
+local function serializeArgs(args: { any }): ({ any }, { string })
+	local outVals: { any } = {}
+	local outTypes: { string } = {}
+	for i, v in ipairs(args) do
+		local t = typeof(v)
+		outTypes[i] = t
+		if t == "string" or t == "number" or t == "boolean" then
+			outVals[i] = v
+		else
+			outVals[i] = tostring(v)
+		end
+	end
+	return outVals, outTypes
+end
+
+local function pushTraceEvent(kind: string, targetPath: string, remoteName: string, rawArgs: { any })
+	if not recordingTrace or #traceEvents >= MAX_TRACE_EVENTS then
+		return
+	end
+	local beforeSnap = snapshotEconomy()
+	local vals, types = serializeArgs(rawArgs)
+	local seq = #traceEvents + 1
+	local tsMs = math.floor((os.clock() - traceStartClock) * 1000)
+	local entry = {
+		seq = seq,
+		timestamp_ms = tsMs,
+		kind = kind,
+		target_path = targetPath,
+		remote_name = remoteName,
+		args = vals,
+		arg_types = types,
+		economy_before = beforeSnap,
+		economy_after = beforeSnap,
+	}
+	table.insert(traceEvents, entry)
+	traceBtn.Text = "Stop Trace (" .. tostring(#traceEvents) .. " events)"
+	task.delay(0.1, function()
+		entry.economy_after = snapshotEconomy()
+	end)
+end
+
+local function clearTraceConns()
+	for _, c in ipairs(traceConns) do
+		c:Disconnect()
+	end
+	table.clear(traceConns)
+end
+
+local function startTraceRecording()
+	clearTraceConns()
+	table.clear(traceEvents)
+	recordingTrace = true
+	traceStartClock = os.clock()
+	traceInitialEconomy = snapshotEconomy()
+	traceBtn.BackgroundColor3 = Color3.fromRGB(239, 68, 68)
+	traceBtn.Text = "Stop Trace (0 events)"
+	statusLabel.Text = " [REC] Recording Phase-1 Playtest trace..."
+
+	-- Hook ProximityPrompts
+	table.insert(
+		traceConns,
+		ProximityPromptService.PromptTriggered:Connect(function(prompt: ProximityPrompt, _player: Player)
+			pushTraceEvent("proximity_prompt", prompt:GetFullName(), prompt.Name, { prompt.ActionText })
+		end)
+	)
+
+	-- Hook server-side RemoteEvents & ClickDetectors during Studio Play Solo
+	if RunService:IsServer() then
+		for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
+			if desc:IsA("RemoteEvent") then
+				table.insert(
+					traceConns,
+					desc.OnServerEvent:Connect(function(_player: Player, ...: any)
+						pushTraceEvent("remote_event", desc:GetFullName(), desc.Name, { ... })
+					end)
+				)
+			end
+		end
+	end
+
+	for _, desc in ipairs(workspace:GetDescendants()) do
+		if desc:IsA("ClickDetector") then
+			table.insert(
+				traceConns,
+				desc.MouseClick:Connect(function(_player: Player)
+					pushTraceEvent("click_detector", desc:GetFullName(), desc.Name, {})
+				end)
+			)
+		end
+	end
+end
+
+local function stopAndUploadTrace()
+	recordingTrace = false
+	clearTraceConns()
+	traceBtn.BackgroundColor3 = Color3.fromRGB(59, 130, 246)
+	traceBtn.Text = "Record Phase-1 Playtest Trace"
+
+	local payload = {
+		schema_version = "1.0",
+		session_id = "trace-" .. tostring(os.time()),
+		place_name = game.Name,
+		place_id = game.PlaceId,
+		recorded_at = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+		duration_sec = math.max(0.1, os.clock() - traceStartClock),
+		initial_economy = traceInitialEconomy,
+		final_economy = snapshotEconomy(),
+		events = traceEvents,
+	}
+
+	if activeToken == "" then
+		statusLabel.Text = " [WARN] Captured " .. tostring(#traceEvents) .. " events; pair token to upload."
+		return
+	end
+
+	local ok, resp = pcall(function()
+		return HttpService:RequestAsync({
+			Url = LOOPBACK_BASE .. "/api/studio/trace",
+			Method = "POST",
+			Headers = {
+				["Content-Type"] = "application/json",
+				["Authorization"] = "Bearer " .. activeToken,
+			},
+			Body = HttpService:JSONEncode(payload),
+		})
+	end)
+	if ok and resp.Success then
+		statusLabel.Text = " [OK] Uploaded " .. tostring(#traceEvents) .. " trace events to Arbiter!"
+	else
+		statusLabel.Text = " [ERR] Failed to upload trace to 127.0.0.1:49122"
+	end
 end
 
 --- Applies a full_moon-verified patch inside Studio wrapped in ChangeHistoryService
@@ -105,6 +277,38 @@ local function applyVerifiedPatch(robloxPath: string, patchedSource: string): (b
 
 	if ok then
 		return true, "Patched " .. robloxPath .. " (Ctrl+Z undoable)"
+	end
+	return false, tostring(err)
+end
+
+local function installRedTeamHarness(harnessSource: string): (boolean, string)
+	local sps = StarterPlayer:FindFirstChild("StarterPlayerScripts")
+	if not sps then
+		return false, "StarterPlayerScripts not found"
+	end
+	local recording = ChangeHistoryService:TryBeginRecording("ArbiterRedTeam", "Install Arbiter Red-Team harness")
+	local ok, err = pcall(function()
+		local existing = sps:FindFirstChild("ArbiterRedTeamHarness")
+		local scriptInst: LocalScript
+		if existing and existing:IsA("LocalScript") then
+			scriptInst = existing
+		else
+			scriptInst = Instance.new("LocalScript")
+			scriptInst.Name = "ArbiterRedTeamHarness"
+			scriptInst.Parent = sps
+		end
+		ScriptEditorService:UpdateSourceAsync(scriptInst, function(_old: string)
+			return harnessSource
+		end)
+	end)
+	if recording then
+		ChangeHistoryService:FinishRecording(
+			recording,
+			if ok then Enum.FinishRecordingOperation.Commit else Enum.FinishRecordingOperation.Cancel
+		)
+	end
+	if ok then
+		return true, "Installed StarterPlayerScripts/ArbiterRedTeamHarness (press Play Solo to run)"
 	end
 	return false, tostring(err)
 end
@@ -161,6 +365,10 @@ local function pollOnce(sessionToken: string)
 		local applied, msg = applyVerifiedPatch(cmd.roblox_path, cmd.patched_source)
 		statusLabel.Text = (if applied then " [OK] " else " [ERR] ") .. msg
 		ackCommand(sessionToken, cmd.id, applied, msg)
+	elseif cmd.action == "run_redteam_harness" and type(cmd.harness_luau) == "string" then
+		local applied, msg = installRedTeamHarness(cmd.harness_luau)
+		statusLabel.Text = (if applied then " [REDTEAM] " else " [ERR] ") .. msg
+		ackCommand(sessionToken, cmd.id, applied, msg)
 	end
 end
 
@@ -177,6 +385,14 @@ local function ensurePollLoop()
 		polling = false
 	end)
 end
+
+traceBtn.MouseButton1Click:Connect(function()
+	if recordingTrace then
+		stopAndUploadTrace()
+	else
+		startTraceRecording()
+	end
+end)
 
 saveBtn.MouseButton1Click:Connect(function()
 	activeToken = string.gsub(tokenBox.Text, "^%s*(.-)%s*$", "%1")
@@ -203,6 +419,33 @@ scanBtn.Click:Connect(function()
 	end
 end)
 
+local REDTEAM_PREFIX = "[Arbiter RedTeam] RESULTS_JSON="
+local logConn = LogService.MessageOut:Connect(function(message: string, _msgType: Enum.MessageType)
+	if activeToken == "" then
+		return
+	end
+	local pos = string.find(message, REDTEAM_PREFIX, 1, true)
+	if not pos then
+		return
+	end
+	local jsonBody = string.sub(message, pos + #REDTEAM_PREFIX)
+	pcall(function()
+		HttpService:RequestAsync({
+			Url = LOOPBACK_BASE .. "/api/studio/redteam-result",
+			Method = "POST",
+			Headers = {
+				["Content-Type"] = "application/json",
+				["Authorization"] = "Bearer " .. activeToken,
+			},
+			Body = jsonBody,
+		})
+	end)
+	statusLabel.Text = " [REDTEAM] Posted Studio verification results to Arbiter!"
+end)
+
 plugin.Unloading:Connect(function()
 	polling = false
+	recordingTrace = false
+	clearTraceConns()
+	logConn:Disconnect()
 end)
