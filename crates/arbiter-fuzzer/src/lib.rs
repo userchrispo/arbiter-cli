@@ -262,17 +262,37 @@ mod tests {
         let md = redteam::render_redteam_markdown(&rt);
         assert!(md.contains(&first_id) && md.contains("VerifiedExploit"));
 
-        // Slice 3: Explorer & 2-Client Collusion harnesses parse cleanly with full_moon
+        // Slice 3: Explorer, 2-Client Collusion (with dotted Studio path), and CI regression exports parse cleanly with full_moon
+        let mut dotted_trace = trace.clone();
+        dotted_trace.events[0].target_path = "ReplicatedStorage.Remotes.BuyPet".into();
         let rt_collusion = redteam::generate_redteam_report_with_options(
             &report,
-            Some(&trace),
+            Some(&dotted_trace),
             &goals,
             redteam::RedTeamMode::Collusion,
             2,
         );
         assert!(full_moon::parse(&rt_collusion.explorer_harness_luau).is_ok());
+        assert!(rt_collusion.explorer_harness_luau.contains("VirtualInputManager"));
         let collusion_src = rt_collusion.collusion_harness_luau.as_deref().unwrap();
         assert!(full_moon::parse(collusion_src).is_ok());
         assert!(collusion_src.contains("RunService:IsServer()"));
+        assert!(collusion_src.contains("FindFirstChild(\"BuyPet\", true)"));
+        assert!(collusion_src.contains("executed = observedChange"));
+
+        let ci_dir = std::env::temp_dir().join("arbiter_ci_regression_test");
+        let _ = std::fs::remove_dir_all(&ci_dir);
+        let exported = redteam::export_ci_regressions(&rt_collusion, &ci_dir).unwrap();
+        assert!(exported > 0);
+        for entry in std::fs::read_dir(&ci_dir).unwrap() {
+            let p = entry.unwrap().path();
+            if p.extension().and_then(|e| e.to_str()) == Some("luau") {
+                let src = std::fs::read_to_string(&p).unwrap();
+                assert!(full_moon::parse(&src).is_ok(), "invalid CI Luau: {}", p.display());
+                assert!(src.contains("assert(executed"));
+                assert!(src.contains("error(\"[Arbiter CI]"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&ci_dir);
     }
 }
