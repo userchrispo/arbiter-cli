@@ -412,15 +412,60 @@ fn build_coverage_ledger(
     let mut vulnerable = 0;
     let mut waived_count = 0;
 
+    // Group remote start lines per source_path so multi-handler scripts attribute
+    // findings to the specific handler whose line span contains the finding.
+    let mut lines_by_script: std::collections::HashMap<&str, Vec<usize>> =
+        std::collections::HashMap::new();
     for r in remotes {
+        lines_by_script
+            .entry(r.source_path.as_str())
+            .or_default()
+            .push(r.line);
+    }
+    for v in lines_by_script.values_mut() {
+        v.sort_unstable();
+        v.dedup();
+    }
+
+    for r in remotes {
+        let same_script_lines = lines_by_script.get(r.source_path.as_str());
+        let is_multi_handler = same_script_lines.map(|v| v.len() > 1).unwrap_or(false);
+        let first_handler_line = same_script_lines.and_then(|v| v.first().copied());
+        let next_handler_line = same_script_lines.and_then(|v| {
+            v.iter().copied().find(|&l| l > r.line)
+        });
+        let matches_span = |line: usize| -> bool {
+            if !is_multi_handler {
+                return true;
+            }
+            // Script-level findings reported before the first handler (e.g. line 1 ARB-016/ARB-005)
+            // apply to the script's surfaces so `ledger --strict` never drops them.
+            if let Some(first) = first_handler_line {
+                if line < first {
+                    return true;
+                }
+            }
+            if line < r.line {
+                return false;
+            }
+            match next_handler_line {
+                Some(next) => line < next,
+                None => true,
+            }
+        };
+
         let matching_findings: Vec<String> = findings
             .iter()
-            .filter(|f| f.roblox_path == r.source_path || f.roblox_path.ends_with(&r.source_path))
+            .filter(|f| {
+                (f.roblox_path == r.source_path || f.roblox_path.ends_with(&r.source_path))
+                    && matches_span(f.line)
+            })
             .map(|f| f.rule_id.clone())
             .collect();
-        let matching_waived = waived
-            .iter()
-            .any(|w| w.roblox_path == r.source_path || w.roblox_path.ends_with(&r.source_path));
+        let matching_waived = waived.iter().any(|w| {
+            (w.roblox_path == r.source_path || w.roblox_path.ends_with(&r.source_path))
+                && matches_span(w.line)
+        });
 
         let status = if !matching_findings.is_empty() {
             vulnerable += 1;
@@ -548,22 +593,48 @@ fn strip_comments_preserving_lines(source: &str) -> String {
 }
 
 fn extract_first_handler_client_params(src: &str) -> Vec<String> {
-    if let Some(pos) = src.find("function(") {
+    let params_slice = if let Some(pos) = src.find("function(") {
         let rest = &src[pos + "function(".len()..];
-        if let Some(end) = rest.find(')') {
-            return rest[..end]
-                .split(',')
-                .skip(1) // skip `player`
-                .filter_map(|p| {
-                    let name = p.split(':').next()?.trim();
-                    if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                        Some(name.to_string())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+        rest.find(')').map(|end| &rest[..end])
+    } else if let Some(pos) = src.find("function ") {
+        // Named methods such as Knit `function ShopService.Client:BuyItem(player, itemId, qty)`
+        let after_fn = &src[pos + "function ".len()..];
+        let first_line = after_fn.lines().next().unwrap_or(after_fn);
+        first_line.find('(').and_then(|open| {
+            let rest = &first_line[open + 1..];
+            rest.find(')').map(|end| &rest[..end])
+        })
+    } else {
+        None
+    };
+
+    if let Some(raw_params) = params_slice {
+        let all_params: Vec<String> = raw_params
+            .split(',')
+            .filter_map(|p| {
+                let name = p.split(':').next()?.trim();
+                if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    Some(name.to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        // ByteNet `.listen(function(data, player))` passes client payload first and `player` second.
+        if src.contains(".listen(") {
+            return match all_params.len() {
+                0 => Vec::new(),
+                1 => all_params,
+                _ => all_params[..1].to_vec(),
+            };
         }
+        // Skip sender (`player`), or both `self` and `player` for dot-defined methods `fn Svc.Client.Foo(self, player, ...)`
+        let skip_count = if all_params.first().map(String::as_str) == Some("self") {
+            2
+        } else {
+            1
+        };
+        return all_params.into_iter().skip(skip_count).collect();
     }
     Vec::new()
 }
@@ -581,39 +652,21 @@ fn extract_first_call_arg(line: &str, call_prefix: &str) -> Option<String> {
     }
 }
 
-fn find_enclosing_handler_start(lines: &[&str], target_idx: usize) -> usize {
-    let start = target_idx.min(lines.len().saturating_sub(1));
-    for i in (0..=start).rev() {
-        let line = lines[i];
-        if line.contains(".OnServerEvent")
-            || line.contains(".OnServerInvoke")
-            || line.contains(".Triggered")
-            || line.contains(".MouseClick")
-            || line.contains(".listen(")
-            || line.contains(".SetCallback(")
-        {
-            return i;
-        }
-    }
-    0
-}
-
 fn extract_enclosing_handler_client_params(lines: &[&str], target_idx: usize) -> Vec<String> {
     let start = target_idx.min(lines.len().saturating_sub(1));
     for i in (0..=start).rev() {
         let line = lines[i];
-        let is_handler = line.contains(".OnServerEvent")
-            || line.contains(".OnServerInvoke")
-            || line.contains(".Triggered")
-            || line.contains(".MouseClick")
-            || line.contains(".listen(")
-            || line.contains(".SetCallback(");
+        let is_handler = !line.contains(":Wait()")
+            && (line.contains(".OnServerEvent")
+                || line.contains(".OnServerInvoke")
+                || line.contains(".Triggered:Connect")
+                || line.contains(".MouseClick:Connect")
+                || line.contains(".listen(")
+                || line.contains(".SetCallback(")
+                || line.contains(".Client:"));
         if is_handler {
             let slice = lines[i..=start].join("\n");
-            let params = extract_first_handler_client_params(&slice);
-            if !params.is_empty() {
-                return params;
-            }
+            return extract_first_handler_client_params(&slice);
         }
     }
     extract_first_handler_client_params(&lines.join("\n"))
@@ -673,6 +726,28 @@ fn contains_ident(code: &str, ident: &str) -> bool {
     false
 }
 
+/// Returns true if `code` accesses a field on standalone identifier `ident` (e.g. `data.quantity`),
+/// ignoring suffix matches like `limits.default_units.step` for `units`.
+fn contains_field_access(code: &str, ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    let bytes = code.as_bytes();
+    let ib = ident.as_bytes();
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0;
+    while i + ib.len() < bytes.len() {
+        if &bytes[i..i + ib.len()] == ib && bytes[i + ib.len()] == b'.' {
+            let before_ok = i == 0 || (!is_id(bytes[i - 1]) && bytes[i - 1] != b'.');
+            if before_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn analyze_script(script: &ScriptUnit, graph: &ProjectGraph, findings: &mut Vec<Finding>) {
     let ast_verified = full_moon::parse(&script.source).is_ok();
     let clean_source = strip_comments_preserving_lines(&script.source);
@@ -711,6 +786,39 @@ fn analyze_script(script: &ScriptUnit, graph: &ProjectGraph, findings: &mut Vec<
         }
         check_yield_hazard_toctou(&clean_script, &lines, ast_verified, findings);
     }
+}
+
+fn is_handler_start_line(line: &str) -> bool {
+    line.contains(".OnServerEvent")
+        || line.contains(".OnServerInvoke")
+        || line.contains(".Triggered")
+        || line.contains(".MouseClick")
+        || line.contains(".listen(")
+        || line.contains(".SetCallback(")
+        || line.contains(".Client:")
+}
+
+fn extract_handler_blocks(lines: &[&str]) -> Vec<(usize, usize)> {
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let starts: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| if is_handler_start_line(l) { Some(i) } else { None })
+        .collect();
+    if starts.is_empty() {
+        return vec![(0, lines.len() - 1)];
+    }
+    let mut blocks = Vec::with_capacity(starts.len());
+    for (idx, &start) in starts.iter().enumerate() {
+        let end = starts
+            .get(idx + 1)
+            .map(|&next| next.saturating_sub(1))
+            .unwrap_or(lines.len() - 1);
+        blocks.push((start, end.max(start)));
+    }
+    blocks
 }
 
 fn has_remote_entry(src: &str) -> bool {
@@ -765,14 +873,6 @@ fn check_economy_nan(
         return;
     }
 
-    let sink_line = lines.iter().position(|l| {
-        let low = l.to_ascii_lowercase();
-        (low.contains("coins") || low.contains("gems") || low.contains("cash") || low.contains("gold") || low.contains("inventory.grant") || low.contains("price *"))
-            && (low.contains("-=") || low.contains("+=") || low.contains("*") || low.contains("grant"))
-    });
-    let Some(idx) = sink_line else { return };
-
-    let cparams = extract_enclosing_handler_client_params(lines, idx);
     let strip_brackets = |s: &str| -> String {
         let mut out = String::with_capacity(s.len());
         let mut depth = 0usize;
@@ -786,89 +886,169 @@ fn check_economy_nan(
         }
         out
     };
-    let sink_no_idx = strip_brackets(lines[idx]);
-    let target_param: Option<String> = cparams
-        .iter()
-        .find(|p| contains_ident(&sink_no_idx, p))
-        .or_else(|| {
-            cparams.iter().find(|p| {
-                lines.iter().any(|l| {
-                    let clean_l = strip_brackets(l);
-                    contains_ident(&clean_l, p)
-                        && (clean_l.contains('*')
-                            || clean_l.contains("-=")
-                            || clean_l.contains("+=")
-                            || clean_l.contains("<= 0")
-                            || clean_l.contains("< 1"))
-                })
-            })
-        })
-        .or_else(|| cparams.last())
-        .cloned();
 
-    let mut mask = TaintMask::UNTRUSTED_TYPE
-        | TaintMask::MAY_BE_NAN
-        | TaintMask::MAY_BE_INF
-        | TaintMask::MAY_BE_NEGATIVE
-        | TaintMask::MAY_BE_FRACTIONAL;
-
-    if src.contains("typeof(") && src.contains("\"number\"") {
-        mask.remove(TaintMask::UNTRUSTED_TYPE);
-    }
-    let compact: String = src.chars().filter(|c| !c.is_whitespace()).collect();
-    let has_param_nan = target_param
-        .as_deref()
-        .map(|p| compact.contains(&format!("{p}~={p}")) || compact.contains(&format!("{p}=={p}")))
-        .unwrap_or(false);
-    if has_param_nan
-        || src.contains("~= qty")
-        || src.contains("~= amount")
-        || src.contains("~= count")
-        || src.contains("math.isnan")
-        || src.contains("math.isfinite")
-        || src.contains("x ~= x")
-    {
-        mask.remove(TaintMask::MAY_BE_NAN);
-    }
-    if src.contains("math.huge")
-        || src.contains("math.isfinite")
-        || src.contains("math.clamp")
-        || src.contains("> 99")
-        || src.contains("> 100")
-    {
-        mask.remove(TaintMask::MAY_BE_INF);
-    }
-    if src.contains("<= 0") || src.contains("< 1") {
-        mask.remove(TaintMask::MAY_BE_NEGATIVE);
-    }
-    if src.contains("math.floor(") {
-        mask.remove(TaintMask::MAY_BE_FRACTIONAL);
-    }
-
-    if mask.contains(TaintMask::MAY_BE_NAN) || mask.contains(TaintMask::UNTRUSTED_TYPE) {
-        // Point to the naive guard line ONLY within the enclosing handler, else the sink line
-        let handler_start = find_enclosing_handler_start(lines, idx);
-        let report_idx = lines[handler_start..=idx]
-            .iter()
-            .position(|l| l.contains("<= 0") && !l.contains("typeof("))
-            .map(|rel| handler_start + rel)
-            .unwrap_or(idx);
-        findings.push(Finding {
-            rule_id: "ARB-001".into(),
-            title: "NaN / math.huge shop quantity bypass".into(),
-            category: "Economy".into(),
-            severity: Severity::Critical,
-            confidence: Confidence::HighStatic,
-            roblox_path: script.roblox_path.clone(),
-            disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
-            line: report_idx + 1,
-            target_param: target_param.clone(),
-            code_excerpt: lines[report_idx].trim().to_string(),
-            message: "Untrusted numeric argument reaches currency/inventory math without NaN (qty ~= qty) and typeof(qty) == \"number\" checks.".into(),
-            remediation: "Guard with: if typeof(qty) ~= \"number\" or qty ~= qty or qty <= 0 or qty > 99 or math.floor(qty) ~= qty then return end".into(),
-            remaining_taint: mask_to_labels(mask),
-            ast_verified,
+    for (block_start, block_end) in extract_handler_blocks(lines) {
+        let block_lines = &lines[block_start..=block_end];
+        let block_src = block_lines.join("\n");
+        if has_custom_sanitizer(&block_src, custom_sanitizers) {
+            continue;
+        }
+        let rel_sink = block_lines.iter().position(|l| {
+            let low = l.to_ascii_lowercase();
+            (low.contains("coins")
+                || low.contains("gems")
+                || low.contains("cash")
+                || low.contains("gold")
+                || low.contains("inventory.grant")
+                || low.contains("price *"))
+                && (low.contains("-=") || low.contains("+=") || low.contains('*') || low.contains("grant"))
         });
+        let Some(rel_idx) = rel_sink else { continue };
+        let idx = block_start + rel_idx;
+
+        let cparams = extract_enclosing_handler_client_params(lines, idx);
+        // Skip handlers with no client parameters at all (e.g. ClaimDaily(player))
+        // unless the script has no handler header (single-function module).
+        if cparams.is_empty() && is_handler_start_line(lines[block_start]) {
+            continue;
+        }
+        let sink_no_idx = strip_brackets(lines[idx]);
+        // Map each tainted identifier (client param or local alias) back to its root client parameter.
+        // Bracketed table lookups (e.g. `REWARD_TABLE[itemId]`) are stripped so server catalogs stay safe.
+        let mut tainted_map: Vec<(String, String)> = cparams
+            .iter()
+            .map(|p| (p.clone(), p.clone()))
+            .collect();
+        for l in block_lines {
+            let trimmed = l.trim();
+            if let Some(rest) = trimmed.strip_prefix("local ") {
+                if let Some((lhs, rhs)) = rest.split_once('=') {
+                    let alias = lhs.split(':').next().unwrap_or("").trim();
+                    let clean_rhs = strip_brackets(rhs);
+                    if !alias.is_empty()
+                        && alias.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        && !tainted_map.iter().any(|(id, _)| id == alias)
+                    {
+                        if let Some((_, root)) = tainted_map
+                            .iter()
+                            .find(|(id, _)| contains_ident(&clean_rhs, id))
+                            .cloned()
+                        {
+                            tainted_map.push((alias.to_string(), root));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Resolve target_param via the sink line or arithmetic lines (including aliases),
+        // and omit target_param when the parameter is a struct/table (e.g. ByteNet `data.quantity`)
+        // so `arbiter-patcher` never inserts a scalar `typeof(data) ~= "number"` guard on a table.
+        let target_param: Option<String> = tainted_map
+            .iter()
+            .find(|(id, _)| contains_ident(&sink_no_idx, id))
+            .map(|(_, root)| root)
+            .or_else(|| {
+                tainted_map
+                    .iter()
+                    .find(|(id, _)| {
+                        block_lines.iter().any(|l| {
+                            let clean_l = strip_brackets(l);
+                            contains_ident(&clean_l, id)
+                                && (clean_l.contains('*')
+                                    || clean_l.contains("-=")
+                                    || clean_l.contains("+=")
+                                    || clean_l.contains("<= 0")
+                                    || clean_l.contains("< 1"))
+                        })
+                    })
+                    .map(|(_, root)| root)
+            })
+            .or_else(|| cparams.last())
+            .filter(|p| !contains_field_access(&block_src, p))
+            .cloned();
+
+        let param_used_in_math = if tainted_map.is_empty() {
+            true
+        } else {
+            block_lines.iter().any(|l| {
+                let clean_l = strip_brackets(l);
+                tainted_map.iter().any(|(id, _)| contains_ident(&clean_l, id))
+                    && (clean_l.contains('*')
+                        || clean_l.contains("-=")
+                        || clean_l.contains("+=")
+                        || clean_l.contains('/')
+                        || clean_l.contains("grant"))
+            })
+        };
+        if !param_used_in_math && is_handler_start_line(lines[block_start]) {
+            continue;
+        }
+
+        let mut mask = TaintMask::UNTRUSTED_TYPE
+            | TaintMask::MAY_BE_NAN
+            | TaintMask::MAY_BE_INF
+            | TaintMask::MAY_BE_NEGATIVE
+            | TaintMask::MAY_BE_FRACTIONAL;
+
+        if (block_src.contains("typeof(") || block_src.contains("type("))
+            && block_src.contains("\"number\"")
+        {
+            mask.remove(TaintMask::UNTRUSTED_TYPE);
+        }
+        let compact: String = block_src.chars().filter(|c| !c.is_whitespace()).collect();
+        let has_param_nan = target_param
+            .as_deref()
+            .map(|p| compact.contains(&format!("{p}~={p}")) || compact.contains(&format!("{p}=={p}")))
+            .unwrap_or(false);
+        if has_param_nan
+            || block_src.contains("~= qty")
+            || block_src.contains("~= amount")
+            || block_src.contains("~= count")
+            || block_src.contains("math.isnan")
+            || block_src.contains("math.isfinite")
+            || block_src.contains("x ~= x")
+        {
+            mask.remove(TaintMask::MAY_BE_NAN);
+        }
+        if block_src.contains("math.huge")
+            || block_src.contains("math.isfinite")
+            || block_src.contains("math.clamp")
+            || block_src.contains("> 99")
+            || block_src.contains("> 100")
+        {
+            mask.remove(TaintMask::MAY_BE_INF);
+        }
+        if block_src.contains("<= 0") || block_src.contains("< 1") {
+            mask.remove(TaintMask::MAY_BE_NEGATIVE);
+        }
+        if block_src.contains("math.floor(") {
+            mask.remove(TaintMask::MAY_BE_FRACTIONAL);
+        }
+
+        if mask.contains(TaintMask::MAY_BE_NAN) || mask.contains(TaintMask::UNTRUSTED_TYPE) {
+            let report_idx = lines[block_start..=idx]
+                .iter()
+                .position(|l| l.contains("<= 0") && !l.contains("typeof("))
+                .map(|rel| block_start + rel)
+                .unwrap_or(idx);
+            findings.push(Finding {
+                rule_id: "ARB-001".into(),
+                title: "NaN / math.huge shop quantity bypass".into(),
+                category: "Economy".into(),
+                severity: Severity::Critical,
+                confidence: Confidence::HighStatic,
+                roblox_path: script.roblox_path.clone(),
+                disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
+                line: report_idx + 1,
+                target_param: target_param.clone(),
+                code_excerpt: lines[report_idx].trim().to_string(),
+                message: "Untrusted numeric argument reaches currency/inventory math without NaN (qty ~= qty) and typeof(qty) == \"number\" checks.".into(),
+                remediation: "Guard with: if typeof(qty) ~= \"number\" or qty ~= qty or qty <= 0 or qty > 99 or math.floor(qty) ~= qty then return end".into(),
+                remaining_taint: mask_to_labels(mask),
+                ast_verified,
+            });
+        }
     }
 }
 
@@ -955,36 +1135,41 @@ fn check_race_condition(
     if !has_remote_entry(src) {
         return;
     }
-    let low = src.to_ascii_lowercase();
-    let is_trade_or_claim = low.contains("trade") || low.contains("claim") || low.contains("redeem");
-    let yield_line = lines
-        .iter()
-        .position(|l| l.contains("task.wait(") || l.contains(":UpdateAsync(") || l.contains(":SetAsync("));
-    let has_lock = low.contains("debounce")
-        || low.contains("inflight")
-        || low.contains("in_flight")
-        || low.contains("locks[")
-        || low.contains("processing[")
-        || low.contains("locked");
+    for (block_start, block_end) in extract_handler_blocks(lines) {
+        let block_lines = &lines[block_start..=block_end];
+        let block_low = block_lines.join("\n").to_ascii_lowercase();
+        let is_trade_or_claim =
+            block_low.contains("trade") || block_low.contains("claim") || block_low.contains("redeem");
+        let yield_rel = block_lines.iter().position(|l| {
+            l.contains("task.wait(") || l.contains(":UpdateAsync(") || l.contains(":SetAsync(")
+        });
+        let has_lock = block_low.contains("debounce")
+            || block_low.contains("inflight")
+            || block_low.contains("in_flight")
+            || block_low.contains("locks[")
+            || block_low.contains("processing[")
+            || block_low.contains("locked");
 
-    if is_trade_or_claim && !has_lock {
-        if let Some(idx) = yield_line {
-            findings.push(Finding {
-                rule_id: "ARB-003".into(),
-                title: "Concurrent trade or reward race condition".into(),
-                category: "Trading".into(),
-                severity: Severity::Critical,
-            confidence: Confidence::HighStatic,
-            roblox_path: script.roblox_path.clone(),
-                disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
-                line: idx + 1,
-                code_excerpt: lines[idx].trim().to_string(),
-            target_param: None,
-                message: "Trade/reward remote yields without a per-player atomic lock, allowing 20x concurrent bursts inside one Heartbeat to duplicate grants.".into(),
-                remediation: "Acquire a per-player lock before yielding and release it in a protected block after completion.".into(),
-                remaining_taint: vec!["UNSYNCHRONIZED_YIELD".into()],
-                ast_verified,
-            });
+        if is_trade_or_claim && !has_lock {
+            if let Some(rel) = yield_rel {
+                let idx = block_start + rel;
+                findings.push(Finding {
+                    rule_id: "ARB-003".into(),
+                    title: "Concurrent trade or reward race condition".into(),
+                    category: "Trading".into(),
+                    severity: Severity::Critical,
+                    confidence: Confidence::HighStatic,
+                    roblox_path: script.roblox_path.clone(),
+                    disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
+                    line: idx + 1,
+                    code_excerpt: lines[idx].trim().to_string(),
+                    target_param: None,
+                    message: "Trade/reward remote yields without a per-player atomic lock, allowing 20x concurrent bursts inside one Heartbeat to duplicate grants.".into(),
+                    remediation: "Acquire a per-player lock before yielding and release it in a protected block after completion.".into(),
+                    remaining_taint: vec!["UNSYNCHRONIZED_YIELD".into()],
+                    ast_verified,
+                });
+            }
         }
     }
 }
@@ -996,34 +1181,54 @@ fn check_missing_distance(
     findings: &mut Vec<Finding>,
 ) {
     let src = &script.source;
-    if !has_remote_entry(src) {
+    let has_interaction = has_remote_entry(src)
+        || src.contains(".Triggered")
+        || src.contains(".MouseClick");
+    if !has_interaction {
         return;
     }
-    let low = src.to_ascii_lowercase();
-    let is_world_action = low.contains("chest") || low.contains("pickup") || low.contains("collect") || low.contains("harvest");
-    let has_dist_check = low.contains(".magnitude") || low.contains("distance") || low.contains("getpivot");
+    for (block_start, block_end) in extract_handler_blocks(lines) {
+        let block_lines = &lines[block_start..=block_end];
+        let block_low = block_lines.join("\n").to_ascii_lowercase();
+        let mutates_state = block_low.contains("coins")
+            || block_low.contains("gems")
+            || block_low.contains("cash")
+            || block_low.contains("gold")
+            || block_low.contains("pets")
+            || block_low.contains("leaderstats")
+            || block_low.contains("inventory")
+            || block_low.contains("grant")
+            || block_low.contains("reward")
+            || block_low.contains("+=")
+            || block_low.contains("-=");
+        let is_world_action = block_low.contains("chest")
+            || block_low.contains("pickup")
+            || block_low.contains("collect")
+            || block_low.contains("harvest")
+            || ((block_low.contains(".triggered") || block_low.contains(".mouseclick"))
+                && mutates_state);
+        let has_dist_check = block_low.contains(".magnitude")
+            || block_low.contains("distance")
+            || block_low.contains("getpivot");
 
-    if is_world_action && !has_dist_check {
-        let idx = lines
-            .iter()
-            .position(|l| l.contains("OnServerEvent") || l.contains(".Client:"))
-            .unwrap_or(0);
-        findings.push(Finding {
-            rule_id: "ARB-004".into(),
-            title: "Missing server-side distance check".into(),
-            category: "Authorization".into(),
-            severity: Severity::High,
-            confidence: Confidence::HighStatic,
-            roblox_path: script.roblox_path.clone(),
-            disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
-            line: idx + 1,
-            code_excerpt: lines[idx].trim().to_string(),
-            target_param: None,
-            message: "World pickup/chest remote grants rewards without verifying server-side HumanoidRootPart distance.".into(),
-            remediation: "Compute (root.Position - target.Position).Magnitude <= MAX_INTERACT_STUDS on the server before granting rewards.".into(),
-            remaining_taint: mask_to_labels(TaintMask::UNVERIFIED_DIST),
-            ast_verified,
-        });
+        if is_world_action && !has_dist_check {
+            findings.push(Finding {
+                rule_id: "ARB-004".into(),
+                title: "Missing server-side distance check".into(),
+                category: "Authorization".into(),
+                severity: Severity::High,
+                confidence: Confidence::HighStatic,
+                roblox_path: script.roblox_path.clone(),
+                disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
+                line: block_start + 1,
+                code_excerpt: lines[block_start].trim().to_string(),
+                target_param: None,
+                message: "World pickup/chest/prompt handler grants rewards without verifying server-side HumanoidRootPart distance.".into(),
+                remediation: "Compute (root.Position - target.Position).Magnitude <= MAX_INTERACT_STUDS on the server before granting rewards.".into(),
+                remaining_taint: mask_to_labels(TaintMask::UNVERIFIED_DIST),
+                ast_verified,
+            });
+        }
     }
 }
 
@@ -1526,58 +1731,64 @@ fn check_yield_hazard_toctou(
     if !has_remote_entry(src) {
         return;
     }
-    let yield_idx = lines.iter().position(|l| {
-        !l.trim().starts_with("--")
-            && (l.contains(":GetAsync(")
-                || l.contains(":UpdateAsync(")
-                || l.contains(":SetAsync(")
-                || l.contains(":InvokeClient(")
-                || l.contains("TeleportAsync(")
-                || l.contains("task.wait("))
-    });
-    let Some(y_idx) = yield_idx else { return };
-
-    // Only flag when state is mutated AFTER or around the yield
-    let mutates_after_yield = lines[y_idx..].iter().any(|l| {
-        let low = l.to_ascii_lowercase();
-        low.contains("profile.data")
-            || low.contains("coins")
-            || low.contains("gems")
-            || low.contains("inventory.")
-            || low.contains("grant(")
-            || low.contains("transfer(")
-    });
-    if !mutates_after_yield {
-        return;
-    }
-
-    let low = src.to_ascii_lowercase();
-    let has_lock = low.contains("inflight")
-        || low.contains("in_flight")
-        || low.contains("debounce")
-        || low.contains("locks[")
-        || low.contains("processing[");
-    let has_post_yield_liveness = lines[y_idx..].iter().any(|l| {
-        l.contains(":IsActive()") || l.contains("player.Parent") || l.contains("Players:GetPlayerByUserId")
-    });
-
-    if !has_lock || !has_post_yield_liveness {
-        findings.push(Finding {
-            rule_id: "ARB-018".into(),
-            title: "Async yield-hazard TOCTOU without lock or post-yield liveness check".into(),
-            category: "Concurrency".into(),
-            severity: Severity::Critical,
-            confidence: Confidence::HighStatic,
-            roblox_path: script.roblox_path.clone(),
-            disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
-            line: y_idx + 1,
-            target_param: None,
-            code_excerpt: lines[y_idx].trim().to_string(),
-            message: "Handler mutates economy/profile state across a yielding call without both a per-player inFlight lock and a post-yield Profile:IsActive()/player.Parent check, enabling trade-then-leave and coroutine re-entrancy dupes.".into(),
-            remediation: "Guard entry with inFlight[player] and immediately re-verify `if not player.Parent or not profile:IsActive() then return end` after every yielding call.".into(),
-            remaining_taint: vec!["YIELD_HAZARD_TOCTOU".into()],
-            ast_verified,
+    for (block_start, block_end) in extract_handler_blocks(lines) {
+        let block_lines = &lines[block_start..=block_end];
+        let yield_rel = block_lines.iter().position(|l| {
+            !l.trim().starts_with("--")
+                && (l.contains(":GetAsync(")
+                    || l.contains(":UpdateAsync(")
+                    || l.contains(":SetAsync(")
+                    || l.contains(":InvokeClient(")
+                    || l.contains("TeleportAsync(")
+                    || l.contains("task.wait("))
         });
+        let Some(y_rel) = yield_rel else { continue };
+        let y_idx = block_start + y_rel;
+
+        // Only flag when state is mutated AFTER or around the yield within THIS handler
+        let mutates_after_yield = block_lines[y_rel..].iter().any(|l| {
+            let low = l.to_ascii_lowercase();
+            low.contains("profile.data")
+                || low.contains("coins")
+                || low.contains("gems")
+                || low.contains("inventory.")
+                || low.contains("grant(")
+                || low.contains("transfer(")
+        });
+        if !mutates_after_yield {
+            continue;
+        }
+
+        let block_low = block_lines.join("\n").to_ascii_lowercase();
+        let has_lock = block_low.contains("inflight")
+            || block_low.contains("in_flight")
+            || block_low.contains("debounce")
+            || block_low.contains("locks[")
+            || block_low.contains("processing[");
+        let has_post_yield_liveness = block_lines[y_rel..].iter().any(|l| {
+            l.contains(":IsActive()")
+                || l.contains("player.Parent")
+                || l.contains("Players:GetPlayerByUserId")
+        });
+
+        if !has_lock || !has_post_yield_liveness {
+            findings.push(Finding {
+                rule_id: "ARB-018".into(),
+                title: "Async yield-hazard TOCTOU without lock or post-yield liveness check".into(),
+                category: "Concurrency".into(),
+                severity: Severity::Critical,
+                confidence: Confidence::HighStatic,
+                roblox_path: script.roblox_path.clone(),
+                disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
+                line: y_idx + 1,
+                target_param: None,
+                code_excerpt: lines[y_idx].trim().to_string(),
+                message: "Handler mutates economy/profile state across a yielding call without both a per-player inFlight lock and a post-yield Profile:IsActive()/player.Parent check, enabling trade-then-leave and coroutine re-entrancy dupes.".into(),
+                remediation: "Guard entry with inFlight[player] and immediately re-verify `if not player.Parent or not profile:IsActive() then return end` after every yielding call.".into(),
+                remaining_taint: vec!["YIELD_HAZARD_TOCTOU".into()],
+                ast_verified,
+            });
+        }
     }
 }
 
