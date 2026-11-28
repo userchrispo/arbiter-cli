@@ -273,12 +273,28 @@ mod tests {
             2,
         );
         assert!(full_moon::parse(&rt_collusion.explorer_harness_luau).is_ok());
-        assert!(rt_collusion.explorer_harness_luau.contains("VirtualInputManager"));
+        assert!(!rt_collusion.explorer_harness_luau.contains("VirtualInputManager"));
         let collusion_src = rt_collusion.collusion_harness_luau.as_deref().unwrap();
         assert!(full_moon::parse(collusion_src).is_ok());
         assert!(collusion_src.contains("RunService:IsServer()"));
         assert!(collusion_src.contains("FindFirstChild(\"BuyPet\", true)"));
-        assert!(collusion_src.contains("executed = observedChange"));
+        assert!(collusion_src.contains("snapshotsDiffer(beforeA, afterA)"));
+
+        // Slash-delimited path with dotted remote name keeps full remote name intact
+        let mut slash_dotted = trace.clone();
+        slash_dotted.events[0].target_path = "ReplicatedStorage/Remotes/Trade.Confirm".into();
+        let rt_sd = redteam::generate_redteam_report_with_options(
+            &report,
+            Some(&slash_dotted),
+            &goals,
+            redteam::RedTeamMode::Collusion,
+            2,
+        );
+        assert!(rt_sd
+            .collusion_harness_luau
+            .as_deref()
+            .unwrap()
+            .contains("FindFirstChild(\"Trade.Confirm\", true)"));
 
         let ci_dir = std::env::temp_dir().join("arbiter_ci_regression_test");
         let _ = std::fs::remove_dir_all(&ci_dir);

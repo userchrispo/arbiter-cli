@@ -968,54 +968,21 @@ pub fn build_autonomous_explorer_harness(target_name: &str, max_duration_sec: u3
                  end\n\
              end\n\
          end\n\n\
-         -- 2. Walk to ClickDetectors in Workspace and click via VirtualInputManager
-         local vimOk, VIM = pcall(function() return game:GetService(\"VirtualInputManager\") end)
-         local camera = workspace.CurrentCamera
+         -- 2. Walk to ClickDetectors in Workspace (only record if test runner exposes fireclickdetector)
+         local fireClick = (getfenv and getfenv(0) and getfenv(0).fireclickdetector) or nil
          for _, desc in ipairs(workspace:GetDescendants()) do
              if os.clock() - startClock >= MAX_DURATION then break end
              if desc:IsA(\"ClickDetector\") then
                  local parentPart = desc.Parent
                  if parentPart and parentPart:IsA(\"BasePart\") then
                      walkNear(parentPart.Position)
-                     if vimOk and VIM and camera then
-                         local screenPos, onScreen = camera:WorldToViewportPoint(parentPart.Position)
-                         if onScreen then
-                             local beforeSnap = snapshotEconomy()
-                             local clicked = pcall(function()
-                                 VIM:SendMouseButtonEvent(screenPos.X, screenPos.Y, 0, true, game, 1)
-                                 task.wait(0.05)
-                                 VIM:SendMouseButtonEvent(screenPos.X, screenPos.Y, 0, false, game, 1)
-                             end)
-                             if clicked then
-                                 recordAction(\"click_detector\", desc:GetFullName(), desc.Name, {{}}, {{}}, beforeSnap)
-                             end
-                         end
-                     end
-                 end
-             end
-         end\n\n\
-         -- 3. Click visible shop/trade/quest GuiButtons in PlayerGui via VirtualInputManager
-         local pgui = player:FindFirstChild(\"PlayerGui\")
-         if pgui and vimOk and VIM then
-             local KEYWORDS = {{ \"buy\", \"shop\", \"trade\", \"claim\", \"quest\", \"open\", \"spin\", \"craft\", \"sell\" }}
-             for _, desc in ipairs(pgui:GetDescendants()) do
-                 if os.clock() - startClock >= MAX_DURATION then break end
-                 if desc:IsA(\"GuiButton\") and desc.Visible and desc.AbsoluteSize.X > 0 and desc.AbsoluteSize.Y > 0 then
-                     local label = string.lower(desc.Name .. \" \" .. (desc:IsA(\"TextButton\") and desc.Text or \"\"))\n\
-                     for _, kw in ipairs(KEYWORDS) do
-                         if string.find(label, kw, 1, true) then
-                             local cx = desc.AbsolutePosition.X + (desc.AbsoluteSize.X * 0.5)
-                             local cy = desc.AbsolutePosition.Y + (desc.AbsoluteSize.Y * 0.5)
-                             local beforeSnap = snapshotEconomy()
-                             local clicked = pcall(function()
-                                 VIM:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
-                                 task.wait(0.05)
-                                 VIM:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
-                             end)
-                             if clicked then
-                                 recordAction(\"economy_delta\", desc:GetFullName(), desc.Name, {{ kw }}, {{ \"string\" }}, beforeSnap)
-                             end
-                             break
+                     if typeof(fireClick) == \"function\" then
+                         local beforeSnap = snapshotEconomy()
+                         local clicked = pcall(function()
+                             fireClick(desc)
+                         end)
+                         if clicked then
+                             recordAction(\"click_detector\", desc:GetFullName(), desc.Name, {{}}, {{}}, beforeSnap)
                          end
                      end
                  end
@@ -1059,19 +1026,35 @@ pub fn build_collusion_attack_harness(
          if not RunService:IsStudio() or not RunService:IsServer() then\n\
              error(\"[Arbiter Collusion] Must run server-side inside Roblox Studio Local Server!\")\n\
          end\n\n\
-         local function sumCombinedEconomy(players)\n\
-             local total = {{}}\n\
-             for _, plr in ipairs(players) do\n\
-                 local ls = plr:FindFirstChild(\"leaderstats\")\n\
-                 if ls then\n\
-                     for _, child in ipairs(ls:GetChildren()) do\n\
-                         if child:IsA(\"NumberValue\") or child:IsA(\"IntValue\") then\n\
-                             total[child.Name] = (total[child.Name] or 0) + child.Value\n\
-                         end\n\
+         local function snapshotPlayerEconomy(plr)\n\
+             local snap = {{}}\n\
+             local ls = plr:FindFirstChild(\"leaderstats\")\n\
+             if ls then\n\
+                 for _, child in ipairs(ls:GetChildren()) do\n\
+                     if child:IsA(\"NumberValue\") or child:IsA(\"IntValue\") then\n\
+                         snap[child.Name] = child.Value\n\
                      end\n\
                  end\n\
              end\n\
+             return snap\n\
+         end\n\n\
+         local function sumCombinedEconomy(players)\n\
+             local total = {{}}\n\
+             for _, plr in ipairs(players) do\n\
+                 for k, v in pairs(snapshotPlayerEconomy(plr)) do\n\
+                     total[k] = (total[k] or 0) + v\n\
+                 end\n\
+             end\n\
              return total\n\
+         end\n\n\
+         local function snapshotsDiffer(a, b)\n\
+             for k, v in pairs(a) do\n\
+                 if b[k] ~= v then return true end\n\
+             end\n\
+             for k, v in pairs(b) do\n\
+                 if a[k] ~= v then return true end\n\
+             end\n\
+             return false\n\
          end\n\n\
          local deadline = os.clock() + 15\n\
          while #Players:GetPlayers() < 2 and os.clock() < deadline do\n\
@@ -1117,14 +1100,22 @@ pub fn build_collusion_attack_harness(
     } else {
         for sc in dupe_surfaces {
             let esc_id = escape_luau(&sc.id);
-            let leaf_name = sc
-                .entry_surface
-                .rsplit(&['/', '.'][..])
-                .next()
-                .unwrap_or(&sc.entry_surface);
+            let leaf_name = if sc.entry_surface.contains('/') {
+                sc.entry_surface
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&sc.entry_surface)
+            } else {
+                sc.entry_surface
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(&sc.entry_surface)
+            };
             let esc_leaf = escape_luau(leaf_name);
             luau.push_str(&format!(
                 "             do\n\
+                     local beforeA = snapshotPlayerEconomy(pA)\n\
+                     local beforeB = snapshotPlayerEconomy(pB)\n\
                      local beforePair = sumCombinedEconomy({{ pA, pB }})\n\
                      local remote = ReplicatedStorage:FindFirstChild(\"{esc_leaf}\", true)\n\
                      local observedChange = false\n\
@@ -1132,17 +1123,20 @@ pub fn build_collusion_attack_harness(
                      local evidence = \"Collusion monitor observed no state transition (pair with client replay; kept Unproven)\"\n\
                      if remote ~= nil then\n\
                          task.wait(0.2)\n\
+                         local afterA = snapshotPlayerEconomy(pA)\n\
+                         local afterB = snapshotPlayerEconomy(pB)\n\
                          local afterPair = sumCombinedEconomy({{ pA, pB }})\n\
+                         if snapshotsDiffer(beforeA, afterA) or snapshotsDiffer(beforeB, afterB) then\n\
+                             observedChange = true\n\
+                         end\n\
                          for stat, afterSum in pairs(afterPair) do\n\
                              local beforeSum = beforePair[stat]\n\
-                             if typeof(beforeSum) == \"number\" and afterSum ~= beforeSum then\n\
-                                 observedChange = true\n\
-                             end\n\
                              if afterSum ~= afterSum or math.abs(afterSum) == math.huge then\n\
                                  observedChange = true\n\
                                  exploited = true\n\
                                  evidence = \"COLLUSION_NAN_OR_INF:\" .. stat\n\
                              elseif typeof(beforeSum) == \"number\" and afterSum > beforeSum then\n\
+                                 observedChange = true\n\
                                  exploited = true\n\
                                  evidence = \"CONSERVATION_VIOLATION:\" .. stat .. \" +\" .. tostring(afterSum - beforeSum)\n\
                              end\n\
@@ -1220,11 +1214,13 @@ pub fn export_ci_regressions(
              local Players = game:GetService(\"Players\")\n\
              local ReplicatedStorage = game:GetService(\"ReplicatedStorage\")\n\
              local RunService = game:GetService(\"RunService\")\n\
-             assert(RunService:IsStudio(), \"Arbiter CI regression must run inside Roblox Studio\")\n\n\
+             assert(RunService:IsStudio() and RunService:IsClient(), \"Arbiter CI regression must run as a LocalScript inside Roblox Studio\")\n\n\
+             local localPlayer = Players.LocalPlayer\n\
+             assert(localPlayer ~= nil, \"[Arbiter CI] LocalPlayer unavailable\")\n\
+             localPlayer:WaitForChild(\"leaderstats\", 5)\n\n\
              local function snapshotEconomy()\n\
                  local snap = {{}}\n\
-                 local plr = Players.LocalPlayer or Players:GetPlayers()[1]\n\
-                 local ls = plr and plr:FindFirstChild(\"leaderstats\")\n\
+                 local ls = localPlayer:FindFirstChild(\"leaderstats\")\n\
                  if ls then\n\
                      for _, c in ipairs(ls:GetChildren()) do\n\
                          if c:IsA(\"NumberValue\") or c:IsA(\"IntValue\") then\n\
@@ -1244,8 +1240,12 @@ pub fn export_ci_regressions(
                  local beforeVal = beforeSnap[stat]\n\
                  if afterVal ~= afterVal or math.abs(afterVal) == math.huge then\n\
                      error(\"[Arbiter CI] Regression reproduced ({esc_id}): NaN/Inf in \" .. stat)\n\
-                 elseif typeof(beforeVal) == \"number\" and afterVal > beforeVal then\n\
-                     error(\"[Arbiter CI] Regression reproduced ({esc_id}): unexpected balance gain in \" .. stat)\n\
+                 elseif typeof(beforeVal) == \"number\" then\n\
+                     if afterVal > beforeVal then\n\
+                         error(\"[Arbiter CI] Regression reproduced ({esc_id}): unexpected balance gain in \" .. stat)\n\
+                     end\n\
+                 elseif afterVal > 0 then\n\
+                     error(\"[Arbiter CI] Regression reproduced ({esc_id}): unbaselined positive balance in \" .. stat)\n\
                  end\n\
              end\n",
             sanitize_comment(&sc.title),
