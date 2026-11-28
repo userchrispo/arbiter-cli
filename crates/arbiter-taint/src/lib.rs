@@ -609,16 +609,20 @@ fn extract_first_handler_client_params(src: &str) -> Vec<String> {
     };
 
     if let Some(raw_params) = params_slice {
+        let first_param = raw_params
+            .split(',')
+            .next()
+            .and_then(|p| p.split(':').next())
+            .map(str::trim)
+            .unwrap_or("");
+        // Skip sender (`player`), or both `self` and `player` for dot-defined methods `fn Svc.Client.Foo(self, player, ...)`
+        let skip_count = if first_param == "self" { 2 } else { 1 };
         return raw_params
             .split(',')
-            .skip(1) // skip `player` (or `self` if dot-called; client args follow)
+            .skip(skip_count)
             .filter_map(|p| {
                 let name = p.split(':').next()?.trim();
-                if !name.is_empty()
-                    && name != "player"
-                    && name != "self"
-                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                {
+                if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                     Some(name.to_string())
                 } else {
                     None
@@ -655,10 +659,7 @@ fn extract_enclosing_handler_client_params(lines: &[&str], target_idx: usize) ->
             || line.contains(".Client:");
         if is_handler {
             let slice = lines[i..=start].join("\n");
-            let params = extract_first_handler_client_params(&slice);
-            if !params.is_empty() {
-                return params;
-            }
+            return extract_first_handler_client_params(&slice);
         }
     }
     extract_first_handler_client_params(&lines.join("\n"))
@@ -910,9 +911,10 @@ fn check_economy_nan(
             if let Some(rest) = trimmed.strip_prefix("local ") {
                 if let Some((lhs, rhs)) = rest.split_once('=') {
                     let alias = lhs.split(':').next().unwrap_or("").trim();
+                    let clean_rhs = strip_brackets(rhs);
                     if !alias.is_empty()
                         && alias.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                        && tainted_idents.iter().any(|t| contains_ident(rhs, t))
+                        && tainted_idents.iter().any(|t| contains_ident(&clean_rhs, t))
                         && !tainted_idents.iter().any(|t| t == alias)
                     {
                         tainted_idents.push(alias.to_string());
