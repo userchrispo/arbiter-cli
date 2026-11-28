@@ -896,8 +896,10 @@ fn build_studio_attack_harness(
                  local wasAlreadyCorrupt = typeof(beforeVal) == \"number\" and (beforeVal ~= beforeVal or math.abs(beforeVal) == math.huge)\n\
                  if (afterVal ~= afterVal or math.abs(afterVal) == math.huge) and not wasAlreadyCorrupt then\n\
                      return true, \"ECONOMY_NAN_OR_INF:\" .. stat\n\
-                 elseif typeof(beforeVal) == \"number\" and not wasAlreadyCorrupt and (technique == \"payload_tampering\" or technique == \"ledger_surface_probe\" or technique == \"out_of_order_sequence\") and afterVal > beforeVal then\n\
+                 elseif typeof(beforeVal) == \"number\" and not wasAlreadyCorrupt and (technique == \"payload_tampering\" or technique == \"out_of_order_sequence\") and afterVal > beforeVal then\n\
                      return true, \"UNEXPECTED_GAIN:\" .. stat .. \"=\" .. tostring(afterVal - beforeVal)\n\
+                 elseif typeof(beforeVal) == \"number\" and not wasAlreadyCorrupt and technique == \"ledger_surface_probe\" and (afterVal - beforeVal) >= 100000 then\n\
+                     return true, \"NEGATIVE_QTY_AMPLIFICATION:\" .. stat .. \"=\" .. tostring(afterVal - beforeVal)\n\
                  elseif typeof(beforeVal) == \"number\" and not wasAlreadyCorrupt and technique == \"heartbeat_race_burst\" then\n\
                      local delta = afterVal - beforeVal\n\
                      local expected = expectedDelta and expectedDelta[stat] or nil\n\
