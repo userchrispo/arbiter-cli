@@ -1,0 +1,11 @@
+[package]
+name = "arbiter-fuzzer"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+arbiter-adapters = { path = "../arbiter-adapters" }
+arbiter-dom = { path = "../arbiter-dom" }
+arbiter-taint = { path = "../arbiter-taint" }
+serde.workspace = true
+serde_json.workspace = true

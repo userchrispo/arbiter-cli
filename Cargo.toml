@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/arbiter-dom",
+    "crates/arbiter-adapters",
+    "crates/arbiter-taint",
+    "crates/arbiter-patcher",
+    "crates/arbiter-fuzzer",
+    "crates/arbiter-mcp",
+    "crates/arbiter-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/userchrispo/arbiter-cli"
+
+[workspace.dependencies]
+bitflags = "2.13"
+clap = { version = "4.6", features = ["derive"] }
+full_moon = { version = "3.0.0", features = ["roblox"] }
+rbx_binary = "3.0.1"
+rbx_dom_weak = "4.2.0"
+rbx_xml = "3.0.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+similar = "3.2"
+thiserror = "2.0"
+walkdir = "2.5"

@@ -1,0 +1,12 @@
+[package]
+name = "arbiter-patcher"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+arbiter-dom = { path = "../arbiter-dom" }
+arbiter-taint = { path = "../arbiter-taint" }
+full_moon.workspace = true
+serde.workspace = true
+similar.workspace = true
+thiserror.workspace = true

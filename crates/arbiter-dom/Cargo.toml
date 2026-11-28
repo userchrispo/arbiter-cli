@@ -1,0 +1,13 @@
+[package]
+name = "arbiter-dom"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rbx_binary.workspace = true
+rbx_dom_weak.workspace = true
+rbx_xml.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+walkdir.workspace = true

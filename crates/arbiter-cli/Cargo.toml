@@ -1,0 +1,19 @@
+[package]
+name = "arbiter-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "arbiter"
+path = "src/main.rs"
+
+[dependencies]
+arbiter-adapters = { path = "../arbiter-adapters" }
+arbiter-dom = { path = "../arbiter-dom" }
+arbiter-fuzzer = { path = "../arbiter-fuzzer" }
+arbiter-mcp = { path = "../arbiter-mcp" }
+arbiter-patcher = { path = "../arbiter-patcher" }
+arbiter-taint = { path = "../arbiter-taint" }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true

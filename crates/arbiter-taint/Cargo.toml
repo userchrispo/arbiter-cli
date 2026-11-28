@@ -1,0 +1,13 @@
+[package]
+name = "arbiter-taint"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bitflags.workspace = true
+arbiter-adapters = { path = "../arbiter-adapters" }
+arbiter-dom = { path = "../arbiter-dom" }
+full_moon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "arbiter-mcp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+arbiter-adapters = { path = "../arbiter-adapters" }
+arbiter-dom = { path = "../arbiter-dom" }
+arbiter-fuzzer = { path = "../arbiter-fuzzer" }
+arbiter-patcher = { path = "../arbiter-patcher" }
+arbiter-taint = { path = "../arbiter-taint" }
+serde.workspace = true
+serde_json.workspace = true

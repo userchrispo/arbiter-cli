@@ -1,0 +1,8 @@
+[package]
+name = "arbiter-adapters"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+arbiter-dom = { path = "../arbiter-dom" }
+serde.workspace = true
