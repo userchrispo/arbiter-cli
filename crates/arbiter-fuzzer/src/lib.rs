@@ -89,7 +89,11 @@ pub fn generate_fuzz_harness_with_mode(report: &ScanReport, mode: FuzzMode) -> F
              end\n\
          end\n\n",
         mode_label = mode_label,
-        target = report.target_name.replace('\n', " "),
+        target = report
+            .target_name
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>(),
         count = unique_remotes.len(),
         findings = report.findings.len(),
     );

@@ -147,6 +147,16 @@ pub fn apply_patch(proposal: &PatchProposal) -> Result<bool, PatchError> {
     let Some(path) = &proposal.disk_path else {
         return Ok(false);
     };
+    let existing = fs::read(path)?;
+    if String::from_utf8(existing).is_err() {
+        return Err(PatchError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "Refusing to overwrite non-UTF-8 file `{}` (fix encoding before auto-patching)",
+                path.display()
+            ),
+        )));
+    }
     fs::write(path, &proposal.patched_source)?;
     Ok(true)
 }

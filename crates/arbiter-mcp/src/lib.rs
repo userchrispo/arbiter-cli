@@ -150,9 +150,10 @@ fn validate_target_path(raw: &str) -> Result<PathBuf, String> {
         .map_err(|e| format!("Invalid target path `{}`: {}", trimmed, e))?;
 
     for prefix in ["/etc", "/proc", "/sys", "/dev", "/root", "/boot"] {
-        if canonical.starts_with(prefix) {
+        let p = Path::new(prefix);
+        if canonical.starts_with(p) || p.starts_with(&canonical) {
             return Err(format!(
-                "Access denied: `{}` is inside a restricted system directory",
+                "Access denied: `{}` is inside or contains a restricted system directory",
                 canonical.display()
             ));
         }

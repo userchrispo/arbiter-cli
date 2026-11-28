@@ -581,6 +581,60 @@ fn extract_first_call_arg(line: &str, call_prefix: &str) -> Option<String> {
     }
 }
 
+fn extract_enclosing_handler_client_params(lines: &[&str], target_idx: usize) -> Vec<String> {
+    let start = target_idx.min(lines.len().saturating_sub(1));
+    for i in (0..=start).rev() {
+        let line = lines[i];
+        let is_handler = line.contains(".OnServerEvent")
+            || line.contains(".OnServerInvoke")
+            || line.contains(".Triggered")
+            || line.contains(".MouseClick")
+            || line.contains(".listen(")
+            || line.contains(".SetCallback(");
+        if is_handler {
+            let slice = lines[i..=start].join("\n");
+            let params = extract_first_handler_client_params(&slice);
+            if !params.is_empty() {
+                return params;
+            }
+        }
+    }
+    extract_first_handler_client_params(&lines.join("\n"))
+}
+
+fn strip_string_literals_for_code_scan(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            out.push(' ');
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(ch) = line[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 fn contains_ident(code: &str, ident: &str) -> bool {
     if ident.is_empty() {
         return false;
@@ -701,7 +755,7 @@ fn check_economy_nan(
     });
     let Some(idx) = sink_line else { return };
 
-    let cparams = extract_first_handler_client_params(src);
+    let cparams = extract_enclosing_handler_client_params(lines, idx);
     let strip_brackets = |s: &str| -> String {
         let mut out = String::with_capacity(s.len());
         let mut depth = 0usize;
@@ -818,19 +872,31 @@ fn check_utf8_datastore(
     });
     let Some(idx) = has_ds_write else { return };
 
-    let cparams = extract_first_handler_client_params(src);
+    let cparams = extract_enclosing_handler_client_params(lines, idx);
+    let is_likely_string_param = |p: &str| -> bool {
+        let lp = p.to_ascii_lowercase();
+        let typed_string = src.contains(&format!("{p}: string")) || src.contains(&format!("{p} : string"));
+        let typeof_string = src.contains(&format!("typeof({p})")) && src.contains("\"string\"");
+        let name_hint = lp.contains("name")
+            || lp.contains("bio")
+            || lp.contains("title")
+            || lp.contains("label")
+            || lp.contains("text")
+            || lp.contains("msg")
+            || lp.contains("message")
+            || lp.contains("desc")
+            || lp.contains("note")
+            || lp.contains("str")
+            || lp.contains("chat")
+            || lp.contains("tag")
+            || lp.contains("nick")
+            || lp.contains("pet");
+        typed_string || typeof_string || name_hint
+    };
     let target_param = cparams
         .iter()
         .rev()
-        .find(|p| {
-            let lp = p.to_ascii_lowercase();
-            contains_ident(lines[idx], p)
-                && lp != "qty"
-                && lp != "amount"
-                && lp != "count"
-                && lp != "coins"
-                && lp != "price"
-        })
+        .find(|p| contains_ident(lines[idx], p) && is_likely_string_param(p))
         .cloned();
 
     let handles_string = target_param.is_some()
@@ -952,18 +1018,21 @@ fn check_backdoors(
         if trimmed.starts_with("--") {
             continue;
         }
+        let code_only = strip_string_literals_for_code_scan(trimmed);
+        let code_compact: String = code_only.chars().filter(|c| !c.is_whitespace()).collect();
         let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
         let low = compact.to_ascii_lowercase();
-        let suspicious_getfenv = compact.contains("getfenv(")
-            || compact.contains("setfenv(")
+        let suspicious_getfenv = code_compact.contains("getfenv(")
+            || code_compact.contains("setfenv(")
             || low.contains("[\"getfenv\"]")
             || low.contains("['getfenv']");
-        let suspicious_loadstring = compact.contains("loadstring(");
+        let suspicious_loadstring = code_compact.contains("loadstring(");
         let suspicious_byte_escape = trimmed.contains("\\114\\101\\113")
             || low.contains("\\x72\\x65\\x71")
-            || compact.contains("string.char(114,101,113");
-        let suspicious_insert = compact.contains("InsertService:LoadAsset(") || compact.contains(":LoadAsset(");
-        let suspicious_numeric_require = has_numeric_require(trimmed);
+            || code_compact.contains("string.char(114,101,113");
+        let suspicious_insert =
+            code_compact.contains("InsertService:LoadAsset(") || code_compact.contains(":LoadAsset(");
+        let suspicious_numeric_require = has_numeric_require(&code_only);
 
         if suspicious_getfenv
             || suspicious_loadstring

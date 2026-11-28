@@ -334,7 +334,8 @@ fn load_directory(root: &Path) -> Result<ProjectGraph, DomError> {
     let mut blink_files = Vec::new();
     let mut zap_files = Vec::new();
 
-    let mut scanned_files = 0usize;
+    let mut walked_entries = 0usize;
+    let mut parsed_sources = 0usize;
     for entry in WalkDir::new(root)
         .max_depth(32)
         .follow_links(false)
@@ -351,8 +352,12 @@ fn load_directory(root: &Path) -> Result<ProjectGraph, DomError> {
         if !entry.file_type().is_file() {
             continue;
         }
-        scanned_files += 1;
-        if scanned_files > 25_000 {
+        walked_entries += 1;
+        if walked_entries > 250_000 {
+            eprintln!(
+                "[arbiter-dom] warning: directory walk cap (250,000 entries) reached under {}; results may be incomplete",
+                root.display()
+            );
             break;
         }
         let path = entry.path();
@@ -361,6 +366,17 @@ fn load_directory(root: &Path) -> Result<ProjectGraph, DomError> {
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
+
+        if matches!(ext.as_str(), "blink" | "zap" | "luau" | "lua") {
+            parsed_sources += 1;
+            if parsed_sources > 25_000 {
+                eprintln!(
+                    "[arbiter-dom] warning: source file cap (25,000 Luau/Blink/Zap files) reached under {}; results may be incomplete",
+                    root.display()
+                );
+                break;
+            }
+        }
 
         if ext == "blink" {
             if let Ok(source) = read_source_lossy(path) {
