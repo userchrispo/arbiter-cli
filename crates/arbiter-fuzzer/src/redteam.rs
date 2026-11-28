@@ -1,7 +1,45 @@
 use arbiter_adapters::AdapterKind;
 use arbiter_taint::ScanReport;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Luau's `HttpService:JSONEncode({})` serializes an empty Lua table as JSON array `[]`.
+/// Accept both JSON objects (`{"Coins": 500}`) and empty arrays (`[]`) for economy snapshots.
+fn deserialize_economy_map<'de, D>(deserializer: D) -> Result<BTreeMap<String, f64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::Null => Ok(BTreeMap::new()),
+        serde_json::Value::Array(arr) if arr.is_empty() => Ok(BTreeMap::new()),
+        serde_json::Value::Object(map) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                if let Some(n) = v.as_f64() {
+                    out.insert(k, n);
+                }
+            }
+            Ok(out)
+        }
+        other => Err(serde::de::Error::custom(format!(
+            "expected economy snapshot object or empty array, got {}",
+            other
+        ))),
+    }
+}
+
+fn stable_scenario_id(goal: RedTeamGoal, technique: &str, entry_surface: &str, title: &str) -> String {
+    // Deterministic 64-bit FNV-1a hash so scenario IDs stay stable across plan/goal changes
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for part in [goal.as_str(), "|", technique, "|", entry_surface, "|", title] {
+        for b in part.as_bytes() {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    format!("RT-{:08X}", (hash as u32) ^ ((hash >> 32) as u32))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,9 +63,9 @@ pub struct TraceEvent {
     pub args: Vec<serde_json::Value>,
     #[serde(default)]
     pub arg_types: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_economy_map")]
     pub economy_before: BTreeMap<String, f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_economy_map")]
     pub economy_after: BTreeMap<String, f64>,
 }
 
@@ -44,9 +82,9 @@ pub struct TraceSession {
     pub recorded_at: String,
     #[serde(default)]
     pub duration_sec: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_economy_map")]
     pub initial_economy: BTreeMap<String, f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_economy_map")]
     pub final_economy: BTreeMap<String, f64>,
     #[serde(default)]
     pub events: Vec<TraceEvent>,
@@ -161,10 +199,12 @@ pub struct StudioScenarioResult {
     pub scenario_id: String,
     pub exploited: bool,
     #[serde(default)]
+    pub executed: Option<bool>,
+    #[serde(default)]
     pub harness_error: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_economy_map")]
     pub observed_before: BTreeMap<String, f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_economy_map")]
     pub observed_after: BTreeMap<String, f64>,
     #[serde(default)]
     pub evidence: String,
@@ -272,7 +312,7 @@ pub fn generate_redteam_report(
 
     let mut scenarios: Vec<RedTeamScenario> = Vec::new();
     let mut covered_remotes: BTreeSet<String> = BTreeSet::new();
-    let mut next_id = 1usize;
+    let mut expected_deltas: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
 
     let mut push_scenario = |goal: RedTeamGoal,
                              title: String,
@@ -282,17 +322,18 @@ pub fn generate_redteam_report(
                              kill_chain: Vec<String>,
                              poc_luau: String,
                              observed_before: BTreeMap<String, f64>,
-                             remediation: String| {
+                             remediation: String| -> Option<String> {
         if !active_goals.contains(&goal) {
-            return;
+            return None;
         }
         let status = if !linked_rules.is_empty() {
             ScenarioStatus::HighRiskCandidate
         } else {
             ScenarioStatus::Unproven
         };
+        let id = stable_scenario_id(goal, technique, &entry_surface, &title);
         scenarios.push(RedTeamScenario {
-            id: format!("RT-{:03}", next_id),
+            id: id.clone(),
             goal,
             title,
             entry_surface,
@@ -306,7 +347,7 @@ pub fn generate_redteam_report(
             evidence: None,
             remediation,
         });
-        next_id += 1;
+        Some(id)
     };
 
     if let Some(session) = trace {
@@ -335,6 +376,7 @@ pub fn generate_redteam_report(
                 let poc = format!(
                     "local target = workspace:FindFirstChild(\"{esc_remote}\", true)\n\
                      if target and target:IsA(\"ProximityPrompt\") then\n\
+                         executed = true\n\
                          -- Simulate triggering from out-of-range position\n\
                          fireproximityprompt(target)\n\
                      end"
@@ -370,6 +412,7 @@ pub fn generate_redteam_report(
                 let poc = format!(
                     "local remote = ReplicatedStorage:FindFirstChild(\"{esc_remote}\", true)\n\
                      if remote then\n\
+                         executed = true\n\
                          pcall(function() remote:{call_method}({nan_args}) end)\n\
                          task.wait(0.05)\n\
                          pcall(function() remote:{call_method}({neg_args}) end)\n\
@@ -416,6 +459,7 @@ pub fn generate_redteam_report(
                 let poc = format!(
                     "local remote = ReplicatedStorage:FindFirstChild(\"{esc_remote}\", true)\n\
                      if remote then\n\
+                         executed = true\n\
                          for _ = 1, 5 do\n\
                              task.spawn(function()\n\
                                  pcall(function() remote:{call_method}({orig_args}) end)\n\
@@ -423,7 +467,13 @@ pub fn generate_redteam_report(
                          end\n\
                      end"
                 );
-                push_scenario(
+                let mut single_delta = BTreeMap::new();
+                for (stat, after_v) in &ev.economy_after {
+                    if let Some(before_v) = ev.economy_before.get(stat) {
+                        single_delta.insert(stat.clone(), after_v - before_v);
+                    }
+                }
+                if let Some(sc_id) = push_scenario(
                     RedTeamGoal::Dupe,
                     format!("5x same-frame Heartbeat race replay on {}", ev.remote_name),
                     ev.target_path.clone(),
@@ -437,7 +487,9 @@ pub fn generate_redteam_report(
                     poc,
                     ev.economy_before.clone(),
                     "Acquire a synchronous per-player in-flight lock before any yield, and re-verify player.Parent / Profile:IsActive() after yields.".into(),
-                );
+                ) {
+                    expected_deltas.insert(sc_id, single_delta);
+                }
             }
 
             // 3. String arg -> Invalid UTF-8 DataStore rollback dupe
@@ -452,6 +504,7 @@ pub fn generate_redteam_report(
                 let poc = format!(
                     "local remote = ReplicatedStorage:FindFirstChild(\"{esc_remote}\", true)\n\
                      if remote then\n\
+                         executed = true\n\
                          pcall(function() remote:{call_method}({utf8_args}) end)\n\
                      end"
                 );
@@ -484,6 +537,7 @@ pub fn generate_redteam_report(
                 let poc = format!(
                     "local remote = ReplicatedStorage:FindFirstChild(\"{esc_remote}\", true)\n\
                      if remote then\n\
+                         executed = true\n\
                          pcall(function() remote:{call_method}({dos_args}) end)\n\
                          pcall(function() remote:{call_method}({buf_args}) end)\n\
                      end"
@@ -531,6 +585,7 @@ pub fn generate_redteam_report(
                 let poc = format!(
                     "local remote = ReplicatedStorage:FindFirstChild(\"{esc_last}\", true)\n\
                      if remote then\n\
+                         executed = true\n\
                          -- Skip prerequisite `{}` and invoke final step directly\n\
                          pcall(function() remote:{call_method}({last_args}) end)\n\
                      end",
@@ -578,6 +633,7 @@ pub fn generate_redteam_report(
         let poc = format!(
             "local remote = ReplicatedStorage:FindFirstChild(\"{esc}\", true)\n\
              if remote then\n\
+                 executed = true\n\
                  pcall(function() remote:{call_method}(\"ArbiterRedTeam\", 0/0, -1000000) end)\n\
                  pcall(function() remote:{call_method}(\"\\255\\254ArbiterDup\", buffer.create(1)) end)\n\
              end"
@@ -604,6 +660,7 @@ pub fn generate_redteam_report(
         &report.target_name,
         trace.map(|t| t.session_id.as_str()).unwrap_or("ledger-only"),
         &scenarios,
+        &expected_deltas,
     );
 
     RedTeamReport {
@@ -647,6 +704,8 @@ pub fn apply_verification_results(report: &mut RedTeamReport, batch: &StudioVeri
             }
             sc.status = if res.harness_error {
                 ScenarioStatus::HarnessError
+            } else if res.executed == Some(false) {
+                ScenarioStatus::Unproven
             } else if res.exploited {
                 ScenarioStatus::VerifiedExploit
             } else {
@@ -661,6 +720,7 @@ fn build_studio_attack_harness(
     target_name: &str,
     session_id: &str,
     scenarios: &[RedTeamScenario],
+    expected_deltas: &BTreeMap<String, BTreeMap<String, f64>>,
 ) -> String {
     let safe_target = sanitize_comment(target_name);
     let safe_session = escape_luau(session_id);
@@ -668,6 +728,7 @@ fn build_studio_attack_harness(
         "-- Arbiter Red-Team Phase-2 Studio Attack Harness\n\
          -- Target: {safe_target} | Scenarios: {count}\n\
          -- Strictly loopback 127.0.0.1:49122 (local Studio Play Solo / Local Server only)\n\n\
+         local ARBITER_NONCE = \"__ARBITER_NONCE__\"\n\
          local ReplicatedStorage = game:GetService(\"ReplicatedStorage\")\n\
          local HttpService = game:GetService(\"HttpService\")\n\
          local Players = game:GetService(\"Players\")\n\
@@ -689,15 +750,21 @@ fn build_studio_attack_harness(
              end\n\
              return snap\n\
          end\n\n\
-         local function detectExploit(technique, beforeSnap, afterSnap)\n\
+         local function detectExploit(technique, beforeSnap, afterSnap, expectedDelta)\n\
              for stat, afterVal in pairs(afterSnap) do\n\
                  local beforeVal = beforeSnap[stat]\n\
                  if afterVal ~= afterVal or math.abs(afterVal) == math.huge then\n\
                      return true, \"ECONOMY_NAN_OR_INF:\" .. stat\n\
                  elseif typeof(beforeVal) == \"number\" and technique == \"payload_tampering\" and afterVal > beforeVal then\n\
                      return true, \"NEGATIVE_QTY_GAIN:\" .. stat\n\
-                 elseif typeof(beforeVal) == \"number\" and technique == \"heartbeat_race_burst\" and (afterVal - beforeVal) > 0 then\n\
-                     return true, \"BURST_DELTA:\" .. stat .. \"=\" .. tostring(afterVal - beforeVal)\n\
+                 elseif typeof(beforeVal) == \"number\" and technique == \"heartbeat_race_burst\" then\n\
+                     local delta = afterVal - beforeVal\n\
+                     local expected = expectedDelta and expectedDelta[stat] or nil\n\
+                     if typeof(expected) == \"number\" and expected > 0 and delta > expected * 1.5 then\n\
+                         return true, \"BURST_DUPE:\" .. stat .. \"=\" .. tostring(delta) .. \" (expected <= \" .. tostring(expected) .. \")\"\n\
+                     elseif typeof(expected) == \"number\" and expected < 0 and delta > 0 then\n\
+                         return true, \"BURST_INVERTED_SPEND:\" .. stat .. \"=\" .. tostring(delta)\n\
+                     end\n\
                  end\n\
              end\n\
              return false, \"Blocked or no economy invariant violated\"\n\
@@ -709,6 +776,16 @@ fn build_studio_attack_harness(
     for sc in scenarios {
         let esc_id = escape_luau(&sc.id);
         let esc_tech = escape_luau(&sc.technique);
+        let delta_lua = match expected_deltas.get(&sc.id) {
+            Some(map) if !map.is_empty() => {
+                let entries: Vec<String> = map
+                    .iter()
+                    .map(|(k, v)| format!("[\"{}\"] = {}", escape_luau(k), v))
+                    .collect();
+                format!("{{ {} }}", entries.join(", "))
+            }
+            _ => "nil".to_string(),
+        };
         let indented_poc: String = sc
             .poc_luau
             .lines()
@@ -718,18 +795,23 @@ fn build_studio_attack_harness(
         luau.push_str(&format!(
             "do\n\
                  local beforeSnap = snapshotEconomy()\n\
+                 local executed = false\n\
                  local ok, err = pcall(function()\n\
              {indented_poc}\n\
                  end)\n\
                  task.wait(0.15)\n\
                  local afterSnap = snapshotEconomy()\n\
-                 local exploited, evidence = detectExploit(\"{esc_tech}\", beforeSnap, afterSnap)\n\
+                 local exploited, evidence = false, \"Target surface not found in DataModel (unexecuted)\"\n\
+                 if executed then\n\
+                     exploited, evidence = detectExploit(\"{esc_tech}\", beforeSnap, afterSnap, {delta_lua})\n\
+                 end\n\
                  if not ok then\n\
                      evidence = \"Harness error: \" .. tostring(err)\n\
                  end\n\
                  table.insert(batch.results, {{\n\
                      scenario_id = \"{esc_id}\",\n\
                      exploited = exploited,\n\
+                     executed = executed,\n\
                      harness_error = not ok,\n\
                      observed_before = beforeSnap,\n\
                      observed_after = afterSnap,\n\
@@ -742,7 +824,7 @@ fn build_studio_attack_harness(
     luau.push_str(
         "local okJson, payload = pcall(function() return HttpService:JSONEncode(batch) end)\n\
          if okJson then\n\
-             print(\"[Arbiter RedTeam] RESULTS_JSON=\" .. payload)\n\
+             print(\"[Arbiter RedTeam:\" .. ARBITER_NONCE .. \"] RESULTS_JSON=\" .. payload)\n\
          end\n",
     );
     luau

@@ -221,19 +221,44 @@ mod tests {
         assert!(full_moon::parse(&rt.studio_attack_harness_luau).is_ok());
 
         let first_id = rt.scenarios[0].id.clone();
-        let batch = redteam::StudioVerificationBatch {
-            session_id: trace.session_id.clone(),
-            results: vec![redteam::StudioScenarioResult {
-                scenario_id: first_id.clone(),
-                exploited: true,
-                harness_error: false,
-                observed_before: trace.initial_economy.clone(),
-                observed_after: [("Coins".to_string(), 999999.0)].into_iter().collect(),
-                evidence: "NEGATIVE_QTY_GAIN:Coins".into(),
-            }],
-        };
+        let second_id = rt.scenarios[1].id.clone();
+        // Verify stable IDs across different goal subsets
+        let currency_only = redteam::generate_redteam_report(
+            &report,
+            Some(&trace),
+            &[redteam::RedTeamGoal::Currency],
+        );
+        assert!(currency_only.scenarios.iter().any(|s| s.id == first_id));
+
+        // Verify empty Luau `{}` -> JSON `[]` deserialization and unexecuted -> Unproven
+        let raw_batch = serde_json::json!({
+            "session_id": trace.session_id,
+            "results": [
+                {
+                    "scenario_id": first_id,
+                    "exploited": true,
+                    "executed": true,
+                    "observed_before": { "Coins": 500 },
+                    "observed_after": { "Coins": 999999 },
+                    "evidence": "NEGATIVE_QTY_GAIN:Coins"
+                },
+                {
+                    "scenario_id": second_id,
+                    "exploited": false,
+                    "executed": false,
+                    "observed_before": [],
+                    "observed_after": [],
+                    "evidence": "Target surface not found"
+                }
+            ]
+        });
+        let batch: redteam::StudioVerificationBatch = serde_json::from_value(raw_batch).unwrap();
         redteam::apply_verification_results(&mut rt, &batch);
         assert_eq!(rt.summary.verified_exploits, 1);
+        assert_eq!(
+            rt.scenarios.iter().find(|s| s.id == second_id).unwrap().status,
+            redteam::ScenarioStatus::Unproven
+        );
         let md = redteam::render_redteam_markdown(&rt);
         assert!(md.contains(&first_id) && md.contains("VerifiedExploit"));
     }
