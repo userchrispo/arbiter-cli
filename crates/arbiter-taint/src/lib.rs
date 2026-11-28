@@ -581,6 +581,23 @@ fn extract_first_call_arg(line: &str, call_prefix: &str) -> Option<String> {
     }
 }
 
+fn find_enclosing_handler_start(lines: &[&str], target_idx: usize) -> usize {
+    let start = target_idx.min(lines.len().saturating_sub(1));
+    for i in (0..=start).rev() {
+        let line = lines[i];
+        if line.contains(".OnServerEvent")
+            || line.contains(".OnServerInvoke")
+            || line.contains(".Triggered")
+            || line.contains(".MouseClick")
+            || line.contains(".listen(")
+            || line.contains(".SetCallback(")
+        {
+            return i;
+        }
+    }
+    0
+}
+
 fn extract_enclosing_handler_client_params(lines: &[&str], target_idx: usize) -> Vec<String> {
     let start = target_idx.min(lines.len().saturating_sub(1));
     for i in (0..=start).rev() {
@@ -829,10 +846,12 @@ fn check_economy_nan(
     }
 
     if mask.contains(TaintMask::MAY_BE_NAN) || mask.contains(TaintMask::UNTRUSTED_TYPE) {
-        // Point to the naive guard line if present, else the sink line
-        let report_idx = lines
+        // Point to the naive guard line ONLY within the enclosing handler, else the sink line
+        let handler_start = find_enclosing_handler_start(lines, idx);
+        let report_idx = lines[handler_start..=idx]
             .iter()
             .position(|l| l.contains("<= 0") && !l.contains("typeof("))
+            .map(|rel| handler_start + rel)
             .unwrap_or(idx);
         findings.push(Finding {
             rule_id: "ARB-001".into(),
@@ -876,7 +895,8 @@ fn check_utf8_datastore(
     let is_likely_string_param = |p: &str| -> bool {
         let lp = p.to_ascii_lowercase();
         let typed_string = src.contains(&format!("{p}: string")) || src.contains(&format!("{p} : string"));
-        let typeof_string = src.contains(&format!("typeof({p})")) && src.contains("\"string\"");
+        let typeof_string = (src.contains(&format!("typeof({p})")) || src.contains(&format!("type({p})")))
+            && src.contains("\"string\"");
         let name_hint = lp.contains("name")
             || lp.contains("bio")
             || lp.contains("title")

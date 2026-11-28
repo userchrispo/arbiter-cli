@@ -197,7 +197,11 @@ fn build_patched_source(source: &str, finding: &Finding) -> Option<String> {
 
     match finding.rule_id.as_str() {
         "ARB-001" => {
-            let param = finding.target_param.as_deref().unwrap_or("qty");
+            let param = match finding.target_param.as_deref() {
+                Some(p) => p,
+                None if source.contains("qty") => "qty",
+                None => return None,
+            };
             if !is_valid_luau_ident(param) {
                 return None;
             }
@@ -210,7 +214,11 @@ fn build_patched_source(source: &str, finding: &Finding) -> Option<String> {
             );
         }
         "ARB-002" => {
-            let param = finding.target_param.as_deref().unwrap_or("newName");
+            let param = match finding.target_param.as_deref() {
+                Some(p) => p,
+                None if source.contains("newName") => "newName",
+                None => return None,
+            };
             if !is_valid_luau_ident(param) {
                 return None;
             }
@@ -238,7 +246,11 @@ fn build_patched_source(source: &str, finding: &Finding) -> Option<String> {
             );
         }
         "ARB-011" => {
-            let param = finding.target_param.as_deref().unwrap_or("buf");
+            let param = match finding.target_param.as_deref() {
+                Some(p) => p,
+                None if source.contains("buf") => "buf",
+                None => return None,
+            };
             if !is_valid_luau_ident(param) {
                 return None;
             }
