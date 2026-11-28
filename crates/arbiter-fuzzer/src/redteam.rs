@@ -879,6 +879,18 @@ fn build_studio_attack_harness(
     for sc in scenarios {
         let esc_id = escape_luau(&sc.id);
         let esc_tech = escape_luau(&sc.technique);
+        let leaf_surface = if sc.entry_surface.contains('/') {
+            sc.entry_surface
+                .rsplit('/')
+                .next()
+                .unwrap_or(&sc.entry_surface)
+        } else {
+            sc.entry_surface
+                .rsplit('.')
+                .next()
+                .unwrap_or(&sc.entry_surface)
+        };
+        let esc_leaf = escape_luau(leaf_surface);
         let delta_lua = match expected_deltas.get(&sc.id) {
             Some(map) if !map.is_empty() => {
                 let entries: Vec<String> = map
@@ -902,7 +914,9 @@ fn build_studio_attack_harness(
                  local errSeen = nil\n\
                  local logConn = LogService.MessageOut:Connect(function(msg, msgType)\n\
                      if msgType == Enum.MessageType.MessageError and not errSeen then\n\
-                         errSeen = msg\n\
+                         if string.find(msg, \"ServerScriptService\", 1, true) or string.find(msg, \"{esc_leaf}\", 1, true) then\n\
+                             errSeen = msg\n\
+                         end\n\
                      end\n\
                  end)\n\
                  local ok, err = pcall(function()\n\
