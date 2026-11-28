@@ -81,6 +81,7 @@ traceBtn.Text = "Record Phase-1 Playtest Trace"
 traceBtn.Parent = widget
 
 local activeToken: string = tokenBox.Text
+local activeRedTeamNonce: string = ""
 local polling = false
 local recordingTrace = false
 local traceStartClock = 0
@@ -286,6 +287,8 @@ local function installRedTeamHarness(harnessSource: string): (boolean, string)
 	if not sps then
 		return false, "StarterPlayerScripts not found"
 	end
+	local nonce = HttpService:GenerateGUID(false)
+	local authenticatedSource = string.gsub(harnessSource, "__ARBITER_NONCE__", nonce)
 	local recording = ChangeHistoryService:TryBeginRecording("ArbiterRedTeam", "Install Arbiter Red-Team harness")
 	local ok, err = pcall(function()
 		local existing = sps:FindFirstChild("ArbiterRedTeamHarness")
@@ -298,7 +301,7 @@ local function installRedTeamHarness(harnessSource: string): (boolean, string)
 			scriptInst.Parent = sps
 		end
 		ScriptEditorService:UpdateSourceAsync(scriptInst, function(_old: string)
-			return harnessSource
+			return authenticatedSource
 		end)
 	end)
 	if recording then
@@ -308,6 +311,7 @@ local function installRedTeamHarness(harnessSource: string): (boolean, string)
 		)
 	end
 	if ok then
+		activeRedTeamNonce = nonce
 		return true, "Installed StarterPlayerScripts/ArbiterRedTeamHarness (press Play Solo to run)"
 	end
 	return false, tostring(err)
@@ -419,16 +423,18 @@ scanBtn.Click:Connect(function()
 	end
 end)
 
-local REDTEAM_PREFIX = "[Arbiter RedTeam] RESULTS_JSON="
 local logConn = LogService.MessageOut:Connect(function(message: string, _msgType: Enum.MessageType)
-	if activeToken == "" then
+	if activeToken == "" or activeRedTeamNonce == "" then
 		return
 	end
-	local pos = string.find(message, REDTEAM_PREFIX, 1, true)
+	local expectedPrefix = "[Arbiter RedTeam:" .. activeRedTeamNonce .. "] RESULTS_JSON="
+	local pos = string.find(message, expectedPrefix, 1, true)
 	if not pos then
 		return
 	end
-	local jsonBody = string.sub(message, pos + #REDTEAM_PREFIX)
+	-- Single-use nonce: consume immediately so other playtest scripts cannot replay or forge submissions
+	activeRedTeamNonce = ""
+	local jsonBody = string.sub(message, pos + #expectedPrefix)
 	pcall(function()
 		HttpService:RequestAsync({
 			Url = LOOPBACK_BASE .. "/api/studio/redteam-result",
@@ -440,7 +446,7 @@ local logConn = LogService.MessageOut:Connect(function(message: string, _msgType
 			Body = jsonBody,
 		})
 	end)
-	statusLabel.Text = " [REDTEAM] Posted Studio verification results to Arbiter!"
+	statusLabel.Text = " [REDTEAM] Posted verified Studio results to Arbiter!"
 end)
 
 plugin.Unloading:Connect(function()
