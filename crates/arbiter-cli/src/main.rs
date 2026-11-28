@@ -1,4 +1,9 @@
 use arbiter_dom::{write_demo_vulnerable_rbxl, ProjectGraph};
+use arbiter_fuzzer::redteam::{
+    apply_verification_results, export_ci_regressions, generate_redteam_report_with_options,
+    render_redteam_markdown, sample_trace_session, RedTeamGoal, RedTeamMode,
+    StudioVerificationBatch, TraceSession,
+};
 use arbiter_fuzzer::{generate_fuzz_harness_with_mode, FuzzMode};
 use arbiter_patcher::{apply_all_patches, generate_merged_patches, generate_patches};
 use arbiter_taint::{all_rules, scan_project, scan_project_with_diff, to_sarif_json, Confidence};
@@ -30,6 +35,19 @@ enum OutputFormat {
 enum CliFuzzMode {
     Studio,
     OpenCloud,
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum RedTeamFormat {
+    Markdown,
+    Json,
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum CliRedTeamMode {
+    Explore,
+    Attack,
+    Collusion,
 }
 
 #[derive(Subcommand)]
@@ -80,6 +98,48 @@ enum Commands {
         path: PathBuf,
         #[arg(long, value_enum, default_value_t = CliFuzzMode::Studio)]
         mode: CliFuzzMode,
+    },
+    /// Run Phase-2 deterministic Red-Team attack synthesis from a Studio trace & Coverage Ledger
+    Redteam {
+        path: PathBuf,
+        /// Optional Phase-1 Studio Playtest trace.json recorded by ArbiterPlugin
+        #[arg(long)]
+        trace: Option<PathBuf>,
+        /// Optional Studio verification results JSON to merge Proof-First exploit verdicts
+        #[arg(long)]
+        verify_results: Option<PathBuf>,
+        /// Comma-separated attacker goals: dupe,currency,bypass,dos
+        #[arg(long, default_value = "dupe,currency,bypass,dos")]
+        goals: String,
+        /// Red-team mode: explore (Phase 1), attack (Phase 2), or collusion (2-client Local Server)
+        #[arg(long, value_enum, default_value_t = CliRedTeamMode::Attack)]
+        mode: CliRedTeamMode,
+        /// Number of simulated Studio clients (1 for Play Solo, 2 for Local Server collusion)
+        #[arg(long, default_value_t = 1)]
+        clients: u8,
+        #[arg(long, value_enum, default_value_t = RedTeamFormat::Markdown)]
+        format: RedTeamFormat,
+        /// Optional output path for the Red-Team Field Report (Markdown or JSON)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Optional output path for the Studio Play Solo Phase-2 attack harness (.luau)
+        #[arg(long)]
+        harness_out: Option<PathBuf>,
+        /// Optional output path for the Autonomous Phase-1 Explorer harness (.luau)
+        #[arg(long)]
+        explorer_out: Option<PathBuf>,
+        /// Optional output path for the 2-Client Local Server Collusion harness (.luau)
+        #[arg(long)]
+        collusion_out: Option<PathBuf>,
+        /// Export verified exploits (or high-risk candidates) as CI regression files into this directory
+        #[arg(long)]
+        export_ci: Option<PathBuf>,
+        /// Write a sample Phase-1 trace.json for local testing and exit
+        #[arg(long)]
+        sample_trace: Option<PathBuf>,
+        /// Exit with code 1 when any Verified Exploit is confirmed
+        #[arg(long)]
+        fail_on_verified: bool,
     },
     /// Run the JSON-RPC 2.0 MCP server over stdio for Cursor, Claude Code, and Devin
     Mcp,
@@ -347,6 +407,154 @@ fn main() -> ExitCode {
                 "fuzz": fuzz,
             });
             println!("{}", serde_json::to_string_pretty(&combined).unwrap());
+            ExitCode::SUCCESS
+        }
+
+        Commands::Redteam {
+            path,
+            trace,
+            verify_results,
+            goals,
+            mode,
+            clients,
+            format,
+            out,
+            harness_out,
+            explorer_out,
+            collusion_out,
+            export_ci,
+            sample_trace,
+            fail_on_verified,
+        } => {
+            if let Some(sample_out) = sample_trace {
+                let sample = sample_trace_session();
+                if let Err(e) = fs::write(&sample_out, serde_json::to_string_pretty(&sample).unwrap()) {
+                    eprintln!("error writing sample trace {}: {}", sample_out.display(), e);
+                    return ExitCode::from(2);
+                }
+                println!("Wrote sample Phase-1 trace to {}", sample_out.display());
+                return ExitCode::SUCCESS;
+            }
+
+            let graph = match ProjectGraph::load(&path) {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    return ExitCode::from(2);
+                }
+            };
+            let scan_report = scan_project(&graph);
+
+            let trace_session = match trace {
+                Some(ref tpath) => match fs::read_to_string(tpath) {
+                    Ok(raw) => match serde_json::from_str::<TraceSession>(&raw) {
+                        Ok(s) => Some(s),
+                        Err(e) => {
+                            eprintln!("error parsing trace {}: {}", tpath.display(), e);
+                            return ExitCode::from(2);
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("error reading trace {}: {}", tpath.display(), e);
+                        return ExitCode::from(2);
+                    }
+                },
+                None => None,
+            };
+
+            let parsed_goals = RedTeamGoal::parse_csv(&goals);
+            let rt_mode = match mode {
+                CliRedTeamMode::Explore => RedTeamMode::Explore,
+                CliRedTeamMode::Attack => RedTeamMode::Attack,
+                CliRedTeamMode::Collusion => RedTeamMode::Collusion,
+            };
+            let effective_clients = if collusion_out.is_some() {
+                clients.max(2)
+            } else {
+                clients
+            };
+            let mut rt_report = generate_redteam_report_with_options(
+                &scan_report,
+                trace_session.as_ref(),
+                &parsed_goals,
+                rt_mode,
+                effective_clients,
+            );
+
+            if let Some(ref vpath) = verify_results {
+                match fs::read_to_string(vpath)
+                    .map_err(|e| e.to_string())
+                    .and_then(|raw| {
+                        serde_json::from_str::<StudioVerificationBatch>(&raw)
+                            .map_err(|e| e.to_string())
+                    }) {
+                    Ok(batch) => apply_verification_results(&mut rt_report, &batch),
+                    Err(e) => {
+                        eprintln!("error loading verify-results {}: {}", vpath.display(), e);
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+
+            if let Some(ref h_out) = harness_out {
+                if let Err(e) = fs::write(h_out, &rt_report.studio_attack_harness_luau) {
+                    eprintln!("error writing harness {}: {}", h_out.display(), e);
+                    return ExitCode::from(2);
+                }
+            }
+
+            if let Some(ref e_out) = explorer_out {
+                if let Err(e) = fs::write(e_out, &rt_report.explorer_harness_luau) {
+                    eprintln!("error writing explorer harness {}: {}", e_out.display(), e);
+                    return ExitCode::from(2);
+                }
+            }
+
+            if let Some(ref c_out) = collusion_out {
+                let src = rt_report.collusion_harness_luau.as_deref().unwrap_or("");
+                if let Err(e) = fs::write(c_out, src) {
+                    eprintln!("error writing collusion harness {}: {}", c_out.display(), e);
+                    return ExitCode::from(2);
+                }
+            }
+
+            if let Some(ref ci_dir) = export_ci {
+                match export_ci_regressions(&rt_report, ci_dir) {
+                    Ok(count) => eprintln!(
+                        "Exported {} CI regression test(s) to {}",
+                        count,
+                        ci_dir.display()
+                    ),
+                    Err(e) => {
+                        eprintln!("error exporting CI regressions to {}: {}", ci_dir.display(), e);
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+
+            let rendered = match format {
+                RedTeamFormat::Json => serde_json::to_string_pretty(&rt_report).unwrap(),
+                RedTeamFormat::Markdown => render_redteam_markdown(&rt_report),
+            };
+
+            if let Some(ref out_path) = out {
+                if let Err(e) = fs::write(out_path, &rendered) {
+                    eprintln!("error writing report {}: {}", out_path.display(), e);
+                    return ExitCode::from(2);
+                }
+                eprintln!(
+                    "Wrote Red-Team Field Report ({} scenarios, {} verified) to {}",
+                    rt_report.summary.total_scenarios,
+                    rt_report.summary.verified_exploits,
+                    out_path.display()
+                );
+            } else {
+                println!("{}", rendered);
+            }
+
+            if fail_on_verified && rt_report.summary.verified_exploits > 0 {
+                return ExitCode::from(1);
+            }
             ExitCode::SUCCESS
         }
 
