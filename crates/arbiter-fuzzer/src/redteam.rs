@@ -181,6 +181,8 @@ pub struct RedTeamSummary {
     pub high_risk_candidates: usize,
     pub blocked: usize,
     pub unproven: usize,
+    #[serde(default)]
+    pub truncated_scenarios: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -345,6 +347,7 @@ pub fn generate_redteam_report_with_options(
     let mut seen_ids: BTreeSet<String> = BTreeSet::new();
     let mut covered_remotes: BTreeSet<String> = BTreeSet::new();
     let mut expected_deltas: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
+    let mut truncated_scenarios: usize = 0;
     const MAX_SCENARIOS: usize = 120;
 
     let mut push_scenario = |goal: RedTeamGoal,
@@ -356,7 +359,15 @@ pub fn generate_redteam_report_with_options(
                              poc_luau: String,
                              observed_before: BTreeMap<String, f64>,
                              remediation: String| -> Option<String> {
-        if !active_goals.contains(&goal) || scenarios.len() >= MAX_SCENARIOS {
+        if !active_goals.contains(&goal) {
+            return None;
+        }
+        let id = stable_scenario_id(goal, technique, &entry_surface, &title);
+        if !seen_ids.insert(id.clone()) {
+            return None;
+        }
+        if scenarios.len() >= MAX_SCENARIOS {
+            truncated_scenarios += 1;
             return None;
         }
         let status = if !linked_rules.is_empty() {
@@ -364,10 +375,6 @@ pub fn generate_redteam_report_with_options(
         } else {
             ScenarioStatus::Unproven
         };
-        let id = stable_scenario_id(goal, technique, &entry_surface, &title);
-        if !seen_ids.insert(id.clone()) {
-            return None;
-        }
         scenarios.push(RedTeamScenario {
             id: id.clone(),
             goal,
@@ -387,6 +394,77 @@ pub fn generate_redteam_report_with_options(
     };
 
     if let Some(session) = trace {
+        // 0. Emit out-of-order multi-step workflow bypasses FIRST (in reverse order so terminal steps
+        // run before any earlier scenario can satisfy their prerequisites, and never get truncated).
+        let remote_events: Vec<&TraceEvent> = session
+            .events
+            .iter()
+            .filter(|e| matches!(e.kind, TraceEventKind::RemoteEvent | TraceEventKind::RemoteFunction))
+            .collect();
+        if remote_events.len() >= 2 {
+            let mut pairs: Vec<(&TraceEvent, &TraceEvent)> = Vec::new();
+            let first = remote_events[0];
+            let last = remote_events[remote_events.len() - 1];
+            if first.remote_name != last.remote_name {
+                pairs.push((first, last));
+            }
+            for win in remote_events.windows(2).rev() {
+                if pairs.len() >= 3 {
+                    break;
+                }
+                let (a, b) = (win[0], win[1]);
+                if a.remote_name != b.remote_name
+                    && !pairs
+                        .iter()
+                        .any(|(pa, pb)| pa.remote_name == a.remote_name && pb.remote_name == b.remote_name)
+                {
+                    pairs.push((a, b));
+                }
+            }
+            for (prereq, terminal) in pairs {
+                let esc_last = escape_luau(&terminal.remote_name);
+                let call_method = if terminal.kind == TraceEventKind::RemoteFunction {
+                    "InvokeServer"
+                } else {
+                    "FireServer"
+                };
+                let last_args = terminal
+                    .args
+                    .iter()
+                    .map(json_val_to_luau)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let poc = format!(
+                    "local remote = ReplicatedStorage:FindFirstChild(\"{esc_last}\", true)\n\
+                     if remote then\n\
+                         executed = true\n\
+                         -- Skip prerequisite `{}` and invoke final step directly\n\
+                         pcall(function() remote:{call_method}({last_args}) end)\n\
+                     end",
+                    sanitize_comment(&prereq.remote_name)
+                );
+                let linked = find_linked_rules(report, &terminal.remote_name, &[]);
+                push_scenario(
+                    RedTeamGoal::Bypass,
+                    format!(
+                        "Out-of-order workflow bypass: invoke {} without {}",
+                        terminal.remote_name, prereq.remote_name
+                    ),
+                    terminal.target_path.clone(),
+                    "out_of_order_sequence",
+                    linked,
+                    vec![
+                        format!("Phase 1 observed normal sequence: {} -> {}", prereq.remote_name, terminal.remote_name),
+                        format!("Skip {} entirely and invoke {} directly with captured final args", prereq.remote_name, terminal.remote_name),
+                        "Assert server state machine rejects out-of-order transition".into(),
+                    ],
+                    poc,
+                    terminal.economy_before.clone(),
+                    "Maintain an explicit server-side session state machine and reject terminal remote calls unless prerequisite steps completed on the server.".into(),
+                );
+            }
+        }
+
         let mut seen_events = BTreeSet::new();
         for ev in &session.events {
             if matches!(ev.kind, TraceEventKind::EconomyDelta) {
@@ -412,12 +490,12 @@ pub fn generate_redteam_report_with_options(
                 let poc = if ev.kind == TraceEventKind::ProximityPrompt {
                     format!(
                         "local target = workspace:FindFirstChild(\"{esc_remote}\", true)\n\
-                         if target and target:IsA(\"ProximityPrompt\") then\n\
+                         if target and target:IsA(\"ProximityPrompt\") and target.HoldDuration <= 5 then\n\
                              executed = true\n\
                              -- Simulate triggering from out-of-range position via native Studio API\n\
                              pcall(function()\n\
                                  target:InputHoldBegin()\n\
-                                 task.wait(math.min(target.HoldDuration + 0.05, 1.0))\n\
+                                 task.wait(target.HoldDuration + 0.1)\n\
                                  target:InputHoldEnd()\n\
                              end)\n\
                          end"
@@ -582,10 +660,11 @@ pub fn generate_redteam_report_with_options(
 
             // 4. DoS / Oversized / Truncated buffer payload + Type-Confusion / Nested Table DoS
             {
-                let linked = find_linked_rules(report, &ev.remote_name, &["ARB-011", "ARB-007", "ARB-016"]);
+                let linked = find_linked_rules(report, &ev.remote_name, &["ARB-011", "ARB-007"]);
                 let dos_args = format_mutated_args(&ev.args, 0, "string.rep(\"A\", 65536)");
                 let buf_args = format_mutated_args(&ev.args, 0, "buffer.create(1)");
                 let confused_args = format_mutated_args(&ev.args, 0, "{ __arbiter = true }");
+                let deep_args = format_mutated_args(&ev.args, 0, "deep");
                 let poc = format!(
                     "local remote = ReplicatedStorage:FindFirstChild(\"{esc_remote}\", true)\n\
                      if remote then\n\
@@ -596,7 +675,7 @@ pub fn generate_redteam_report_with_options(
                          pcall(function() remote:{call_method}({dos_args}) end)\n\
                          pcall(function() remote:{call_method}({buf_args}) end)\n\
                          pcall(function() remote:{call_method}({confused_args}) end)\n\
-                         pcall(function() remote:{call_method}(deep) end)\n\
+                         pcall(function() remote:{call_method}({deep_args}) end)\n\
                      end"
                 );
                 push_scenario(
@@ -613,76 +692,6 @@ pub fn generate_redteam_report_with_options(
                     poc,
                     ev.economy_before.clone(),
                     "Enforce strict typeof() checks, string length caps, table depth/key-count caps, and buffer.len(buf) >= expectedBytes before reading.".into(),
-                );
-            }
-        }
-
-        // 5. Out-of-order multi-step sequence bypasses across distinct consecutive remote transitions (up to 3)
-        let remote_events: Vec<&TraceEvent> = session
-            .events
-            .iter()
-            .filter(|e| matches!(e.kind, TraceEventKind::RemoteEvent | TraceEventKind::RemoteFunction))
-            .collect();
-        if remote_events.len() >= 2 {
-            let mut pairs: Vec<(&TraceEvent, &TraceEvent)> = Vec::new();
-            let first = remote_events[0];
-            let last = remote_events[remote_events.len() - 1];
-            if first.remote_name != last.remote_name {
-                pairs.push((first, last));
-            }
-            for win in remote_events.windows(2) {
-                if pairs.len() >= 3 {
-                    break;
-                }
-                let (a, b) = (win[0], win[1]);
-                if a.remote_name != b.remote_name
-                    && !pairs
-                        .iter()
-                        .any(|(pa, pb)| pa.remote_name == a.remote_name && pb.remote_name == b.remote_name)
-                {
-                    pairs.push((a, b));
-                }
-            }
-            for (prereq, terminal) in pairs {
-                let esc_last = escape_luau(&terminal.remote_name);
-                let call_method = if terminal.kind == TraceEventKind::RemoteFunction {
-                    "InvokeServer"
-                } else {
-                    "FireServer"
-                };
-                let last_args = terminal
-                    .args
-                    .iter()
-                    .map(json_val_to_luau)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let poc = format!(
-                    "local remote = ReplicatedStorage:FindFirstChild(\"{esc_last}\", true)\n\
-                     if remote then\n\
-                         executed = true\n\
-                         -- Skip prerequisite `{}` and invoke final step directly\n\
-                         pcall(function() remote:{call_method}({last_args}) end)\n\
-                     end",
-                    sanitize_comment(&prereq.remote_name)
-                );
-                let linked = find_linked_rules(report, &terminal.remote_name, &[]);
-                push_scenario(
-                    RedTeamGoal::Bypass,
-                    format!(
-                        "Out-of-order workflow bypass: invoke {} without {}",
-                        terminal.remote_name, prereq.remote_name
-                    ),
-                    terminal.target_path.clone(),
-                    "out_of_order_sequence",
-                    linked,
-                    vec![
-                        format!("Phase 1 observed normal sequence: {} -> {}", prereq.remote_name, terminal.remote_name),
-                        format!("Skip {} entirely and invoke {} directly with captured final args", prereq.remote_name, terminal.remote_name),
-                        "Assert server state machine rejects out-of-order transition".into(),
-                    ],
-                    poc,
-                    terminal.economy_before.clone(),
-                    "Maintain an explicit server-side session state machine and reject terminal remote calls unless prerequisite steps completed on the server.".into(),
                 );
             }
         }
@@ -729,7 +738,8 @@ pub fn generate_redteam_report_with_options(
         );
     }
 
-    let summary = compute_summary(&scenarios);
+    let mut summary = compute_summary(&scenarios);
+    summary.truncated_scenarios = truncated_scenarios;
     let session_label = trace.map(|t| t.session_id.as_str()).unwrap_or("ledger-only");
     let harness = build_studio_attack_harness(
         &report.target_name,
@@ -803,7 +813,9 @@ pub fn apply_verification_results(report: &mut RedTeamReport, batch: &StudioVeri
             };
         }
     }
+    let prev_truncated = report.summary.truncated_scenarios;
     report.summary = compute_summary(&report.scenarios);
+    report.summary.truncated_scenarios = prev_truncated;
 }
 
 fn build_studio_attack_harness(
@@ -821,6 +833,7 @@ fn build_studio_attack_harness(
          local ARBITER_NONCE = \"__ARBITER_NONCE__\"\n\
          local ReplicatedStorage = game:GetService(\"ReplicatedStorage\")\n\
          local HttpService = game:GetService(\"HttpService\")\n\
+         local LogService = game:GetService(\"LogService\")\n\
          local Players = game:GetService(\"Players\")\n\
          local RunService = game:GetService(\"RunService\")\n\n\
          if not RunService:IsStudio() then\n\
@@ -886,14 +899,25 @@ fn build_studio_attack_harness(
             "do\n\
                  local beforeSnap = snapshotEconomy()\n\
                  local executed = false\n\
+                 local errSeen = nil\n\
+                 local logConn = LogService.MessageOut:Connect(function(msg, msgType)\n\
+                     if msgType == Enum.MessageType.MessageError and not errSeen then\n\
+                         errSeen = msg\n\
+                     end\n\
+                 end)\n\
                  local ok, err = pcall(function()\n\
              {indented_poc}\n\
                  end)\n\
                  task.wait(0.15)\n\
+                 logConn:Disconnect()\n\
                  local afterSnap = snapshotEconomy()\n\
                  local exploited, evidence = false, \"Target surface not found in DataModel (unexecuted)\"\n\
                  if executed then\n\
                      exploited, evidence = detectExploit(\"{esc_tech}\", beforeSnap, afterSnap, {delta_lua})\n\
+                     if not exploited and errSeen and \"{esc_tech}\" == \"oversized_and_type_confusion\" then\n\
+                         exploited = true\n\
+                         evidence = \"UNHANDLED_SERVER_ERROR:\" .. tostring(errSeen)\n\
+                     end\n\
                  end\n\
                  if not ok then\n\
                      evidence = \"Harness error: \" .. tostring(err)\n\

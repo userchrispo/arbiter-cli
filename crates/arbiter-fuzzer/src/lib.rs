@@ -215,8 +215,20 @@ mod tests {
         assert!(rt.scenarios.len() >= 5);
         assert!(full_moon::parse(&rt.studio_attack_harness_luau).is_ok());
 
-        let first_id = rt.scenarios[0].id.clone();
-        let second_id = rt.scenarios[1].id.clone();
+        let first_id = rt
+            .scenarios
+            .iter()
+            .find(|s| s.goal == redteam::RedTeamGoal::Currency)
+            .unwrap()
+            .id
+            .clone();
+        let second_id = rt
+            .scenarios
+            .iter()
+            .find(|s| s.id != first_id)
+            .unwrap()
+            .id
+            .clone();
         // Verify stable IDs across different goal subsets
         let currency_only = redteam::generate_redteam_report(
             &report,
@@ -325,7 +337,7 @@ mod tests {
                 3 => redteam::TraceEventKind::ClickDetector,
                 _ => redteam::TraceEventKind::EconomyDelta,
             };
-            let idx = i % 50;
+            let idx = i % 100;
             events.push(redteam::TraceEvent {
                 seq: i + 1,
                 timestamp_ms: (i as u64) * 50,
@@ -359,12 +371,19 @@ mod tests {
             2,
         );
         assert!(rt.scenarios.len() <= 120, "must enforce MAX_SCENARIOS cap");
+        assert!(rt.summary.truncated_scenarios > 0, "must disclose truncated scenario count");
+        assert!(
+            rt.scenarios.iter().any(|s| s.technique == "out_of_order_sequence"),
+            "workflow checks must be retained even when trace exceeds MAX_SCENARIOS"
+        );
         let unique_ids: std::collections::BTreeSet<&str> =
             rt.scenarios.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(unique_ids.len(), rt.scenarios.len(), "scenario IDs must be strictly unique");
         assert!(!rt.studio_attack_harness_luau.contains("fireproximityprompt("));
         assert!(rt.studio_attack_harness_luau.contains("InputHoldBegin()"));
         assert!(rt.studio_attack_harness_luau.contains("IsA(\"ClickDetector\")"));
+        assert!(rt.studio_attack_harness_luau.contains("UNHANDLED_SERVER_ERROR:"));
+        assert!(rt.studio_attack_harness_luau.contains("deep, 1"));
         assert!(full_moon::parse(&rt.studio_attack_harness_luau).is_ok());
         assert!(full_moon::parse(&rt.explorer_harness_luau).is_ok());
         assert!(full_moon::parse(rt.collusion_harness_luau.as_deref().unwrap()).is_ok());
