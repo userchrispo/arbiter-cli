@@ -1049,10 +1049,9 @@ pub fn build_collusion_attack_harness(
          end\n\n\
          local function snapshotsDiffer(a, b)\n\
              for k, v in pairs(a) do\n\
-                 if b[k] ~= v then return true end\n\
-             end\n\
-             for k, v in pairs(b) do\n\
-                 if a[k] ~= v then return true end\n\
+                 if typeof(v) == \"number\" and typeof(b[k]) == \"number\" and b[k] ~= v then\n\
+                     return true\n\
+                 end\n\
              end\n\
              return false\n\
          end\n\n\
