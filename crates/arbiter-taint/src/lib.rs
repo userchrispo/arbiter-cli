@@ -726,6 +726,28 @@ fn contains_ident(code: &str, ident: &str) -> bool {
     false
 }
 
+/// Returns true if `code` accesses a field on standalone identifier `ident` (e.g. `data.quantity`),
+/// ignoring suffix matches like `limits.default_units.step` for `units`.
+fn contains_field_access(code: &str, ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    let bytes = code.as_bytes();
+    let ib = ident.as_bytes();
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0;
+    while i + ib.len() < bytes.len() {
+        if &bytes[i..i + ib.len()] == ib && bytes[i + ib.len()] == b'.' {
+            let before_ok = i == 0 || (!is_id(bytes[i - 1]) && bytes[i - 1] != b'.');
+            if before_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn analyze_script(script: &ScriptUnit, graph: &ProjectGraph, findings: &mut Vec<Finding>) {
     let ast_verified = full_moon::parse(&script.source).is_ok();
     let clean_source = strip_comments_preserving_lines(&script.source);
@@ -943,7 +965,7 @@ fn check_economy_nan(
                     .map(|(_, root)| root)
             })
             .or_else(|| cparams.last())
-            .filter(|p| !block_src.contains(&format!("{p}.")))
+            .filter(|p| !contains_field_access(&block_src, p))
             .cloned();
 
         let param_used_in_math = if tainted_map.is_empty() {
