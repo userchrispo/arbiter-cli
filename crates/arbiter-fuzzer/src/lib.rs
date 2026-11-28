@@ -306,4 +306,67 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&ci_dir);
     }
+
+    #[test]
+    fn redteam_stress_test_500_event_trace_dedup_cap_and_full_moon_ast() {
+        let mut path = std::env::temp_dir();
+        path.push("arbiter_redteam_stress_demo.rbxl");
+        arbiter_dom::write_demo_vulnerable_rbxl(&path).unwrap();
+        let graph = ProjectGraph::load(&path).unwrap();
+        let report = scan_project(&graph);
+        let _ = std::fs::remove_file(&path);
+
+        let mut events = Vec::new();
+        for i in 0..500usize {
+            let kind = match i % 5 {
+                0 => redteam::TraceEventKind::RemoteEvent,
+                1 => redteam::TraceEventKind::RemoteFunction,
+                2 => redteam::TraceEventKind::ProximityPrompt,
+                3 => redteam::TraceEventKind::ClickDetector,
+                _ => redteam::TraceEventKind::EconomyDelta,
+            };
+            let idx = i % 50;
+            events.push(redteam::TraceEvent {
+                seq: i + 1,
+                timestamp_ms: (i as u64) * 50,
+                kind,
+                target_path: format!("ReplicatedStorage/Remotes/Surf{}", idx),
+                remote_name: format!("Surf{}", idx),
+                args: vec![serde_json::json!("Item"), serde_json::json!(1)],
+                arg_types: vec!["string".into(), "number".into()],
+                economy_before: [("Coins".into(), 100.0)].into_iter().collect(),
+                economy_after: [("Coins".into(), 90.0)].into_iter().collect(),
+            });
+        }
+        let big_trace = redteam::TraceSession {
+            schema_version: "1.0".into(),
+            session_id: "stress-500".into(),
+            place_name: "StressPlace".into(),
+            place_id: 0,
+            recorded_at: "2026-11-28T00:00:00Z".into(),
+            duration_sec: 25.0,
+            initial_economy: [("Coins".into(), 100.0)].into_iter().collect(),
+            final_economy: [("Coins".into(), 90.0)].into_iter().collect(),
+            events,
+        };
+
+        let goals = redteam::RedTeamGoal::parse_csv("dupe,currency,bypass,dos");
+        let rt = redteam::generate_redteam_report_with_options(
+            &report,
+            Some(&big_trace),
+            &goals,
+            redteam::RedTeamMode::Collusion,
+            2,
+        );
+        assert!(rt.scenarios.len() <= 120, "must enforce MAX_SCENARIOS cap");
+        let unique_ids: std::collections::BTreeSet<&str> =
+            rt.scenarios.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(unique_ids.len(), rt.scenarios.len(), "scenario IDs must be strictly unique");
+        assert!(!rt.studio_attack_harness_luau.contains("fireproximityprompt("));
+        assert!(rt.studio_attack_harness_luau.contains("InputHoldBegin()"));
+        assert!(rt.studio_attack_harness_luau.contains("IsA(\"ClickDetector\")"));
+        assert!(full_moon::parse(&rt.studio_attack_harness_luau).is_ok());
+        assert!(full_moon::parse(&rt.explorer_harness_luau).is_ok());
+        assert!(full_moon::parse(rt.collusion_harness_luau.as_deref().unwrap()).is_ok());
+    }
 }

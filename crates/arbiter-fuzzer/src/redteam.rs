@@ -342,8 +342,10 @@ pub fn generate_redteam_report_with_options(
     };
 
     let mut scenarios: Vec<RedTeamScenario> = Vec::new();
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
     let mut covered_remotes: BTreeSet<String> = BTreeSet::new();
     let mut expected_deltas: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
+    const MAX_SCENARIOS: usize = 120;
 
     let mut push_scenario = |goal: RedTeamGoal,
                              title: String,
@@ -354,7 +356,7 @@ pub fn generate_redteam_report_with_options(
                              poc_luau: String,
                              observed_before: BTreeMap<String, f64>,
                              remediation: String| -> Option<String> {
-        if !active_goals.contains(&goal) {
+        if !active_goals.contains(&goal) || scenarios.len() >= MAX_SCENARIOS {
             return None;
         }
         let status = if !linked_rules.is_empty() {
@@ -363,6 +365,9 @@ pub fn generate_redteam_report_with_options(
             ScenarioStatus::Unproven
         };
         let id = stable_scenario_id(goal, technique, &entry_surface, &title);
+        if !seen_ids.insert(id.clone()) {
+            return None;
+        }
         scenarios.push(RedTeamScenario {
             id: id.clone(),
             goal,
@@ -404,14 +409,29 @@ pub fn generate_redteam_report_with_options(
                 TraceEventKind::ProximityPrompt | TraceEventKind::ClickDetector
             ) {
                 let linked = find_linked_rules(report, &ev.remote_name, &["ARB-004", "ARB-009"]);
-                let poc = format!(
-                    "local target = workspace:FindFirstChild(\"{esc_remote}\", true)\n\
-                     if target and target:IsA(\"ProximityPrompt\") then\n\
-                         executed = true\n\
-                         -- Simulate triggering from out-of-range position\n\
-                         fireproximityprompt(target)\n\
-                     end"
-                );
+                let poc = if ev.kind == TraceEventKind::ProximityPrompt {
+                    format!(
+                        "local target = workspace:FindFirstChild(\"{esc_remote}\", true)\n\
+                         if target and target:IsA(\"ProximityPrompt\") then\n\
+                             executed = true\n\
+                             -- Simulate triggering from out-of-range position via native Studio API\n\
+                             pcall(function()\n\
+                                 target:InputHoldBegin()\n\
+                                 task.wait(math.min(target.HoldDuration + 0.05, 1.0))\n\
+                                 target:InputHoldEnd()\n\
+                             end)\n\
+                         end"
+                    )
+                } else {
+                    format!(
+                        "local target = workspace:FindFirstChild(\"{esc_remote}\", true)\n\
+                         local fireClick = (getfenv and getfenv(0) and getfenv(0).fireclickdetector) or nil\n\
+                         if target and target:IsA(\"ClickDetector\") and typeof(fireClick) == \"function\" then\n\
+                             executed = true\n\
+                             pcall(function() fireClick(target) end)\n\
+                         end"
+                    )
+                };
                 push_scenario(
                     RedTeamGoal::Bypass,
                     format!("Out-of-range interaction bypass on {}", ev.remote_name),
@@ -560,54 +580,77 @@ pub fn generate_redteam_report_with_options(
                 );
             }
 
-            // 4. DoS / Oversized / Truncated buffer payload
+            // 4. DoS / Oversized / Truncated buffer payload + Type-Confusion / Nested Table DoS
             {
-                let linked = find_linked_rules(report, &ev.remote_name, &["ARB-011", "ARB-007"]);
+                let linked = find_linked_rules(report, &ev.remote_name, &["ARB-011", "ARB-007", "ARB-016"]);
                 let dos_args = format_mutated_args(&ev.args, 0, "string.rep(\"A\", 65536)");
                 let buf_args = format_mutated_args(&ev.args, 0, "buffer.create(1)");
+                let confused_args = format_mutated_args(&ev.args, 0, "{ __arbiter = true }");
                 let poc = format!(
                     "local remote = ReplicatedStorage:FindFirstChild(\"{esc_remote}\", true)\n\
                      if remote then\n\
                          executed = true\n\
+                         local deep = {{}}\n\
+                         local cur = deep\n\
+                         for _ = 1, 64 do cur.n = {{}}; cur = cur.n end\n\
                          pcall(function() remote:{call_method}({dos_args}) end)\n\
                          pcall(function() remote:{call_method}({buf_args}) end)\n\
+                         pcall(function() remote:{call_method}({confused_args}) end)\n\
+                         pcall(function() remote:{call_method}(deep) end)\n\
                      end"
                 );
                 push_scenario(
                     RedTeamGoal::Dos,
-                    format!("Oversized 64KB string & 1-byte buffer DoS on {}", ev.remote_name),
+                    format!("Oversized 64KB string, 1-byte buffer & nested-table type confusion on {}", ev.remote_name),
                     ev.target_path.clone(),
-                    "oversized_and_truncated_payload",
+                    "oversized_and_type_confusion",
                     linked,
                     vec![
                         format!("Phase 1 observed active remote {}", ev.remote_name),
-                        "Send 64KB string and truncated 1-byte buffer to test OOB reads and server throttling".into(),
-                        "Assert server rejects oversized/malformed payloads without unhandled errors".into(),
+                        "Send 64KB string, truncated 1-byte buffer, type-confused table, and 64-level nested table".into(),
+                        "Assert server rejects malformed/deep payloads without unhandled errors or serializer DoS".into(),
                     ],
                     poc,
                     ev.economy_before.clone(),
-                    "Enforce strict typeof() checks, string length caps, and buffer.len(buf) >= expectedBytes before reading.".into(),
+                    "Enforce strict typeof() checks, string length caps, table depth/key-count caps, and buffer.len(buf) >= expectedBytes before reading.".into(),
                 );
             }
         }
 
-        // 5. Out-of-order multi-step sequence bypass when 2+ remotes were observed
+        // 5. Out-of-order multi-step sequence bypasses across distinct consecutive remote transitions (up to 3)
         let remote_events: Vec<&TraceEvent> = session
             .events
             .iter()
             .filter(|e| matches!(e.kind, TraceEventKind::RemoteEvent | TraceEventKind::RemoteFunction))
             .collect();
         if remote_events.len() >= 2 {
+            let mut pairs: Vec<(&TraceEvent, &TraceEvent)> = Vec::new();
             let first = remote_events[0];
             let last = remote_events[remote_events.len() - 1];
             if first.remote_name != last.remote_name {
-                let esc_last = escape_luau(&last.remote_name);
-                let call_method = if last.kind == TraceEventKind::RemoteFunction {
+                pairs.push((first, last));
+            }
+            for win in remote_events.windows(2) {
+                if pairs.len() >= 3 {
+                    break;
+                }
+                let (a, b) = (win[0], win[1]);
+                if a.remote_name != b.remote_name
+                    && !pairs
+                        .iter()
+                        .any(|(pa, pb)| pa.remote_name == a.remote_name && pb.remote_name == b.remote_name)
+                {
+                    pairs.push((a, b));
+                }
+            }
+            for (prereq, terminal) in pairs {
+                let esc_last = escape_luau(&terminal.remote_name);
+                let call_method = if terminal.kind == TraceEventKind::RemoteFunction {
                     "InvokeServer"
                 } else {
                     "FireServer"
                 };
-                let last_args = last
+                let last_args = terminal
                     .args
                     .iter()
                     .map(json_val_to_luau)
@@ -620,25 +663,25 @@ pub fn generate_redteam_report_with_options(
                          -- Skip prerequisite `{}` and invoke final step directly\n\
                          pcall(function() remote:{call_method}({last_args}) end)\n\
                      end",
-                    sanitize_comment(&first.remote_name)
+                    sanitize_comment(&prereq.remote_name)
                 );
-                let linked = find_linked_rules(report, &last.remote_name, &[]);
+                let linked = find_linked_rules(report, &terminal.remote_name, &[]);
                 push_scenario(
                     RedTeamGoal::Bypass,
                     format!(
                         "Out-of-order workflow bypass: invoke {} without {}",
-                        last.remote_name, first.remote_name
+                        terminal.remote_name, prereq.remote_name
                     ),
-                    last.target_path.clone(),
+                    terminal.target_path.clone(),
                     "out_of_order_sequence",
                     linked,
                     vec![
-                        format!("Phase 1 observed normal sequence: {} -> {}", first.remote_name, last.remote_name),
-                        format!("Skip {} entirely and invoke {} directly with captured final args", first.remote_name, last.remote_name),
+                        format!("Phase 1 observed normal sequence: {} -> {}", prereq.remote_name, terminal.remote_name),
+                        format!("Skip {} entirely and invoke {} directly with captured final args", prereq.remote_name, terminal.remote_name),
                         "Assert server state machine rejects out-of-order transition".into(),
                     ],
                     poc,
-                    last.economy_before.clone(),
+                    terminal.economy_before.clone(),
                     "Maintain an explicit server-side session state machine and reject terminal remote calls unless prerequisite steps completed on the server.".into(),
                 );
             }
