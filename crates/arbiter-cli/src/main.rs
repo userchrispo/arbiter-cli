@@ -5,7 +5,10 @@ use arbiter_fuzzer::redteam::{
     StudioVerificationBatch, TraceSession,
 };
 use arbiter_fuzzer::{generate_fuzz_harness_with_mode, FuzzMode};
-use arbiter_patcher::{apply_all_patches, generate_merged_patches, generate_patches};
+use arbiter_patcher::{
+    apply_all_patches, generate_merged_patches, generate_patches, generate_review_patches,
+    PatchProposal,
+};
 use arbiter_taint::{all_rules, scan_project, scan_project_with_diff, to_sarif_json, Confidence};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
@@ -217,6 +220,33 @@ fn git_changed_files(path: &Path, base_ref: &str) -> Result<Vec<String>, String>
             .map(|rel| dir.join(rel).to_string_lossy().into_owned())
             .collect())
     };
+    // Check the repository and the ref first, so a typo doesn't surface as raw git
+    // output.
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .map_err(|e| format!("could not run git ({e}); is git installed and on PATH?"))
+    };
+    if !git(&["rev-parse", "--is-inside-work-tree"])?
+        .status
+        .success()
+    {
+        return Err(format!(
+            "{} is not inside a git repository, so there is nothing to compare with",
+            dir.display()
+        ));
+    }
+    let commit = format!("{base_ref}^{{commit}}");
+    if !git(&["rev-parse", "--verify", "--quiet", &commit])?
+        .status
+        .success()
+    {
+        return Err(format!(
+            "`{base_ref}` is not a branch, tag or commit in this repository. Try `main`, `origin/main` or a commit hash; in a shallow clone, fetch the branch first."
+        ));
+    }
     let mut files = run(&["diff", "--name-only", "--relative", base_ref, "--"])?;
     files.extend(run(&["ls-files", "--others", "--exclude-standard"])?);
     Ok(files)
@@ -252,6 +282,35 @@ fn diff_scope(path: &Path, base_ref: &str) -> Result<Option<Vec<String>>, String
     } else {
         Some(Vec::new())
     })
+}
+
+/// Scripts whose file is among `changed` (absolute paths from `git_changed_files`).
+fn scripts_in_scope(graph: &arbiter_dom::ProjectGraph, changed: &[String]) -> usize {
+    let changed: Vec<PathBuf> = changed
+        .iter()
+        .map(|c| std::fs::canonicalize(c).unwrap_or_else(|_| PathBuf::from(c)))
+        .collect();
+    graph
+        .scripts
+        .iter()
+        .filter(|s| {
+            s.disk_path.as_ref().is_some_and(|p| {
+                let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+                changed.contains(&p)
+            })
+        })
+        .count()
+}
+
+/// Why a patch for a place file was not written, by the format it was loaded from.
+fn place_patch_hint(source_format: &str) -> &'static str {
+    if source_format.starts_with("rbx_xml") {
+        "XML place files (.rbxlx) are not rewritten in place; apply this patch in Studio with the Arbiter plugin, or patch the Rojo project the place is built from"
+    } else if source_format.starts_with("rbx_binary") {
+        "binary place files (.rbxl) are patched in Studio with the Arbiter plugin"
+    } else {
+        "this script has no file on disk to write; apply the patch in Studio with the Arbiter plugin"
+    }
 }
 
 fn main() -> ExitCode {
@@ -290,16 +349,39 @@ fn main() -> ExitCode {
                     );
                 }
                 OutputFormat::Human => {
+                    let scripts = match (&report.diff_base, &changed_files) {
+                        (Some(base), Some(changed)) => format!(
+                            "{} scripts loaded, {} changed since {base}",
+                            report.scripts_scanned,
+                            scripts_in_scope(&graph, changed)
+                        ),
+                        (Some(base), None) => {
+                            format!(
+                                "{} scripts, place changed since {base}",
+                                report.scripts_scanned
+                            )
+                        }
+                        _ => format!("{} scripts", report.scripts_scanned),
+                    };
                     println!(
-                        "Arbiter scanned {} [{}] ({} scripts, {} surfaces, ServerAuthority={}, waived={})",
+                        "Arbiter scanned {} [{}] ({}, {} surfaces, ServerAuthority={}, waived={})",
                         report.target_name,
                         report.source_format,
-                        report.scripts_scanned,
+                        scripts,
                         report.coverage_ledger.total_surfaces,
                         report.server_authority,
                         report.waived_findings.len()
                     );
-                    if report.findings.is_empty() {
+                    let nothing_changed = matches!(
+                        (&report.diff_base, &changed_files),
+                        (Some(_), Some(changed)) if scripts_in_scope(&graph, changed) == 0
+                    );
+                    if nothing_changed {
+                        println!(
+                            "No scripts changed since {}, so there is nothing to report.",
+                            report.diff_base.as_deref().unwrap_or_default()
+                        );
+                    } else if report.findings.is_empty() {
                         println!("No vulnerabilities detected.");
                     } else {
                         for f in &report.findings {
@@ -405,6 +487,29 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             let report = scan_project(&graph);
+            let review = generate_review_patches(&graph, &report);
+            let print_review = |review: &[PatchProposal]| {
+                if review.is_empty() {
+                    return;
+                }
+                println!(
+                    "\n{} patch(es) need your review and are never applied by --apply:",
+                    review.len()
+                );
+                for p in review {
+                    println!(
+                        "=== {} ({}:{}) [{}] ===",
+                        p.rule_id,
+                        p.roblox_path,
+                        p.line,
+                        p.label()
+                    );
+                    if let Some(reason) = &p.review_required {
+                        println!("Why: {reason}.");
+                    }
+                    println!("{}", p.unified_diff);
+                }
+            };
 
             if apply {
                 match apply_all_patches(&graph, &report) {
@@ -414,16 +519,28 @@ fn main() -> ExitCode {
                                 eprintln!("Applied {} to {}", p.rule_id, p.roblox_path);
                             } else {
                                 eprintln!(
-                                    "Skipped {} ({}): binary .rbxl files are patched via Roblox Studio Plugin",
-                                    p.rule_id, p.roblox_path
+                                    "Skipped {} ({}): {}",
+                                    p.rule_id,
+                                    p.roblox_path,
+                                    place_patch_hint(&graph.source_format)
                                 );
                             }
                         }
+                        for p in &review {
+                            eprintln!(
+                                "Not applied {} ({}:{}): {}",
+                                p.rule_id,
+                                p.roblox_path,
+                                p.line,
+                                p.review_required.as_deref().unwrap_or("needs review")
+                            );
+                        }
                         if json {
                             println!("{}", serde_json::to_string_pretty(&merged).unwrap());
-                        } else if merged.is_empty() {
-                            println!("No auto-patchable findings.");
                         } else {
+                            if merged.is_empty() {
+                                println!("No patches to apply automatically.");
+                            }
                             for p in &merged {
                                 println!(
                                     "=== {} ({}) [{}] ===",
@@ -433,6 +550,7 @@ fn main() -> ExitCode {
                                 );
                                 println!("{}", p.unified_diff);
                             }
+                            print_review(&review);
                         }
                     }
                     Err(e) => {
@@ -440,22 +558,19 @@ fn main() -> ExitCode {
                         return ExitCode::from(2);
                     }
                 }
+            } else if json {
+                let patches = generate_patches(&graph, &report);
+                println!("{}", serde_json::to_string_pretty(&patches).unwrap());
             } else {
-                let patches = if json {
-                    generate_patches(&graph, &report)
-                } else {
-                    generate_merged_patches(&graph, &report)
-                };
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&patches).unwrap());
-                } else if patches.is_empty() {
+                let patches = generate_merged_patches(&graph, &report);
+                if patches.is_empty() && review.is_empty() {
                     println!("No auto-patchable findings.");
-                } else {
-                    for p in &patches {
-                        println!("=== {} ({}) [{}] ===", p.rule_id, p.roblox_path, p.label());
-                        println!("{}", p.unified_diff);
-                    }
                 }
+                for p in &patches {
+                    println!("=== {} ({}) [{}] ===", p.rule_id, p.roblox_path, p.label());
+                    println!("{}", p.unified_diff);
+                }
+                print_review(&review);
             }
             ExitCode::SUCCESS
         }
