@@ -1,6 +1,8 @@
 # Arbiter Engine (`arbiter-engine`)
 
-Pre-release Roblox security scanner, active Studio / Open Cloud fuzzer harness generator, lossless Luau AST patcher, red-team scenario synthesizer, JSON-RPC 2.0 MCP server (`arbiter mcp`), and open-source Studio Plugin.
+Pre-release Roblox security scanner, Luau runtime that confirms exploits by running a game's own server scripts (`arbiter confirm`), active Studio / Open Cloud fuzzer harness generator, lossless Luau AST patcher, red-team scenario synthesizer, JSON-RPC 2.0 MCP server (`arbiter mcp`), and open-source Studio Plugin.
+
+For the design, the rules, how Arbiter was built and measured, and how it compares with an AI review, see [the Arbiter paper](docs/arbiter-paper.md).
 
 ## Architecture (8 Rust Crates + Studio Plugin)
 
@@ -90,7 +92,7 @@ Repeated commands on the same input reuse earlier work. The scripts and remotes 
 
 The cache lives in `ARBITER_CACHE_DIR`, else `$XDG_CACHE_HOME/arbiter` or `~/.cache/arbiter` (`%LOCALAPPDATA%\arbiter` on Windows), holds at most 256 entries, and is off with `ARBITER_NO_CACHE=1`. `scan --diff` always reruns the analysis. The library's `ProjectGraph::load` never caches; `ProjectGraph::load_cached` does.
 
-Exit codes: `0` success, `1` policy failure (`--fail-on-critical`, `ledger --strict`, `ledger --require-handlers`, `redteam --fail-on-verified`), `2` usage, I/O, or git error.
+Exit codes: `0` success, `1` policy failure (`--fail-on-critical`, `ledger --strict`, `ledger --require-handlers`, `redteam --fail-on-verified`, `confirm --fail-on-confirmed`, or `confirm --replay` while the exploit still reproduces), `2` usage, I/O, or git error.
 
 ## How the input-validation rules work
 
@@ -185,7 +187,7 @@ Environment variables for working on the runtime: `ARBITER_RUNTIME_DEBUG=1` prin
 
 Each action behind a followed dispatcher gets its own row, named `<Remote>:<Action>` (`Intent:BuyHook`) and placed at the registration, so a bug in one action marks that action `Vulnerable`. Surfaces are named by the remote instance, not the local that holds it: `local intent = Net.remote("Intent")` (a helper called with one string), `WaitForChild("Intent")`, `Remotes.Intent` and `Remotes["Intent"]` all give `Intent`. Remotes declared in a contracts table that a helper turns into instances (`ClientToServer = { Intent = "RemoteEvent" }`) are listed as definitions when the table's name says the client sends on it (`ClientToServer`, `ToServer`, `C2S`, `Inbound`, `FromClient`); server-to-client tables are skipped.
 
-Findings are attributed to the handler whose lines contain them, or whose surface sits on their line (an action registered by function name), not to every surface in the same file. Packet and IDL definitions and place instances take the status of the handler with the same name. `unattributed_findings` counts findings in handler scripts that sit outside every handler (module-level code, for example). `all_resolved` requires zero vulnerable surfaces, zero unresolved dispatchers and zero unattributed findings. `Info` findings count toward none of these. `--strict` fails when `all_resolved` is false, and `--require-handlers` fails on any `NoHandlerFound` surface.
+Findings are attributed to the handler whose lines contain them, or whose surface sits on their line (an action registered by function name), not to every surface in the same file. Packet and IDL definitions and place instances take the status of the handler with the same name. `unattributed_findings` counts findings in handler scripts that sit outside every handler (module-level code, for example). `all_resolved` requires zero vulnerable surfaces, zero unresolved dispatchers, zero unattributed findings and, in a ledger written by `arbiter confirm`, zero `Confirmed` surfaces. `Info` findings count toward none of these. `--strict` fails when `all_resolved` is false, and `--require-handlers` fails on any `NoHandlerFound` surface.
 
 ## CI usage
 
