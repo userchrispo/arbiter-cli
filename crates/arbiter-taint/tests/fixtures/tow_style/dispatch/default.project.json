@@ -1,0 +1,10 @@
+{
+  "name": "tow-style-dispatch",
+  "tree": {
+    "$className": "DataModel",
+    "ServerScriptService": {
+      "$className": "ServerScriptService",
+      "Server": { "$path": "src/server" }
+    }
+  }
+}
