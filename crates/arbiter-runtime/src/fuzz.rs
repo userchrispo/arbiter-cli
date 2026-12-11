@@ -868,7 +868,7 @@ impl FindingKind {
             | FindingKind::ClientChosenReward
             | FindingKind::RepeatGrant
             | FindingKind::Hang => "High",
-            FindingKind::UnverifiedPassGrant => "Medium",
+            FindingKind::UnverifiedPassGrant => "High",
         }
     }
 
@@ -879,10 +879,14 @@ impl FindingKind {
             FindingKind::NonFinite | FindingKind::ReversedTrade | FindingKind::Negative => {
                 Some("ARB-001")
             }
-            FindingKind::SaveRejected | FindingKind::NonFiniteSaved => Some("ARB-002"),
+            FindingKind::SaveRejected | FindingKind::NonFiniteSaved => Some("ARB-023"),
             FindingKind::ReceiptReplay => Some("ARB-006"),
             FindingKind::Race => Some("ARB-018"),
-            _ => None,
+            FindingKind::Hang => Some("ARB-021"),
+            FindingKind::UnverifiedPassGrant
+            | FindingKind::RepeatGrant
+            | FindingKind::GrantOutsideReceipt => Some("ARB-022"),
+            FindingKind::Overflow => None,
         }
     }
 }

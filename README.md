@@ -2,7 +2,7 @@
 
 Pre-release Roblox security scanner, active Studio / Open Cloud fuzzer harness generator, lossless Luau AST patcher, red-team scenario synthesizer, JSON-RPC 2.0 MCP server (`arbiter mcp`), and open-source Studio Plugin.
 
-## Architecture (7 Rust Crates + Studio Plugin)
+## Architecture (8 Rust Crates + Studio Plugin)
 
 | Component | Path | Responsibility |
 | :--- | :--- | :--- |
@@ -11,6 +11,7 @@ Pre-release Roblox security scanner, active Studio / Open Cloud fuzzer harness g
 | `arbiter-taint` | `crates/arbiter-taint` | 23 Roblox security rules (`ARB-001`–`ARB-023`), an AST taint engine for the input-validation rules, Coverage Ledger, inline waivers, SARIF 2.1.0 output, and a stack-safe `full_moon` parse guard |
 | `arbiter-patcher` | `crates/arbiter-patcher` | Lossless Luau patch generator (line endings preserved byte-for-byte) with `full_moon` AST verification, unified diffs, and atomic, stale-checked writes |
 | `arbiter-fuzzer` | `crates/arbiter-fuzzer` | Studio / Open Cloud Luau fuzzer harnesses and the red-team engine (Phase-1 explorer, Phase-2 attack harness, 2-client collusion harness, CI regression export) |
+| `arbiter-runtime` | `crates/arbiter-runtime` | Sandboxed Luau runtime (`mlua`, Luau VM) with a mock Roblox server: runs the game's own server scripts with fake players, fuzzes their remotes, prompts and purchases, and confirms exploits as replay files |
 | `arbiter-mcp` | `crates/arbiter-mcp` | JSON-RPC 2.0 stdio MCP server for Cursor, Claude Code, and Devin |
 | `arbiter-cli` | `crates/arbiter-cli` | Unified `arbiter` CLI binary |
 | Studio Plugin | `studio-plugin/ArbiterPlugin.server.luau` | Auditable Roblox Studio plugin: loopback-only (`127.0.0.1:49122`) patch bridge with `ChangeHistoryService` undo, trace recorder, and red-team harness installer |
@@ -49,6 +50,9 @@ cargo build --release --bin arbiter
 # Preview AST-verified lossless Luau patches (add --apply to write Rojo/.luau files)
 ./target/release/arbiter patch /tmp/PetPlaza_Demo.rbxl
 
+# Run the game's own server scripts with fake players and confirm exploits as replays
+./target/release/arbiter confirm /tmp/PetPlaza_Demo.rbxl --budget 60
+
 # Generate a batched Roblox Studio / Open Cloud Luau fuzzer harness
 ./target/release/arbiter fuzz /tmp/PetPlaza_Demo.rbxl
 
@@ -63,6 +67,7 @@ cargo build --release --bin arbiter
 | `scan <path>` | Scan for exploits and backdoors. `--format human\|json\|sarif`, `--diff <base-ref>`, `--fail-on-critical` |
 | `ledger <path>` | Coverage Ledger of every client-triggerable surface. `--json`, `--strict`, `--require-handlers` |
 | `patch <path>` | Preview merged patches; `--apply` writes them to disk; `--json`. Patches marked review-only are shown but never written (see below) |
+| `confirm <path>` | Run the game's server scripts with fake players and confirm exploits as replay files; see [Confirming findings by running the game](#confirming-findings-by-running-the-game) |
 | `fuzz <path>` | Emit a fuzzer harness. `--mode studio\|open-cloud`, `--out <file>` |
 | `analyze <path>` | Single-pass scan + patches + fuzzer as one JSON document |
 | `redteam <path>` | Red-team scenarios from the ledger and an optional Studio `--trace`; see `arbiter redteam --help` |
@@ -133,12 +138,45 @@ Scripts under `Workspace` (free models) and scripts that also contain an obfusca
 
 Diff headers name the script's file on disk, relative to the working directory, so `git apply` works on them even when the game path differs (as in a Rojo project). Scripts inside a place file have no file of their own: `--apply` says why it skipped them (for `.rbxlx` and `.rbxl` alike, apply them in Studio with the Arbiter plugin, or patch the Rojo project the place is built from).
 
+## Confirming findings by running the game
+
+A static finding says a handler *may* be exploitable. `arbiter confirm` checks by running the game. It loads the place or Rojo project, boots its server scripts in a sandboxed Luau VM against a mock Roblox server, joins fake players, and drives every client-triggerable surface the ledger lists, the way an exploiter would: remote calls with hostile values (NaN, infinities, negatives, huge numbers, wrong types, invalid UTF-8), prompts, purchases and their receipts, and two players racing the same action. An exploit counts only when the game's own state shows it, such as a leaderstat, attribute, saved DataStore value or ownership that a fair player could not reach.
+
+```bash
+arbiter confirm path/to/game                  # fuzz for 240 s, write replays and a ledger
+arbiter confirm path/to/game --budget 60 --seed 7 --players 3
+arbiter confirm path/to/game --replay arbiter-replays/RT-001.json   # exit 1 while it still reproduces
+arbiter confirm path/to/game --json --fail-on-confirmed             # for CI
+```
+
+Each confirmed exploit is written to `--out` (default `arbiter-replays/`) as `RT-NNN.json`: the shortest sequence of player actions and waits that still breaks the game, what changed against a fair run, and the rule it confirms. Shrinking is part of the run, so most replays are one to four steps. The same seed on the same game gives the same result, and `--replay` re-runs a replay to check a fix: it exits `0` once the exploit no longer works. `ledger.json` in the same directory is the Coverage Ledger with each proven surface marked `Confirmed`.
+
+What it confirms, and which rule each maps to:
+
+| Runtime finding | Rule |
+| :--- | :--- |
+| A client-chosen value sets how much the player earns | `ARB-019` |
+| NaN, infinite or negative values reach a stat, or a trade that runs backwards | `ARB-001` |
+| A client value makes a DataStore save fail, or a non-finite value is saved | `ARB-023` |
+| `ProcessReceipt` grants the same receipt twice | `ARB-006` |
+| Something is granted from a purchase-finished signal, which does not prove a purchase, or a game pass is granted without checking ownership | `ARB-022` |
+| Two players (or two calls) racing a check-then-change across a yield | `ARB-018` |
+| A server call on client input never returns | `ARB-021` |
+| An economy value passes 2^53, where numbers stop counting exactly | none |
+
+How a run spends its budget: it explores first, then works out which setup reaches each surface, then probes reward values (statically flagged surfaces first, with three times the time), then purchases, then races, and finally shrinks what it found.
+
+The mock is not Roblox. It models instances, the data model and replication of what players can see, `RemoteEvent`/`RemoteFunction`, ProximityPrompt and ClickDetector, a virtual-time scheduler (`task`, `wait`, `Heartbeat`), DataStores (with Roblox's limits on keys, sizes and stored values), MemoryStore, MarketplaceService (receipts, passes, `PromptGamePassPurchaseFinished`), and about thirty other services at the level server scripts use them. Physics, rendering and client scripts are not run. A replay that reproduces here is strong evidence, but check it in Studio before you rely on it, and a surface the runtime did not confirm is not proven safe: the static status still applies.
+
+Environment variables for working on the runtime: `ARBITER_RUNTIME_DEBUG=1` prints each phase, the probes tried and the surfaces reached, and `ARBITER_RUNTIME_PROFILE=1` profiles each script thread (`cargo run --release -p arbiter-runtime --example profile -- path/to/game` times a fresh world). The tests in `crates/arbiter-runtime/tests/fixtures/` are small Rojo games, one per finding kind plus a safe shop that must confirm nothing.
+
 ## Coverage Ledger
 
 `arbiter ledger` lists every client-triggerable surface with a status:
 
 | Status | Meaning |
 | :--- | :--- |
+| `Confirmed` | `arbiter confirm` reproduced an exploit through this surface; the entry's `replay` names the replay file that proves it |
 | `Vulnerable` | An unwaived finding lies inside this surface's handler code |
 | `Waived` | Every finding inside the handler is waived |
 | `VerifiedSafe` | A handler was found and analyzed, and nothing was reported inside it |
