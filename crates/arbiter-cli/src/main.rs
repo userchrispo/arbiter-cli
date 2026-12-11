@@ -14,6 +14,8 @@ use arbiter_taint::{
     ScanReport,
 };
 use clap::{Parser, Subcommand, ValueEnum};
+
+mod confirm;
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -164,6 +166,33 @@ enum Commands {
         /// Exit with code 1 when any Verified Exploit is confirmed
         #[arg(long)]
         fail_on_verified: bool,
+    },
+    /// Run the game's server scripts in a sandboxed Luau runtime with fake players,
+    /// and confirm exploits as replayable step-by-step files
+    Confirm {
+        /// Path to .rbxl/.rbxlx place file or Rojo folder
+        path: PathBuf,
+        /// Directory for replay files and the confirmed ledger
+        #[arg(long, default_value = "arbiter-replays")]
+        out: PathBuf,
+        /// Re-run one replay file instead of fuzzing (exit 1 while it still reproduces)
+        #[arg(long)]
+        replay: Option<PathBuf>,
+        /// Seconds to spend exploring and probing (shrinking takes a little longer)
+        #[arg(long, default_value_t = 240)]
+        budget: u64,
+        /// Seed for the run (same seed, same game, same result)
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Number of fake players (1 to 3)
+        #[arg(long, default_value_t = 2)]
+        players: usize,
+        /// Print the runtime report and the updated ledger as JSON
+        #[arg(long)]
+        json: bool,
+        /// Exit with code 1 when any exploit is confirmed
+        #[arg(long)]
+        fail_on_confirmed: bool,
     },
     /// Run the JSON-RPC 2.0 MCP server over stdio for Cursor, Claude Code, and Devin
     Mcp,
@@ -860,6 +889,38 @@ fn main() -> ExitCode {
                 }
             }
             ExitCode::SUCCESS
+        }
+
+        Commands::Confirm {
+            path,
+            out,
+            replay,
+            budget,
+            seed,
+            players,
+            json,
+            fail_on_confirmed,
+        } => {
+            if let Some(file) = replay {
+                return confirm::replay(&path, &file, json);
+            }
+            let Some(graph) = load_graph(&path) else {
+                return ExitCode::from(2);
+            };
+            let mut report = scan_cached(&graph);
+            confirm::run(
+                confirm::ConfirmArgs {
+                    path,
+                    out,
+                    budget,
+                    seed,
+                    players,
+                    json,
+                    fail_on_confirmed,
+                },
+                &graph,
+                &mut report,
+            )
         }
 
         Commands::InitDemo { out } => {

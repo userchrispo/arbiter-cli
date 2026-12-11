@@ -83,6 +83,7 @@ dependencies = [
  "arbiter-fuzzer",
  "arbiter-mcp",
  "arbiter-patcher",
+ "arbiter-runtime",
  "arbiter-taint",
  "clap",
  "serde",
@@ -145,6 +146,7 @@ version = "0.1.0"
 dependencies = [
  "arbiter-dom",
  "arbiter-fuzzer",
+ "arbiter-taint",
  "mlua",
  "rbx_dom_weak",
  "rbx_reflection",

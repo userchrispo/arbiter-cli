@@ -13,6 +13,7 @@ arbiter-dom = { path = "../arbiter-dom" }
 arbiter-fuzzer = { path = "../arbiter-fuzzer" }
 arbiter-mcp = { path = "../arbiter-mcp" }
 arbiter-patcher = { path = "../arbiter-patcher" }
+arbiter-runtime = { path = "../arbiter-runtime" }
 arbiter-taint = { path = "../arbiter-taint" }
 clap.workspace = true
 serde.workspace = true
