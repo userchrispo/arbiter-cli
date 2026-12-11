@@ -1,0 +1,16 @@
+[package]
+name = "arbiter-runtime"
+version.workspace = true
+edition.workspace = true
+description = "Runs a Roblox game's server scripts inside Luau against a mock Roblox server, so findings can be confirmed by replaying an exploit."
+
+[dependencies]
+arbiter-dom = { path = "../arbiter-dom" }
+arbiter-fuzzer = { path = "../arbiter-fuzzer" }
+mlua = { version = "0.12.3", features = ["luau", "vendored"] }
+rbx_dom_weak.workspace = true
+rbx_reflection_database = "3.0.1"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+rbx_reflection = "7.0.0"
