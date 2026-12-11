@@ -1,0 +1,19 @@
+{
+  "name": "receipt_replay",
+  "tree": {
+    "$className": "DataModel",
+    "ReplicatedStorage": {
+      "$className": "ReplicatedStorage",
+      "Remotes": {
+        "$className": "Folder",
+        "Buy": { "$className": "RemoteEvent" },
+        "Sell": { "$className": "RemoteEvent" },
+        "SubmitScore": { "$className": "RemoteEvent" }
+      }
+    },
+    "ServerScriptService": {
+      "$className": "ServerScriptService",
+      "Game": { "$path": "src" }
+    }
+  }
+}
