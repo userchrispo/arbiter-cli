@@ -31,6 +31,8 @@ studio-plugin/typecheck/check-roblox.sh path/to/luau-lsp path/to/globalTypes.Plu
 
 `studio-plugin/tests/run.sh path/to/luau` loads the plugin into a small mock of Studio (`studio-plugin/tests/mock-studio.luau`) and checks the patch bridge, acks and harness nonces against `PROTOCOL.md`. The mock is not Roblox: run the plugin in Studio before relying on behaviour the tests don't model.
 
+[`studio-plugin/STUDIO-CHECKLIST.md`](studio-plugin/STUDIO-CHECKLIST.md) is the manual check in real Studio. It drives the plugin with `studio-plugin/tools/dev-host.py`, a small stand-in for the desktop app that queues `arbiter patch --json` patches and `arbiter redteam` harnesses, and saves what the plugin sends back.
+
 ## Quick Start
 
 ```bash
