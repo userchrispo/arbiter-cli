@@ -11,7 +11,49 @@ use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
-const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+/// Newest protocol revision this server speaks; returned when the client asks for one
+/// we do not know.
+const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
+/// Revisions this server can serve unchanged (it only uses tools and ping).
+const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// Echo the client's requested revision when supported, else offer our newest.
+fn negotiate_protocol_version(params: &Value) -> &'static str {
+    let requested = params.get("protocolVersion").and_then(Value::as_str);
+    SUPPORTED_PROTOCOL_VERSIONS
+        .iter()
+        .find(|v| Some(**v) == requested)
+        .copied()
+        .unwrap_or(MCP_PROTOCOL_VERSION)
+}
+
+/// MCP tool annotations: every tool only reads, except `apply_patch`, which rewrites
+/// Luau files on disk.
+fn tool_annotations(name: &str) -> Value {
+    let writes = name == "apply_patch";
+    json!({
+        "readOnlyHint": !writes,
+        "destructiveHint": writes,
+        "idempotentHint": true,
+        "openWorldHint": false,
+    })
+}
+
+/// Handles one JSON-RPC message, or a batch (array) of them.
+pub fn handle_message(msg: &Value) -> Option<Value> {
+    match msg {
+        Value::Array(batch) if batch.is_empty() => Some(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32600, "message": "Invalid Request: empty batch" }
+        })),
+        Value::Array(batch) => {
+            let responses: Vec<Value> = batch.iter().filter_map(handle_request).collect();
+            (!responses.is_empty()).then_some(Value::Array(responses))
+        }
+        single => handle_request(single),
+    }
+}
 
 pub fn run_stdio_server() -> io::Result<()> {
     let stdin = io::stdin();
@@ -36,7 +78,7 @@ pub fn run_stdio_server() -> io::Result<()> {
                 continue;
             }
         };
-        if let Some(resp) = handle_request(&req) {
+        if let Some(resp) = handle_message(&req) {
             writeln!(stdout, "{}", resp)?;
             stdout.flush()?;
         }
@@ -45,6 +87,13 @@ pub fn run_stdio_server() -> io::Result<()> {
 }
 
 pub fn handle_request(req: &Value) -> Option<Value> {
+    if !req.is_object() {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32600, "message": "Invalid Request: expected a JSON-RPC object" }
+        }));
+    }
     let id = match req.get("id") {
         Some(id) if !id.is_null() => id.clone(),
         _ => return None,
@@ -54,117 +103,126 @@ pub fn handle_request(req: &Value) -> Option<Value> {
 
     let result = match method {
         "initialize" => json!({
-            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "protocolVersion": negotiate_protocol_version(&params),
             "capabilities": { "tools": { "listChanged": false } },
             "serverInfo": { "name": "arbiter-mcp", "version": env!("CARGO_PKG_VERSION") }
         }),
         "ping" => json!({}),
-        "tools/list" => json!({
-            "tools": [
-                {
-                    "name": "scan_place",
-                    "description": "Deterministically scan a Roblox .rbxl/.rbxlx place file, Rojo repository, or Luau script for exploits and backdoors.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "path": { "type": "string", "description": "Path to .rbxl, .rbxlx, Rojo directory, or .luau file" },
-                            "format": { "type": "string", "enum": ["json", "sarif"] }
-                        },
-                        "required": ["path"]
+        "tools/list" => {
+            let mut tools = json!({
+                "tools": [
+                    {
+                        "name": "scan_place",
+                        "description": "Deterministically scan a Roblox .rbxl/.rbxlx place file, Rojo repository, or Luau script for exploits and backdoors.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string", "description": "Path to .rbxl, .rbxlx, Rojo directory, or .luau file" },
+                                "format": { "type": "string", "enum": ["json", "sarif"] }
+                            },
+                            "required": ["path"]
+                        }
+                    },
+                    {
+                        "name": "list_rules",
+                        "description": "List all Arbiter exploit detection rules with severities and categories.",
+                        "inputSchema": { "type": "object", "properties": {} }
+                    },
+                    {
+                        "name": "generate_patch",
+                        "description": "Generate full_moon-verified lossless Luau unified diffs for vulnerabilities in a target path.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "path": { "type": "string" } },
+                            "required": ["path"]
+                        }
+                    },
+                    {
+                        "name": "apply_patch",
+                        "description": "Apply cumulative full_moon-verified lossless security patches to .luau / Rojo files on disk.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "path": { "type": "string" } },
+                            "required": ["path"]
+                        }
+                    },
+                    {
+                        "name": "generate_fuzz_harness",
+                        "description": "Generate a Roblox Studio Playtest or Open Cloud Luau fuzzer harness for all discovered remotes.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string" },
+                                "mode": { "type": "string", "enum": ["studio", "open-cloud"] }
+                            },
+                            "required": ["path"]
+                        }
+                    },
+                    {
+                        "name": "check_ledger",
+                        "description": "Return the deterministic parser-enforced Coverage Ledger verifying every RemoteEvent, ProximityPrompt, ClickDetector, Blink/Zap/ByteNet schema, and TeleportData surface.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "path": { "type": "string" } },
+                            "required": ["path"]
+                        }
+                    },
+                    {
+                        "name": "get_security_guide",
+                        "description": "Return Arbiter's concise Roblox Luau security guardrails for writing exploit-free RemoteEvent, DataStore, and Parallel Luau code.",
+                        "inputSchema": { "type": "object", "properties": {} }
+                    },
+                    {
+                        "name": "redteam_plan",
+                        "description": "Synthesize deterministic Phase-2 Red-Team attack scenarios, autonomous explorer harness, and optional 2-client collusion harness from a place/Rojo path and optional Phase-1 trace.json.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string" },
+                                "trace_path": { "type": "string" },
+                                "goals": { "type": "string", "description": "Comma-separated goals: dupe,currency,bypass,dos" },
+                                "mode": { "type": "string", "enum": ["explore", "attack", "collusion"] },
+                                "clients": { "type": "integer", "minimum": 1, "maximum": 4 }
+                            },
+                            "required": ["path"]
+                        }
+                    },
+                    {
+                        "name": "redteam_explorer_harness",
+                        "description": "Generate an autonomous Phase-1 Roblox Studio Play Solo explorer LocalScript that walks to ProximityPrompts, ClickDetectors, and shop/trade UI buttons and emits a signed TRACE_JSON payload.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string" },
+                                "max_duration_sec": { "type": "integer", "minimum": 5, "maximum": 180 }
+                            },
+                            "required": ["path"]
+                        }
+                    },
+                    {
+                        "name": "redteam_verify_poc",
+                        "description": "Merge Studio Play Solo red-team verification results JSON into a RedTeamReport to separate Verified Exploits from Blocked scenarios.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string" },
+                                "results_path": { "type": "string" },
+                                "trace_path": { "type": "string" },
+                                "goals": { "type": "string" }
+                            },
+                            "required": ["path", "results_path"]
+                        }
                     }
-                },
-                {
-                    "name": "list_rules",
-                    "description": "List all Arbiter exploit detection rules with severities and categories.",
-                    "inputSchema": { "type": "object", "properties": {} }
-                },
-                {
-                    "name": "generate_patch",
-                    "description": "Generate full_moon-verified lossless Luau unified diffs for vulnerabilities in a target path.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": { "path": { "type": "string" } },
-                        "required": ["path"]
-                    }
-                },
-                {
-                    "name": "apply_patch",
-                    "description": "Apply cumulative full_moon-verified lossless security patches to .luau / Rojo files on disk.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": { "path": { "type": "string" } },
-                        "required": ["path"]
-                    }
-                },
-                {
-                    "name": "generate_fuzz_harness",
-                    "description": "Generate a Roblox Studio Playtest or Open Cloud Luau fuzzer harness for all discovered remotes.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "path": { "type": "string" },
-                            "mode": { "type": "string", "enum": ["studio", "open-cloud"] }
-                        },
-                        "required": ["path"]
-                    }
-                },
-                {
-                    "name": "check_ledger",
-                    "description": "Return the deterministic parser-enforced Coverage Ledger verifying every RemoteEvent, ProximityPrompt, ClickDetector, Blink/Zap/ByteNet schema, and TeleportData surface.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": { "path": { "type": "string" } },
-                        "required": ["path"]
-                    }
-                },
-                {
-                    "name": "get_security_guide",
-                    "description": "Return Arbiter's concise Roblox Luau security guardrails for writing exploit-free RemoteEvent, DataStore, and Parallel Luau code.",
-                    "inputSchema": { "type": "object", "properties": {} }
-                },
-                {
-                    "name": "redteam_plan",
-                    "description": "Synthesize deterministic Phase-2 Red-Team attack scenarios, autonomous explorer harness, and optional 2-client collusion harness from a place/Rojo path and optional Phase-1 trace.json.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "path": { "type": "string" },
-                            "trace_path": { "type": "string" },
-                            "goals": { "type": "string", "description": "Comma-separated goals: dupe,currency,bypass,dos" },
-                            "mode": { "type": "string", "enum": ["explore", "attack", "collusion"] },
-                            "clients": { "type": "integer", "minimum": 1, "maximum": 4 }
-                        },
-                        "required": ["path"]
-                    }
-                },
-                {
-                    "name": "redteam_explorer_harness",
-                    "description": "Generate an autonomous Phase-1 Roblox Studio Play Solo explorer LocalScript that walks to ProximityPrompts, ClickDetectors, and shop/trade UI buttons and emits a signed TRACE_JSON payload.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "path": { "type": "string" },
-                            "max_duration_sec": { "type": "integer", "minimum": 5, "maximum": 180 }
-                        },
-                        "required": ["path"]
-                    }
-                },
-                {
-                    "name": "redteam_verify_poc",
-                    "description": "Merge Studio Play Solo red-team verification results JSON into a RedTeamReport to separate Verified Exploits from Blocked scenarios.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "path": { "type": "string" },
-                            "results_path": { "type": "string" },
-                            "trace_path": { "type": "string" },
-                            "goals": { "type": "string" }
-                        },
-                        "required": ["path", "results_path"]
-                    }
+                ]
+            });
+            if let Some(list) = tools["tools"].as_array_mut() {
+                for tool in list {
+                    let name = tool["name"].as_str().unwrap_or_default().to_string();
+                    tool["annotations"] = tool_annotations(&name);
                 }
-            ]
-        }),
+            }
+            tools
+        }
         "tools/call" => {
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = params
@@ -487,5 +545,48 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(denied["result"]["isError"], json!(true));
+    }
+
+    #[test]
+    fn mcp_negotiates_versions_annotates_tools_and_handles_batches() {
+        let old = handle_request(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05" }
+        }))
+        .unwrap();
+        assert_eq!(old["result"]["protocolVersion"], "2024-11-05");
+        let future = handle_request(&json!({
+            "jsonrpc": "2.0", "id": 2, "method": "initialize",
+            "params": { "protocolVersion": "2099-01-01" }
+        }))
+        .unwrap();
+        assert_eq!(future["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+
+        let tools =
+            handle_request(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})).unwrap();
+        for tool in tools["result"]["tools"].as_array().unwrap() {
+            let writes = tool["name"] == "apply_patch";
+            assert_eq!(tool["annotations"]["readOnlyHint"], json!(!writes));
+            assert_eq!(tool["annotations"]["destructiveHint"], json!(writes));
+        }
+
+        let batch = handle_message(&json!([
+            {"jsonrpc": "2.0", "id": 10, "method": "ping"},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 11, "method": "ping"}
+        ]))
+        .unwrap();
+        let ids: Vec<_> = batch
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].clone())
+            .collect();
+        assert_eq!(ids, vec![json!(10), json!(11)]);
+        assert!(
+            handle_message(&json!([{"jsonrpc": "2.0", "method": "notifications/x"}])).is_none()
+        );
+        assert_eq!(handle_message(&json!([])).unwrap()["error"]["code"], -32600);
+        assert_eq!(handle_message(&json!(42)).unwrap()["error"]["code"], -32600);
     }
 }
