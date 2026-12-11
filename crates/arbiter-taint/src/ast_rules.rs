@@ -25,8 +25,8 @@
 //! by a helper), so the Coverage Ledger attributes them to their surface.
 
 use crate::ast_taint::{
-    args_of, callee_text, ident, index_key, index_view, is_economy_call, last_segment, line_of,
-    string_literal, strip, var_path, words, IndexView,
+    args_of, callee_text, ident, index_key, index_view_with, is_economy_call, last_segment,
+    line_of, string_literal, strip, var_path, words, IndexView, Registrar,
 };
 use crate::parse_guard::with_parsed_ast;
 use full_moon::ast::{
@@ -88,8 +88,14 @@ pub(crate) struct StructAnalysis {
 
 /// Parses `src` (the script at `script_path`) and evaluates the structural rules.
 /// Returns `None` when it does not parse.
-pub(crate) fn analyze(src: &str, script_path: &str) -> Option<StructAnalysis> {
-    with_parsed_ast(src, |ast| analyze_ast(ast, src, script_path))
+/// `registrars` are the project's action registrars (see `ast_taint::find_registrars`),
+/// so each registered action is judged as a handler of its own.
+pub(crate) fn analyze(
+    src: &str,
+    script_path: &str,
+    registrars: &[Registrar],
+) -> Option<StructAnalysis> {
+    with_parsed_ast(src, |ast| analyze_ast(ast, src, script_path, registrars))
 }
 
 /// The code on a source line, without a trailing comment.
@@ -98,8 +104,13 @@ fn line_code(src: &str, line: usize) -> &str {
     text.split("--").next().unwrap_or(text)
 }
 
-fn analyze_ast(ast: &Ast, src: &str, script_path: &str) -> StructAnalysis {
-    let view = index_view(ast, script_path);
+fn analyze_ast(
+    ast: &Ast,
+    src: &str,
+    script_path: &str,
+    registrars: &[Registrar],
+) -> StructAnalysis {
+    let view = index_view_with(ast, script_path, registrars);
     let mut facts = ScriptFacts {
         uses_datastore_service: src.contains("DataStoreService"),
         ..ScriptFacts::default()
@@ -1004,7 +1015,7 @@ mod tests {
     use super::*;
 
     fn run(src: &str) -> StructAnalysis {
-        analyze(src, "ServerScriptService/Test").expect("parses")
+        analyze(src, "ServerScriptService/Test", &[]).expect("parses")
     }
 
     fn hits(src: &str, rule: StructRule) -> Vec<usize> {

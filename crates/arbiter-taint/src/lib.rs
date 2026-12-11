@@ -684,8 +684,11 @@ fn build_coverage_ledger(
                 .map(|h| (h.start_line, h.end_line))
         })
         .collect();
-    let covers = |span: Option<(usize, usize)>, line: usize| {
-        span.is_none_or(|(a, b)| (a..=b).contains(&line))
+    // A finding on the surface's own line belongs to it too: an action registered with
+    // a function name (`onIntent("SellCar", YardService.sell)`) is reported there, and
+    // its handler body is elsewhere in the script.
+    let covers = |span: Option<(usize, usize)>, anchor: usize, line: usize| {
+        line == anchor || span.is_none_or(|(a, b)| (a..=b).contains(&line))
     };
     let mut findings_by_script: HashMap<&str, Vec<&Finding>> = HashMap::new();
     for f in findings {
@@ -712,14 +715,14 @@ fn build_coverage_ledger(
                     .get(r.script_id.as_str())
                     .into_iter()
                     .flatten()
-                    .filter(|f| covers(span, f.line))
+                    .filter(|f| covers(span, r.line, f.line))
                     .map(|f| f.rule_id.clone())
                     .collect();
                 let any_waived = waived_by_script
                     .get(r.script_id.as_str())
                     .into_iter()
                     .flatten()
-                    .any(|w| covers(span, w.line));
+                    .any(|w| covers(span, r.line, w.line));
                 let status = if !ids.is_empty() {
                     SurfaceStatus::Vulnerable
                 } else if unresolved_dispatchers.contains(&(r.script_id.clone(), r.line)) {
@@ -772,13 +775,15 @@ fn build_coverage_ledger(
     }
 
     // Findings in handler-hosting scripts that no handler span contains.
-    let mut spans_by_script: HashMap<&str, Vec<Option<(usize, usize)>>> = HashMap::new();
+    // Each handler surface's span and its own line.
+    type SpanAndAnchor = (Option<(usize, usize)>, usize);
+    let mut spans_by_script: HashMap<&str, Vec<SpanAndAnchor>> = HashMap::new();
     for (r, &span) in remotes.iter().zip(&spans) {
         if r.origin == SurfaceOrigin::Handler {
             spans_by_script
                 .entry(r.script_id.as_str())
                 .or_default()
-                .push(span);
+                .push((span, r.line));
         }
     }
     let unattributed_findings = findings
@@ -786,7 +791,7 @@ fn build_coverage_ledger(
         .filter(|f| {
             spans_by_script
                 .get(f.script_id.as_str())
-                .is_some_and(|spans| !spans.iter().any(|&s| covers(s, f.line)))
+                .is_some_and(|spans| !spans.iter().any(|&(s, anchor)| covers(s, anchor, f.line)))
         })
         .count();
 
@@ -1296,7 +1301,7 @@ fn analyze_script(
         // ARB-003/004/015 come from the AST walk of each handler under the same
         // conditions as the taint rules; ARB-006 whenever every ProcessReceipt
         // callback resolved. Otherwise the line heuristics run.
-        let structural = ast_rules::analyze(&script.source, &script.roblox_path);
+        let structural = ast_rules::analyze(&script.source, &script.roblox_path, registrars);
         match structural
             .as_ref()
             .filter(|s| authoritative.is_some() && s.handlers_complete)
@@ -3291,5 +3296,44 @@ end)
         let rows = ledger_rows(&report);
         assert!(rows.contains(&("Action:Buy".into(), SurfaceStatus::Vulnerable)));
         assert_eq!(report.coverage_ledger.dispatcher_unresolved, 0);
+    }
+
+    #[test]
+    fn handler_rules_judge_each_registered_action_in_its_own_row() {
+        let mut yard = server_script(
+            "yard",
+            "ServerScriptService/Server/YardService",
+            "local PlayerService = require(script.Parent.PlayerService)\n\
+             local YardService = {}\n\
+             function YardService.sell(player, uid)\n\
+             \x20   local car = Yard.take(player, uid)\n\
+             \x20   if not car then return end\n\
+             \x20   PlayerService.addCash(player, car.value)\n\
+             \x20   WorldSetup.anchor(\"EastWing\", \"Anchor_SellFuse\")\n\
+             end\n\
+             function YardService.grabResult(player, payload)\n\
+             \x20   local hits = math.clamp(payload.hits, 0, 3)\n\
+             \x20   DropMath.roll(player, hits)\n\
+             end\n\
+             function YardService.init()\n\
+             \x20   PlayerService.onIntent(\"SellCar\", YardService.sell)\n\
+             \x20   PlayerService.onIntent(\"GrabResult\", YardService.grabResult)\n\
+             end\n\
+             return YardService\n",
+        );
+        yard.exec_context = ExecContext::Module;
+        let report = scan_project(&graph_of(vec![intent_dispatcher(), yard]));
+        let rows: HashMap<String, Vec<String>> = report
+            .coverage_ledger
+            .entries
+            .iter()
+            .map(|e| (e.name.clone(), e.finding_ids.clone()))
+            .collect();
+        // The distance finding sits on the registration line, the outcome finding
+        // inside the function; each lands in its own action's row.
+        assert_eq!(rows["Intent:SellCar"], vec!["ARB-004".to_string()]);
+        assert_eq!(rows["Intent:GrabResult"], vec!["ARB-019".to_string()]);
+        assert!(rows["Intent"].is_empty());
+        assert_eq!(report.coverage_ledger.unattributed_findings, 0);
     }
 }

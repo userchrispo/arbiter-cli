@@ -3256,9 +3256,24 @@ pub(crate) struct IndexView<'a> {
     pub functions: HashMap<String, &'a FunctionBody>,
 }
 
+#[cfg(test)]
 pub(crate) fn index_view<'a>(ast: &'a Ast, script_path: &str) -> IndexView<'a> {
+    index_view_with(ast, script_path, &[])
+}
+
+/// [`index_view`] with the project's action registrars, so each action registered
+/// through one (`PlayerService.onIntent("SellCar", fn)`) is a handler of its own.
+pub(crate) fn index_view_with<'a>(
+    ast: &'a Ast,
+    script_path: &str,
+    registrars: &[Registrar],
+) -> IndexView<'a> {
     let mut index = ScriptIndex {
         script_path: script_path.to_string(),
+        registrars: registrars
+            .iter()
+            .map(|r| (r.method.clone(), r.remote.clone()))
+            .collect(),
         ..ScriptIndex::default()
     };
     index.collect(ast.nodes());
