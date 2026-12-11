@@ -50,6 +50,10 @@ jobs:
     env:
       LUAU_VERSION: "0.749"
       LUAU_SHA256: f568cabf32f3ab69ce164de023cc0a089027092395b03ac66ec7093570f11bc4
+      LUAU_LSP_VERSION: "1.70.1"
+      LUAU_LSP_SHA256: 1a2ea1ae4f98f8946cefd970a4b54853e11ab4775e6932faa7f60cf920346567
+      # Roblox definitions shipped with that luau-lsp release (plugin security level).
+      ROBLOX_DEFS_SHA256: e441a5cefd41d05649e14659b5bc23147bb1637b91ff86b04cbf1f45d8a4573c
     steps:
       - uses: actions/checkout@v4
       - name: install luau-analyze
@@ -59,6 +63,18 @@ jobs:
           echo "${LUAU_SHA256}  $RUNNER_TEMP/luau.zip" | sha256sum --check -
           unzip -q "$RUNNER_TEMP/luau.zip" -d "$RUNNER_TEMP/luau"
           chmod +x "$RUNNER_TEMP/luau/luau-analyze" "$RUNNER_TEMP/luau/luau"
+      - name: install luau-lsp and Roblox definitions
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/luau-lsp.zip" \
+            "https://github.com/JohnnyMorganz/luau-lsp/releases/download/${LUAU_LSP_VERSION}/luau-lsp-linux-x86_64.zip"
+          echo "${LUAU_LSP_SHA256}  $RUNNER_TEMP/luau-lsp.zip" | sha256sum --check -
+          unzip -q "$RUNNER_TEMP/luau-lsp.zip" -d "$RUNNER_TEMP/luau-lsp"
+          chmod +x "$RUNNER_TEMP/luau-lsp/luau-lsp"
+          curl -fsSL -o "$RUNNER_TEMP/roblox.d.luau" \
+            "https://raw.githubusercontent.com/JohnnyMorganz/luau-lsp/${LUAU_LSP_VERSION}/scripts/globalTypes.PluginSecurity.d.luau"
+          echo "${ROBLOX_DEFS_SHA256}  $RUNNER_TEMP/roblox.d.luau" | sha256sum --check -
+      - name: luau-lsp (Roblox API types)
+        run: studio-plugin/typecheck/check-roblox.sh "$RUNNER_TEMP/luau-lsp/luau-lsp" "$RUNNER_TEMP/roblox.d.luau"
       - name: luau-analyze (strict, both solvers)
         run: studio-plugin/typecheck/check.sh "$RUNNER_TEMP/luau/luau-analyze"
       - name: plugin behaviour tests (mock Studio)

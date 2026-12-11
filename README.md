@@ -23,6 +23,12 @@ The plugin is type-checked in strict mode with the stock [`luau-analyze`](https:
 studio-plugin/typecheck/check.sh path/to/luau-analyze
 ```
 
+CI also checks it against Roblox's own API definitions with [`luau-lsp`](https://github.com/JohnnyMorganz/luau-lsp) (pinned release and definitions file, both checksummed), failing on any warning such as a deprecated API:
+
+```bash
+studio-plugin/typecheck/check-roblox.sh path/to/luau-lsp path/to/globalTypes.PluginSecurity.d.luau
+```
+
 `studio-plugin/tests/run.sh path/to/luau` loads the plugin into a small mock of Studio (`studio-plugin/tests/mock-studio.luau`) and checks the patch bridge, acks and harness nonces against `PROTOCOL.md`. The mock is not Roblox: run the plugin in Studio before relying on behaviour the tests don't model.
 
 ## Quick Start
