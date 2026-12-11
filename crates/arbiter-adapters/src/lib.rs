@@ -272,6 +272,16 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
                     false,
                     Vec::new(),
                 );
+            } else if let Some((name, adapter)) = contract_remote(&lines, idx) {
+                push(
+                    name,
+                    adapter,
+                    SurfaceOrigin::Definition,
+                    idx,
+                    Vec::new(),
+                    false,
+                    Vec::new(),
+                );
             }
         }
     }
@@ -304,6 +314,64 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
     }
 
     found
+}
+
+/// A remote declared in a contracts table that a helper turns into instances, like
+/// `ClientToServer = { Intent = "RemoteEvent" }` walked by
+/// `for name, className in group do Instance.new(className)`. Only tables whose
+/// name says the client sends on them count, so server-to-client remotes (which
+/// the client cannot use to reach the server) are left out.
+fn contract_remote(lines: &[&str], idx: usize) -> Option<(String, AdapterKind)> {
+    let code = lines[idx].split("--").next().unwrap_or("");
+    let entry = code.trim().trim_end_matches([',', ';']).trim_end();
+    let (key, value) = entry.split_once('=')?;
+    let key = key.trim().trim_start_matches("[\"").trim_end_matches("\"]");
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    let adapter = match value.trim().trim_matches(['"', '\'']) {
+        "RemoteEvent" => AdapterKind::RawRemoteEvent,
+        "RemoteFunction" => AdapterKind::RawRemoteFunction,
+        "UnreliableRemoteEvent" => AdapterKind::UnreliableRemoteEvent,
+        _ => return None,
+    };
+    let value = value.trim();
+    if !(value.starts_with('"') || value.starts_with('\'')) {
+        return None;
+    }
+    let table = enclosing_table_name(lines, idx)?;
+    let lower = table.to_ascii_lowercase();
+    let client_to_server = ["clienttoserver", "toserver", "c2s", "inbound", "fromclient"]
+        .iter()
+        .any(|k| lower.contains(k));
+    client_to_server.then(|| (key.to_string(), adapter))
+}
+
+/// The name a table constructor is assigned to (`Name = {`, `local Name = table.freeze({`)
+/// for the table that holds `lines[idx]`, found by walking back over balanced braces.
+fn enclosing_table_name(lines: &[&str], idx: usize) -> Option<String> {
+    let mut depth = 0i32;
+    for line in lines[..idx].iter().rev() {
+        let code = line.split("--").next().unwrap_or("");
+        for (open, c) in code.char_indices().rev() {
+            match c {
+                '}' => depth += 1,
+                '{' if depth == 0 => {
+                    let before = code[..open].trim_end().trim_end_matches('(');
+                    let before = before
+                        .trim_end()
+                        .strip_suffix("table.freeze")
+                        .unwrap_or(before);
+                    let lhs = before.trim_end().strip_suffix('=')?;
+                    let name = lhs.trim().rsplit(['.', ' ']).next()?;
+                    return (!name.is_empty()).then(|| name.to_string());
+                }
+                '{' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    None
 }
 
 fn parse_idl_file(
@@ -431,7 +499,7 @@ fn instance_name_of(expr: &str) -> Option<String> {
                 return first_string_literal(&inner[pos + call.len()..]);
             }
         }
-        return None;
+        return named_lookup_call(inner);
     }
     if let Some(inner) = expr.strip_suffix(']') {
         let open = inner.rfind('[')?;
@@ -442,6 +510,26 @@ fn instance_name_of(expr: &str) -> Option<String> {
         .next()
         .filter(|s| !s.is_empty())?;
     Some(last.to_string())
+}
+
+/// A remote fetched through a project helper that takes the remote's name as its
+/// only argument, like `Net.remote("Intent")` or `getRemote('Buy')`, is named by
+/// that string. `require(...)` is a module, not an instance, so it is never one.
+/// `inner` is the call with its closing `)` already removed.
+fn named_lookup_call(inner: &str) -> Option<String> {
+    let open = inner.find('(')?;
+    let callee = inner[..open].trim();
+    let is_path = !callee.is_empty()
+        && callee
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b':');
+    if !is_path || callee == "require" || callee.ends_with(".require") {
+        return None;
+    }
+    let arg = inner[open + 1..].trim();
+    let name = first_string_literal(arg)?;
+    // Exactly one argument: the literal and its two quotes, nothing after them.
+    (arg.len() == name.len() + 2).then_some(name)
 }
 
 fn first_string_literal(s: &str) -> Option<String> {
@@ -657,5 +745,54 @@ packets.move.listen(function(data, player) end)
             "client-side prompt handlers are not server surfaces"
         );
         assert_eq!(remotes[0].origin, SurfaceOrigin::Instance);
+    }
+
+    #[test]
+    fn helper_lookups_and_contract_tables_name_remotes_by_instance() {
+        let src = r#"
+local intent = Net.remote("Intent")
+local mod = require("Remotes")
+intent.OnServerEvent:Connect(function(player, action, payload) end)
+local NetContracts = {
+	ServerToClient = table.freeze({
+		Toast = "RemoteEvent",
+	}),
+	ClientToServer = table.freeze({
+		Intent = "RemoteEvent",
+		Ask = "RemoteFunction", -- request/response
+		Nested = { Deep = "RemoteEvent" },
+	}),
+}
+"#;
+        let graph = graph_with(
+            vec![server_script("1", src, ExecContext::Module)],
+            Vec::new(),
+        );
+        let found: Vec<(String, SurfaceOrigin, AdapterKind)> = discover_remotes(&graph)
+            .into_iter()
+            .map(|r| (r.name, r.origin, r.adapter))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (
+                    "Intent".into(),
+                    SurfaceOrigin::Handler,
+                    AdapterKind::RawRemoteEvent
+                ),
+                (
+                    "Intent".into(),
+                    SurfaceOrigin::Definition,
+                    AdapterKind::RawRemoteEvent
+                ),
+                (
+                    "Ask".into(),
+                    SurfaceOrigin::Definition,
+                    AdapterKind::RawRemoteFunction
+                ),
+            ]
+        );
+        assert_eq!(named_lookup_call("require(\"Remotes\""), None);
+        assert_eq!(named_lookup_call("Net.remote(\"A\", 2"), None);
     }
 }
