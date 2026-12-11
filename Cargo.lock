@@ -93,6 +93,7 @@ dependencies = [
 name = "arbiter-dom"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "rbx_binary",
  "rbx_dom_weak",
  "rbx_xml",

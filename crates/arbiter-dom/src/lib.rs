@@ -1,11 +1,16 @@
 use rbx_dom_weak::types::{Enum, Variant};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use walkdir::WalkDir;
+
+pub mod cache;
+mod rojo;
+
+pub use cache::Cache;
 
 #[derive(Debug, Error)]
 pub enum DomError {
@@ -17,6 +22,8 @@ pub enum DomError {
     Binary(String),
     #[error("xml .rbxlx/.rbxmx parse error: {0}")]
     Xml(String),
+    #[error("Rojo project error: {0}")]
+    Project(String),
     #[error("unsupported file format: {0}")]
     Unsupported(PathBuf),
 }
@@ -175,12 +182,30 @@ fn parse_simple_toml(raw: &str) -> ArbiterConfig {
 }
 
 impl ProjectGraph {
+    /// Loads a place file, Rojo project, folder or single script without a cache.
     pub fn load(path: &Path) -> Result<Self, DomError> {
+        Self::load_cached(path, None)
+    }
+
+    /// Like [`ProjectGraph::load`], reusing the scripts and remotes extracted from a
+    /// place or model file when `cache` already holds them for the file's exact bytes.
+    pub fn load_cached(path: &Path, cache: Option<&Cache>) -> Result<Self, DomError> {
         if !path.exists() {
             return Err(DomError::NotFound(path.to_path_buf()));
         }
         if path.is_dir() {
-            return load_directory(path);
+            return load_directory(path, cache);
+        }
+        let is_project_file = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".project.json"));
+        if is_project_file {
+            let root = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            return load_rojo_project(root, path, cache);
         }
         let ext = path
             .extension()
@@ -190,89 +215,211 @@ impl ProjectGraph {
         match ext.as_str() {
             // Studio happily saves either format under either name, so trust
             // the file's own header over its extension.
-            "rbxl" | "rbxm" | "rbxlx" | "rbxmx" => {
-                if is_binary_roblox_file(path)? {
-                    load_binary_dom(path)
-                } else {
-                    load_xml_dom(path)
-                }
-            }
+            "rbxl" | "rbxm" | "rbxlx" | "rbxmx" => load_place(path, cache),
             "luau" | "lua" => load_single_script(path),
             _ => Err(DomError::Unsupported(path.to_path_buf())),
         }
     }
 }
 
-/// Binary place and model files start with `<roblox!`; XML ones don't.
-fn is_binary_roblox_file(path: &Path) -> Result<bool, DomError> {
-    use std::io::Read;
-    let mut head = [0u8; 8];
-    let mut file = File::open(path)?;
-    let mut read = 0;
-    while read < head.len() {
-        match file.read(&mut head[read..])? {
-            0 => break,
-            n => read += n,
+fn load_place(path: &Path, cache: Option<&Cache>) -> Result<ProjectGraph, DomError> {
+    let (dom, binary) = load_model_dom(path, cache)?;
+    let default_name = if binary { "place.rbxl" } else { "place.rbxlx" };
+    let mut graph = extract_dom_graph(
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(default_name)
+            .to_string(),
+        if binary {
+            "rbx_binary 3.0.1".to_string()
+        } else {
+            "rbx_xml 3.0.1".to_string()
+        },
+        &dom,
+        &HashMap::new(),
+    );
+    graph.config = load_arbiter_config(path);
+    Ok(graph)
+}
+
+/// Script classes whose source Arbiter reads.
+const SCRIPT_CLASSES: &[&str] = &["Script", "LocalScript", "ModuleScript"];
+/// Instances a client can trigger directly.
+const SURFACE_CLASSES: &[&str] = &[
+    "RemoteEvent",
+    "RemoteFunction",
+    "UnreliableRemoteEvent",
+    "ProximityPrompt",
+    "ClickDetector",
+    "DragDetector",
+];
+
+/// The part of a DOM that [`extract_dom_graph`] reads: scripts, client-triggerable
+/// instances, Workspace, and the ancestors of all three (names and classes only).
+/// Place and model files are cached in this form, and loaded through it either way so
+/// cached and fresh loads give the same graph.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PrunedNode {
+    class: String,
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    disabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_context: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authority_mode: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    children: Vec<PrunedNode>,
+}
+
+fn prune(dom: &WeakDom, referent: rbx_dom_weak::types::Ref) -> Option<PrunedNode> {
+    let inst = dom.get_by_ref(referent)?;
+    let children: Vec<PrunedNode> = inst
+        .children()
+        .iter()
+        .filter_map(|&c| prune(dom, c))
+        .collect();
+    let class = inst.class.as_str();
+    let is_script = SCRIPT_CLASSES.contains(&class);
+    let tracked = is_script || SURFACE_CLASSES.contains(&class) || class == "Workspace";
+    if !tracked && children.is_empty() {
+        return None;
+    }
+    let enum_prop = |name: &str| match inst.properties.get(&name.into()) {
+        Some(Variant::Enum(e)) => Some(e.to_u32()),
+        _ => None,
+    };
+    Some(PrunedNode {
+        class: class.to_string(),
+        name: inst.name.clone(),
+        source: is_script.then(|| match inst.properties.get(&"Source".into()) {
+            Some(Variant::String(s)) => s.clone(),
+            Some(Variant::BinaryString(b)) => String::from_utf8_lossy(b.as_ref()).into_owned(),
+            _ => String::new(),
+        }),
+        disabled: match inst.properties.get(&"Disabled".into()) {
+            Some(Variant::Bool(b)) if is_script => Some(*b),
+            _ => None,
+        },
+        run_context: enum_prop("RunContext").filter(|_| is_script),
+        authority_mode: enum_prop("AuthorityMode").filter(|_| class == "Workspace"),
+        children,
+    })
+}
+
+fn unprune(node: &PrunedNode) -> InstanceBuilder {
+    let mut b = InstanceBuilder::new(node.class.as_str()).with_name(node.name.as_str());
+    if let Some(src) = &node.source {
+        b = b.with_property("Source", src.clone());
+    }
+    if let Some(d) = node.disabled {
+        b = b.with_property("Disabled", d);
+    }
+    if let Some(rc) = node.run_context {
+        b = b.with_property("RunContext", Variant::Enum(Enum::from_u32(rc)));
+    }
+    if let Some(am) = node.authority_mode {
+        b = b.with_property("AuthorityMode", Variant::Enum(Enum::from_u32(am)));
+    }
+    b.with_children(node.children.iter().map(unprune))
+}
+
+/// Reads a place or model file into a pruned DOM (see [`PrunedNode`]), from `cache`
+/// when it holds an entry for these exact bytes. Returns whether the file is binary.
+pub(crate) fn load_model_dom(
+    path: &Path,
+    cache: Option<&Cache>,
+) -> Result<(WeakDom, bool), DomError> {
+    let bytes = fs::read(path)?;
+    let binary = bytes.starts_with(b"<roblox!");
+    let key = cache.and_then(|_| cache::key(&[b"pruned-dom-v1", &bytes]));
+    let cached = cache
+        .zip(key.as_deref())
+        .and_then(|(c, k)| c.get("dom", k))
+        .and_then(|raw| serde_json::from_slice::<Vec<PrunedNode>>(&raw).ok());
+    let tops = match cached {
+        Some(tops) => tops,
+        None => {
+            let full = if binary {
+                rbx_binary::from_reader(bytes.as_slice())
+                    .map_err(|e| DomError::Binary(e.to_string()))?
+            } else {
+                rbx_xml::from_reader_default(bytes.as_slice())
+                    .map_err(|e| DomError::Xml(e.to_string()))?
+            };
+            drop(bytes);
+            let tops: Vec<PrunedNode> = full
+                .root()
+                .children()
+                .iter()
+                .filter_map(|&c| prune(&full, c))
+                .collect();
+            if let (Some(c), Some(k)) = (cache, key.as_deref()) {
+                if let Ok(raw) = serde_json::to_vec(&tops) {
+                    c.put("dom", k, &raw);
+                }
+            }
+            tops
+        }
+    };
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = dom.root_ref();
+    for top in &tops {
+        dom.insert(root, unprune(top));
+    }
+    Ok((dom, binary))
+}
+
+/// Whether code under this instance can only ever run on a client: a LocalScript, a
+/// Script whose RunContext is Client, or `StarterPlayer/StarterPlayerScripts` (copied into
+/// each player's PlayerScripts, which the server never runs). ModuleScripts below such an
+/// instance are client code even though their class says nothing about where they run.
+fn is_client_container(inst: &rbx_dom_weak::Instance, ancestry: &[String]) -> bool {
+    match inst.class.as_str() {
+        "LocalScript" => true,
+        "Script" => matches!(
+            inst.properties.get(&"RunContext".into()),
+            Some(Variant::Enum(e)) if e.to_u32() == 2
+        ),
+        _ => {
+            ancestry.len() == 2
+                && ancestry[0] == "StarterPlayer"
+                && ancestry[1] == "StarterPlayerScripts"
         }
     }
-    Ok(&head[..read] == b"<roblox!")
 }
 
-fn load_binary_dom(path: &Path) -> Result<ProjectGraph, DomError> {
-    let file = File::open(path)?;
-    let dom = rbx_binary::from_reader(BufReader::new(file))
-        .map_err(|e| DomError::Binary(e.to_string()))?;
-    let mut graph = extract_dom_graph(
-        path.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("place.rbxl")
-            .to_string(),
-        "rbx_binary 3.0.1".to_string(),
-        &dom,
-    );
-    graph.config = load_arbiter_config(path);
-    Ok(graph)
-}
+/// Collects scripts and client-triggerable instances from a DOM. `disk_paths` maps
+/// scripts built from files (Rojo projects) to those files; their ids start `fs-`.
+fn extract_dom_graph(
+    target_name: String,
+    source_format: String,
+    dom: &WeakDom,
+    disk_paths: &HashMap<rbx_dom_weak::types::Ref, PathBuf>,
+) -> ProjectGraph {
+    struct Walk<'a> {
+        dom: &'a WeakDom,
+        disk_paths: &'a HashMap<rbx_dom_weak::types::Ref, PathBuf>,
+        ancestry: Vec<String>,
+        scripts: Vec<ScriptUnit>,
+        remotes: Vec<RemoteNode>,
+        server_authority: bool,
+    }
 
-fn load_xml_dom(path: &Path) -> Result<ProjectGraph, DomError> {
-    let file = File::open(path)?;
-    let dom = rbx_xml::from_reader_default(BufReader::new(file))
-        .map_err(|e| DomError::Xml(e.to_string()))?;
-    let mut graph = extract_dom_graph(
-        path.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("place.rbxlx")
-            .to_string(),
-        "rbx_xml 3.0.1".to_string(),
-        &dom,
-    );
-    graph.config = load_arbiter_config(path);
-    Ok(graph)
-}
-
-fn extract_dom_graph(target_name: String, source_format: String, dom: &WeakDom) -> ProjectGraph {
-    let mut scripts = Vec::new();
-    let mut remotes = Vec::new();
-    let mut server_authority = false;
-
-    fn walk(
-        dom: &WeakDom,
-        referent: rbx_dom_weak::types::Ref,
-        ancestry: &mut Vec<String>,
-        scripts: &mut Vec<ScriptUnit>,
-        remotes: &mut Vec<RemoteNode>,
-        server_authority: &mut bool,
-    ) {
-        let Some(inst) = dom.get_by_ref(referent) else {
+    fn walk(w: &mut Walk, referent: rbx_dom_weak::types::Ref, client_only: bool) {
+        let Some(inst) = w.dom.get_by_ref(referent) else {
             return;
         };
-        let is_root = referent == dom.root_ref();
+        let is_root = referent == w.dom.root_ref();
         if !is_root {
-            ancestry.push(inst.name.clone());
+            w.ancestry.push(inst.name.clone());
         }
 
-        let roblox_path = ancestry.join("/");
-        let top_service = ancestry
+        let roblox_path = w.ancestry.join("/");
+        let top_service = w
+            .ancestry
             .first()
             .cloned()
             .unwrap_or_else(|| "DataModel".into());
@@ -282,7 +429,7 @@ fn extract_dom_graph(target_name: String, source_format: String, dom: &WeakDom) 
             if let Some(Variant::Enum(e)) = inst.properties.get(&"AuthorityMode".into()) {
                 // Enum.AuthorityMode.Server == 1
                 if e.to_u32() == 1 {
-                    *server_authority = true;
+                    w.server_authority = true;
                 }
             }
         }
@@ -306,6 +453,7 @@ fn extract_dom_graph(target_name: String, source_format: String, dom: &WeakDom) 
                 };
                 let exec_context = match inst.class.as_str() {
                     "LocalScript" => ExecContext::Client,
+                    "ModuleScript" if client_only => ExecContext::Client,
                     "ModuleScript" => ExecContext::Module,
                     "Script" => match run_context_enum {
                         Some(2) => ExecContext::Client,
@@ -313,11 +461,13 @@ fn extract_dom_graph(target_name: String, source_format: String, dom: &WeakDom) 
                     },
                     _ => ExecContext::Module,
                 };
-                scripts.push(ScriptUnit {
-                    id: format!("dom-{}", scripts.len() + 1),
+                let disk_path = w.disk_paths.get(&referent).cloned();
+                let prefix = if disk_path.is_some() { "fs" } else { "dom" };
+                w.scripts.push(ScriptUnit {
+                    id: format!("{prefix}-{}", w.scripts.len() + 1),
                     name: inst.name.clone(),
                     roblox_path: roblox_path.clone(),
-                    disk_path: None,
+                    disk_path,
                     exec_context,
                     source,
                     top_service: top_service.clone(),
@@ -331,7 +481,7 @@ fn extract_dom_graph(target_name: String, source_format: String, dom: &WeakDom) 
             | "ProximityPrompt"
             | "ClickDetector"
             | "DragDetector" => {
-                remotes.push(RemoteNode {
+                w.remotes.push(RemoteNode {
                     name: inst.name.clone(),
                     class_name: inst.class.to_string(),
                     roblox_path: roblox_path.clone(),
@@ -340,33 +490,34 @@ fn extract_dom_graph(target_name: String, source_format: String, dom: &WeakDom) 
             _ => {}
         }
 
+        let child_client_only = client_only || is_client_container(inst, &w.ancestry);
         for &child in inst.children() {
-            walk(dom, child, ancestry, scripts, remotes, server_authority);
+            walk(w, child, child_client_only);
         }
 
         if !is_root {
-            ancestry.pop();
+            w.ancestry.pop();
         }
     }
 
-    let mut ancestry = Vec::new();
-    walk(
+    let mut w = Walk {
         dom,
-        dom.root_ref(),
-        &mut ancestry,
-        &mut scripts,
-        &mut remotes,
-        &mut server_authority,
-    );
+        disk_paths,
+        ancestry: Vec::new(),
+        scripts: Vec::new(),
+        remotes: Vec::new(),
+        server_authority: false,
+    };
+    walk(&mut w, dom.root_ref(), false);
 
     ProjectGraph {
         target_name,
         source_format,
-        scripts,
-        remotes,
+        scripts: w.scripts,
+        remotes: w.remotes,
         blink_files: Vec::new(),
         zap_files: Vec::new(),
-        server_authority,
+        server_authority: w.server_authority,
         config: ArbiterConfig::default(),
     }
 }
@@ -414,8 +565,45 @@ fn load_single_script(path: &Path) -> Result<ProjectGraph, DomError> {
     })
 }
 
-fn load_directory(root: &Path) -> Result<ProjectGraph, DomError> {
-    let has_rojo = root.join("default.project.json").exists();
+fn load_directory(root: &Path, cache: Option<&Cache>) -> Result<ProjectGraph, DomError> {
+    let project_file = root.join("default.project.json");
+    if project_file.is_file() {
+        return load_rojo_project(root, &project_file, cache);
+    }
+    walk_directory(root, true)
+}
+
+/// Loads the scripts a Rojo project maps, at the instance paths Rojo gives them, plus
+/// every `.blink` / `.zap` IDL file under `root` (those are compiled, not synced).
+fn load_rojo_project(
+    root: &Path,
+    project_file: &Path,
+    cache: Option<&Cache>,
+) -> Result<ProjectGraph, DomError> {
+    let build = rojo::build(project_file, cache)?;
+    for warning in &build.warnings {
+        eprintln!("[arbiter-dom] warning: {warning}");
+    }
+    let idl = walk_directory(root, false)?;
+    let file_name = project_file
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("default.project.json");
+    let mut graph = extract_dom_graph(
+        idl.target_name,
+        format!("Rojo project ({file_name})"),
+        &build.dom,
+        &build.disk_paths,
+    );
+    graph.blink_files = idl.blink_files;
+    graph.zap_files = idl.zap_files;
+    graph.config = idl.config;
+    Ok(graph)
+}
+
+/// Walks `root` for Luau sources (when `scripts`) and Blink/Zap IDL files, inferring
+/// where each script runs from its file name and folders.
+fn walk_directory(root: &Path, collect_scripts: bool) -> Result<ProjectGraph, DomError> {
     let mut scripts = Vec::new();
     let mut blink_files = Vec::new();
     let mut zap_files = Vec::new();
@@ -495,7 +683,7 @@ fn load_directory(root: &Path) -> Result<ProjectGraph, DomError> {
             continue;
         }
 
-        if ext != "luau" && ext != "lua" {
+        if !collect_scripts || (ext != "luau" && ext != "lua") {
             continue;
         }
 
@@ -536,11 +724,7 @@ fn load_directory(root: &Path) -> Result<ProjectGraph, DomError> {
             .and_then(|s| s.to_str())
             .unwrap_or("project")
             .to_string(),
-        source_format: if has_rojo {
-            "Rojo project".to_string()
-        } else {
-            "Luau directory".to_string()
-        },
+        source_format: "Luau directory".to_string(),
         scripts,
         remotes: Vec::new(),
         blink_files,
