@@ -46,7 +46,7 @@ cargo build --release --bin arbiter
 | :--- | :--- |
 | `scan <path>` | Scan for exploits and backdoors. `--format human\|json\|sarif`, `--diff <base-ref>`, `--fail-on-critical` |
 | `ledger <path>` | Coverage Ledger of every client-triggerable surface. `--json`, `--strict`, `--require-handlers` |
-| `patch <path>` | Preview merged patches; `--apply` writes them to disk; `--json` |
+| `patch <path>` | Preview merged patches; `--apply` writes them to disk; `--json`. Patches marked review-only are shown but never written (see below) |
 | `fuzz <path>` | Emit a fuzzer harness. `--mode studio\|open-cloud`, `--out <file>` |
 | `analyze <path>` | Single-pass scan + patches + fuzzer as one JSON document |
 | `redteam <path>` | Red-team scenarios from the ledger and an optional Studio `--trace`; see `arbiter redteam --help` |
@@ -88,6 +88,12 @@ ARB-005 flags obfuscated loaders (`getfenv`/`setfenv`, `loadstring`, byte-escape
 
 Scripts under `Workspace` (free models) and scripts that also contain an obfuscated loader always get `Critical`.
 
+### Patches that need review
+
+`arbiter patch` shows every patch, but `--apply` (and the MCP `apply_patch` tool) only writes the ones that are safe to apply without a person looking. An ARB-005 quarantine patch that comments out a line is review-only when the line returns a value (`return InsertService:LoadAsset(id)`), or when it assigns a name that later lines use, because removing it would break the script that relies on it. Quarantining a backdoor in a free model under `Workspace` stays automatic. Review-only patches are listed with the reason and carry `review_required` in `--json`. `Info` findings get no patch at all.
+
+Diff headers name the script's file on disk, relative to the working directory, so `git apply` works on them even when the game path differs (as in a Rojo project). Scripts inside a place file have no file of their own: `--apply` says why it skipped them (for `.rbxlx` and `.rbxl` alike, apply them in Studio with the Arbiter plugin, or patch the Rojo project the place is built from).
+
 ## Coverage Ledger
 
 `arbiter ledger` lists every client-triggerable surface with a status:
@@ -111,7 +117,7 @@ arbiter scan . --diff origin/main --fail-on-critical
 arbiter scan . --format sarif > arbiter.sarif
 ```
 
-`--diff` exits with code `2` when git cannot resolve the base ref, so a typo can never turn into a silently clean scan. For a place file, all of its findings are in scope when the file itself changed.
+`--diff` exits with code `2` when git cannot resolve the base ref, or the path is not in a git repository, so a typo can never turn into a silently clean scan; the error names the ref rather than printing git's own output. Human output counts both the scripts loaded and the scripts changed since the base ref, and says so plainly when none changed. For a place file, all of its findings are in scope when the file itself changed.
 
 ## Inline waivers
 
