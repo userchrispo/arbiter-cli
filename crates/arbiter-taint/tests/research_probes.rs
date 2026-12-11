@@ -249,3 +249,50 @@ fn click_and_touch_rewards_need_a_server_distance_check() {
         .collect();
     assert_eq!(rows, vec![("Touched", "Vulnerable".to_string())]);
 }
+
+// -- ARB-006 / ARB-022: purchases ----------------------------------------------------
+
+#[test]
+fn bind_receipt_handler_is_a_receipt_callback() {
+    // The newer API: a handler that never records PurchaseId grants again on every
+    // redelivery, like a ProcessReceipt that never records it.
+    let report = scan("bind_receipt.server.luau");
+    let found = rule(&report, "ARB-006");
+    assert_eq!(found.len(), 1, "{:#?}", report.findings);
+    assert!(found[0].ast_verified);
+    assert_eq!(found[0].line, 3);
+    assert!(rule(&scan("bind_receipt_checked.server.luau"), "ARB-006").is_empty());
+}
+
+fn purchase(name: &str) -> Vec<(usize, String, String)> {
+    let report = scan(name);
+    rule(&report, "ARB-022")
+        .into_iter()
+        .map(|f| (f.line, format!("{:?}", f.severity), f.title.clone()))
+        .collect()
+}
+
+#[test]
+fn grants_on_purchase_finished_signals_are_flagged() {
+    // An exploiter fires PromptProductPurchaseFinished for a product never bought.
+    assert_eq!(
+        purchase("product_finished.server.luau"),
+        vec![(
+            12,
+            "Critical".to_string(),
+            "Purchase granted from a prompt-finished signal".to_string()
+        )]
+    );
+    // Clearing UI state there is fine.
+    assert!(purchase("product_finished_ui.server.luau").is_empty());
+    // A game pass grant on the purchased flag alone.
+    assert_eq!(
+        purchase("gamepass_finished.server.luau"),
+        vec![(
+            4,
+            "High".to_string(),
+            "Game pass granted without an ownership check".to_string()
+        )]
+    );
+    assert!(purchase("gamepass_checked.server.luau").is_empty());
+}

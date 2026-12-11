@@ -244,7 +244,7 @@ pub fn all_rules() -> Vec<RuleMetadata> {
             name: "ProcessReceipt missing PurchaseId idempotency",
             category: "Economy",
             severity: Severity::Critical,
-            summary: "MarketplaceService.ProcessReceipt grants Developer Product rewards without checking PurchaseId deduplication.",
+            summary: "A ProcessReceipt or BindReceiptHandler callback grants Developer Product rewards without checking PurchaseId deduplication.",
         },
         RuleMetadata {
             id: "ARB-007",
@@ -350,6 +350,13 @@ pub fn all_rules() -> Vec<RuleMetadata> {
             category: "Availability",
             severity: Severity::Medium,
             summary: "A client number sizes string.rep, table.create, buffer.create or a numeric for loop with no upper bound, so one request can exhaust server memory or time.",
+        },
+        RuleMetadata {
+            id: "ARB-022",
+            name: "Purchase granted from a prompt-finished signal",
+            category: "Economy",
+            severity: Severity::Critical,
+            summary: "A PromptProductPurchaseFinished or PromptPurchaseFinished handler grants rewards (Critical; the client can fake these events), or a PromptGamePassPurchaseFinished handler grants without UserOwnsGamePassAsync (High).",
         },
     ]
 }
@@ -1407,6 +1414,7 @@ fn analyze_script(
                         StructRule::InstanceDistance => "ARB-004/instance",
                         StructRule::DataStorePcall => "ARB-015",
                         StructRule::ClientOutcome => "ARB-019",
+                        StructRule::PromptPurchaseGrant | StructRule::GamePassGrant => continue,
                     };
                     let mut finding = structural_rule_finding(
                         key,
@@ -1440,6 +1448,21 @@ fn analyze_script(
                 }
             }
             _ => check_process_receipt(&clean_script, &lines, ast_verified, findings),
+        }
+        // ARB-022: grants in MarketplaceService purchase-finished handlers.
+        for f in structural.iter().flat_map(|s| &s.purchase) {
+            let key = match f.rule {
+                StructRule::GamePassGrant => "ARB-022/gamepass",
+                _ => "ARB-022",
+            };
+            findings.push(structural_rule_finding(
+                key,
+                &clean_script,
+                &lines,
+                f.line,
+                None,
+                true,
+            ));
         }
         check_invoke_client(&clean_script, &lines, ast_verified, findings);
         check_teleport_data(&clean_script, &lines, ast_verified, findings);
@@ -2060,10 +2083,13 @@ fn check_process_receipt(
     findings: &mut Vec<Finding>,
 ) {
     let src = &script.source;
-    let Some(idx) = lines.iter().position(|l| l.contains("ProcessReceipt")) else {
+    let Some(idx) = lines
+        .iter()
+        .position(|l| l.contains("ProcessReceipt") || l.contains(":BindReceiptHandler("))
+    else {
         return;
     };
-    if !src.contains("PurchaseId") {
+    if !src.contains("PurchaseId") && !src.contains("TransferRequestId") {
         findings.push(structural_rule_finding(
             "ARB-006",
             script,
@@ -2460,9 +2486,25 @@ fn structural_rule_finding(
             "ProcessReceipt missing PurchaseId idempotency".into(),
             "Economy",
             Severity::Critical,
-            "MarketplaceService.ProcessReceipt does not record or check receiptInfo.PurchaseId, allowing duplicate Developer Product grants across retries.".into(),
-            "Persist receiptInfo.PurchaseId atomically via UpdateAsync before returning Enum.ProductPurchaseDecision.PurchaseGranted.",
+            "This ProcessReceipt or BindReceiptHandler callback never records or checks the receipt's PurchaseId (TransferRequestId for Robux transfers). Roblox can deliver the same receipt again, even to two servers at once, so the grant repeats.".into(),
+            "Record the PurchaseId in saved data (UpdateAsync or a session-locked profile) and skip receipts already recorded; return PurchaseGranted (or Enum.ReceiptDecision.Processed) only after that save succeeds.",
             vec!["NON_IDEMPOTENT_RECEIPT".into()],
+        ),
+        "ARB-022" => (
+            "Purchase granted from a prompt-finished signal".into(),
+            "Economy",
+            Severity::Critical,
+            "This PromptProductPurchaseFinished or PromptPurchaseFinished handler grants items, currency or access. Roblox documents that the event firing does not mean the purchase succeeded, and exploiters fire it for items they never bought.".into(),
+            "Grant developer products only in ProcessReceipt or BindReceiptHandler, keyed on the receipt's PurchaseId. For assets, check ownership on the server (PlayerOwnsAssetAsync) before unlocking. Use these events only for UI.",
+            vec!["CLIENT_FAKEABLE_PURCHASE".into()],
+        ),
+        "ARB-022/gamepass" => (
+            "Game pass granted without an ownership check".into(),
+            "Economy",
+            Severity::High,
+            "This PromptGamePassPurchaseFinished handler grants the pass's benefits on the event's purchased flag without calling UserOwnsGamePassAsync, so a faked or repeated event can unlock the pass or repeat its one-time rewards.".into(),
+            "Call MarketplaceService:UserOwnsGamePassAsync(player.UserId, passId) in a pcall in the handler and grant only when it returns true, and make the grant idempotent (set a flag) so a repeated event changes nothing.",
+            vec!["UNVERIFIED_GAMEPASS".into()],
         ),
         "ARB-015" => (
             format!("Unguarded DataStore:{method} without pcall"),

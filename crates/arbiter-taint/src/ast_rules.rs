@@ -18,8 +18,12 @@
 //!   activation distance the server checks. ClickDetector clicks, prompt hold events,
 //!   DragDetector events and `Touched` get no server check, so one of those that
 //!   grants value or performs a pickup needs its own distance check.
-//! - **ARB-006.** The `ProcessReceipt` callback (or a function it calls) never reads
-//!   `PurchaseId`.
+//! - **ARB-006.** A `ProcessReceipt` or `BindReceiptHandler` callback (or a function it
+//!   calls) never reads `PurchaseId` (or, for Robux transfers, `TransferRequestId`).
+//! - **ARB-022.** A `PromptProductPurchaseFinished` / `PromptPurchaseFinished` handler
+//!   that grants anything (the client can fake those events), or a
+//!   `PromptGamePassPurchaseFinished` handler that grants without calling
+//!   `UserOwnsGamePassAsync`.
 //! - **ARB-015.** Each `SetAsync` / `UpdateAsync` / `IncrementAsync` / `RemoveAsync` on a
 //!   DataStore that is not inside `pcall` / `xpcall`.
 //!
@@ -58,6 +62,11 @@ pub(crate) enum StructRule {
     /// ARB-004, instance variant: a click, prompt-hold, drag or touch handler that
     /// grants value with no distance check.
     InstanceDistance,
+    /// ARB-022: a grant inside `PromptProductPurchaseFinished` / `PromptPurchaseFinished`.
+    PromptPurchaseGrant,
+    /// ARB-022, game pass variant: a grant inside `PromptGamePassPurchaseFinished` with
+    /// no `UserOwnsGamePassAsync` check.
+    GamePassGrant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +98,9 @@ pub(crate) struct StructAnalysis {
     pub handlers_complete: bool,
     pub findings: Vec<StructFinding>,
     pub receipt: Receipt,
+    /// ARB-022 findings. They come from MarketplaceService signal handlers, not from
+    /// remote handlers, so they do not depend on `handlers_complete`.
+    pub purchase: Vec<StructFinding>,
 }
 
 /// Parses `src` (the script at `script_path`) and evaluates the structural rules.
@@ -179,10 +191,9 @@ fn analyze_ast(
                 resolved = false;
                 break;
             }
-            let reads_id = w
-                .events
-                .iter()
-                .any(|e| matches!(&e.kind, Kind::Index(k) if k == "PurchaseId"));
+            let reads_id = w.events.iter().any(|e| {
+                matches!(&e.kind, Kind::Index(k) if k == "PurchaseId" || k == "TransferRequestId")
+            });
             if !reads_id {
                 missing.push(*line);
             }
@@ -194,11 +205,71 @@ fn analyze_ast(
         }
     };
 
+    let purchase = purchase_findings(&view, &facts);
+
     StructAnalysis {
         handlers_complete,
         findings,
         receipt,
+        purchase,
     }
+}
+
+/// ARB-022 over each MarketplaceService purchase-signal handler in the script.
+fn purchase_findings(view: &IndexView<'_>, facts: &ScriptFacts<'_>) -> Vec<StructFinding> {
+    let mut out = Vec::new();
+    for (line, signal, cb) in &facts.purchase_handlers {
+        let body = match cb {
+            Callback::Body(b) => Some(*b),
+            Callback::Named(n) => view.functions.get(n).copied(),
+            Callback::Unknown => None,
+        };
+        let Some(body) = body else { continue };
+        let mut w = Walker::new(view);
+        w.body(body);
+        if w.exhausted() || !grants(&w.events) {
+            continue;
+        }
+        let rule = match signal {
+            PurchaseSignal::Fakeable => StructRule::PromptPurchaseGrant,
+            PurchaseSignal::GamePass => {
+                let owns = w.events.iter().any(|e| {
+                    matches!(&e.kind, Kind::Call { name, .. } if last_segment(name) == "UserOwnsGamePassAsync")
+                });
+                if owns {
+                    continue;
+                }
+                StructRule::GamePassGrant
+            }
+        };
+        out.push(StructFinding {
+            rule,
+            line: *line,
+            method: None,
+            target: None,
+        });
+    }
+    out
+}
+
+/// Whether a purchase-signal handler hands something out on its own path: an
+/// economy call, a currency write, an attribute, a cloned item, an unlock helper, or
+/// setting a shared value to something truthy (`hasPass[player] = true`).
+fn grants(events: &[Event]) -> bool {
+    events
+        .iter()
+        .filter(|e| !e.deferred)
+        .any(|e| match &e.kind {
+            Kind::Call { name, .. } => {
+                let last = last_segment(name);
+                is_economy_call(last)
+                    || matches!(last, "SetAttribute" | "Clone")
+                    || words(last).first().is_some_and(|w| w == "unlock")
+            }
+            Kind::CurrencyUpdate => true,
+            Kind::Assign { truthy, .. } => *truthy,
+            _ => false,
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -425,6 +496,36 @@ enum Callback<'a> {
     Unknown,
 }
 
+impl<'a> Callback<'a> {
+    fn of(e: &'a Expression) -> Self {
+        match strip(e) {
+            Expression::Function(f) => Callback::Body(f.body()),
+            other => match path_text(other) {
+                Some(n) => Callback::Named(n),
+                None => Callback::Unknown,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PurchaseSignal {
+    /// `PromptProductPurchaseFinished`, `PromptPurchaseFinished`: firing proves nothing.
+    Fakeable,
+    /// `PromptGamePassPurchaseFinished`: grants need an ownership check.
+    GamePass,
+}
+
+fn purchase_signal(name: &str) -> Option<PurchaseSignal> {
+    match name {
+        "PromptProductPurchaseFinished" | "PromptPurchaseFinished" => {
+            Some(PurchaseSignal::Fakeable)
+        }
+        "PromptGamePassPurchaseFinished" => Some(PurchaseSignal::GamePass),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 struct ScriptFacts<'a> {
     /// Names bound to `GetDataStore` / `GetOrderedDataStore` / `GetGlobalDataStore`.
@@ -432,7 +533,10 @@ struct ScriptFacts<'a> {
     /// Names bound to MemoryStore structures, which share method names with DataStores.
     memorystores: HashSet<String>,
     uses_datastore_service: bool,
+    /// `ProcessReceipt` assignments and declarations and `BindReceiptHandler` calls.
     receipts: Vec<(usize, Callback<'a>)>,
+    /// `MarketplaceService.Prompt...PurchaseFinished:Connect(handler)` registrations.
+    purchase_handlers: Vec<(usize, PurchaseSignal, Callback<'a>)>,
 }
 
 const DATASTORE_GETTERS: [&str; 3] = ["GetDataStore", "GetOrderedDataStore", "GetGlobalDataStore"];
@@ -507,14 +611,7 @@ impl<'a> ScriptFacts<'a> {
                         .is_some_and(|p| last_segment(p) == "ProcessReceipt")
                         || var_ends_with(v, "ProcessReceipt")
                     {
-                        let cb = match strip(e) {
-                            Expression::Function(f) => Callback::Body(f.body()),
-                            other => match path_text(other) {
-                                Some(n) => Callback::Named(n),
-                                None => Callback::Unknown,
-                            },
-                        };
-                        self.receipts.push((line, cb));
+                        self.receipts.push((line, Callback::of(e)));
                     }
                 }
                 for e in a.expressions() {
@@ -534,7 +631,7 @@ impl<'a> ScriptFacts<'a> {
                 self.block(fd.body().block());
             }
             Stmt::LocalFunction(lf) => self.block(lf.body().block()),
-            Stmt::FunctionCall(call) => self.suffixes(call.suffixes()),
+            Stmt::FunctionCall(call) => self.call(call, line),
             Stmt::Do(d) => self.block(d.block()),
             Stmt::If(i) => {
                 self.block(i.block());
@@ -551,6 +648,44 @@ impl<'a> ScriptFacts<'a> {
             Stmt::GenericFor(f) => self.block(f.block()),
             _ => {}
         }
+    }
+
+    /// Records receipt handlers bound with `:BindReceiptHandler(type, handler, filter?)`
+    /// and handlers connected to purchase-finished signals, then looks inside the
+    /// call's arguments.
+    fn call(&mut self, call: &'a full_moon::ast::FunctionCall, line: usize) {
+        let suffixes: Vec<&'a Suffix> = call.suffixes().collect();
+        for (i, s) in suffixes.iter().enumerate() {
+            let Suffix::Call(Call::MethodCall(m)) = s else {
+                continue;
+            };
+            let method = ident(m.name());
+            let args = args_of(m.args());
+            if method == "BindReceiptHandler" {
+                // The receipt type is an `Enum.ReceiptType` value; the handler is the
+                // first argument that is a function or a name.
+                let cb = args
+                    .iter()
+                    .map(|a| Callback::of(a))
+                    .find(|cb| match cb {
+                        Callback::Body(_) => true,
+                        Callback::Named(n) => !n.starts_with("Enum."),
+                        Callback::Unknown => false,
+                    })
+                    .unwrap_or(Callback::Unknown);
+                self.receipts.push((line, cb));
+            } else if matches!(method.as_str(), "Connect" | "Once" | "ConnectParallel") {
+                let signal = i
+                    .checked_sub(1)
+                    .and_then(|j| index_key(suffixes[j]))
+                    .and_then(|k| purchase_signal(&k));
+                if let (Some(signal), Some(first)) = (signal, args.first()) {
+                    self.purchase_handlers
+                        .push((line, signal, Callback::of(first)));
+                }
+            }
+        }
+        self.suffixes(suffixes.into_iter());
     }
 
     fn suffixes(&mut self, suffixes: impl Iterator<Item = &'a Suffix>) {
@@ -574,7 +709,7 @@ impl<'a> ScriptFacts<'a> {
                 if let Prefix::Expression(inner) = call.prefix() {
                     self.expr(inner);
                 }
-                self.suffixes(call.suffixes());
+                self.call(call, line_of(e));
             }
             Expression::Parentheses { expression, .. }
             | Expression::TypeAssertion { expression, .. }
