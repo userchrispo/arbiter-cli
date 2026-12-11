@@ -10,7 +10,7 @@ use arbiter_taint::{all_rules, scan_project, scan_project_with_diff, to_sarif_js
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 #[derive(Parser)]
@@ -155,6 +155,88 @@ enum Commands {
     },
 }
 
+/// Loads a project graph, reporting failures on stderr.
+fn load_graph(path: &Path) -> Option<ProjectGraph> {
+    match ProjectGraph::load(path) {
+        Ok(g) => Some(g),
+        Err(e) => {
+            eprintln!("error: {e}");
+            None
+        }
+    }
+}
+
+/// Files changed since `base_ref` (committed, staged, unstaged and untracked) under the
+/// directory that contains `path`, as absolute paths.
+fn git_changed_files(path: &Path, base_ref: &str) -> Result<Vec<String>, String> {
+    if base_ref.starts_with('-') {
+        return Err("base ref must not start with '-'".into());
+    }
+    let dir = if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
+    let run = |args: &[&str]| -> Result<Vec<String>, String> {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .map_err(|e| format!("could not run git: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "`git {}` failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|rel| dir.join(rel).to_string_lossy().into_owned())
+            .collect())
+    };
+    let mut files = run(&["diff", "--name-only", "--relative", base_ref, "--"])?;
+    files.extend(run(&["ls-files", "--others", "--exclude-standard"])?);
+    Ok(files)
+}
+
+/// Resolves `--diff` into the changed-file filter passed to the scanner.
+///
+/// Place files (`.rbxl`/`.rbxlx`/...) are a single unit on disk: when the file changed,
+/// every finding in it is in scope (`None`); otherwise none are (`Some(vec![])`).
+fn diff_scope(path: &Path, base_ref: &str) -> Result<Option<Vec<String>>, String> {
+    let changed = git_changed_files(path, base_ref)?;
+    let is_source_file = path.is_dir()
+        || matches!(
+            path.extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("lua" | "luau")
+        );
+    eprintln!(
+        "--diff {base_ref}: {} changed file(s) in scope",
+        changed.len()
+    );
+    if is_source_file {
+        return Ok(Some(changed));
+    }
+    let target = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let place_changed = changed
+        .iter()
+        .any(|c| std::fs::canonicalize(c).is_ok_and(|c| c == target));
+    Ok(if place_changed {
+        None
+    } else {
+        Some(Vec::new())
+    })
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
@@ -165,32 +247,19 @@ fn main() -> ExitCode {
             diff,
             fail_on_critical,
         } => {
-            let graph = match ProjectGraph::load(&path) {
-                Ok(g) => g,
-                Err(e) => {
-                    eprintln!("error: {}", e);
-                    return ExitCode::from(2);
-                }
+            let Some(graph) = load_graph(&path) else {
+                return ExitCode::from(2);
             };
-            let changed_files = diff.as_deref().map(|base_ref| {
-                let dir = if path.is_dir() {
-                    path.as_path()
-                } else {
-                    path.parent().unwrap_or(std::path::Path::new("."))
-                };
-                let out = Command::new("git")
-                    .args(["diff", "--name-only", base_ref])
-                    .current_dir(dir)
-                    .output();
-                match out {
-                    Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-                        .lines()
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>(),
-                    _ => Vec::new(),
-                }
-            });
+            let changed_files = match diff.as_deref() {
+                Some(base_ref) => match diff_scope(&path, base_ref) {
+                    Ok(scope) => scope,
+                    Err(e) => {
+                        eprintln!("error: --diff {base_ref}: {e}");
+                        return ExitCode::from(2);
+                    }
+                },
+                None => None,
+            };
 
             let report = scan_project_with_diff(&graph, diff, changed_files.as_deref());
             match format {
@@ -226,6 +295,14 @@ fn main() -> ExitCode {
                                 f.line
                             );
                             println!("  {}", f.title);
+                            // Surface why an inline waiver did not apply (expired / malformed).
+                            if let Some(pos) = f
+                                .message
+                                .find(" [EXPIRED WAIVER")
+                                .or_else(|| f.message.find(" [INVALID WAIVER"))
+                            {
+                                println!("  note: {}", f.message[pos..].trim());
+                            }
                             println!("  code: {}", f.code_excerpt);
                             println!("  fix:  {}", f.remediation);
                         }
@@ -254,12 +331,8 @@ fn main() -> ExitCode {
         }
 
         Commands::Ledger { path, json, strict } => {
-            let graph = match ProjectGraph::load(&path) {
-                Ok(g) => g,
-                Err(e) => {
-                    eprintln!("error: {}", e);
-                    return ExitCode::from(2);
-                }
+            let Some(graph) = load_graph(&path) else {
+                return ExitCode::from(2);
             };
             let report = scan_project(&graph);
             let ledger = &report.coverage_ledger;
@@ -293,12 +366,8 @@ fn main() -> ExitCode {
         }
 
         Commands::Patch { path, apply, json } => {
-            let graph = match ProjectGraph::load(&path) {
-                Ok(g) => g,
-                Err(e) => {
-                    eprintln!("error: {}", e);
-                    return ExitCode::from(2);
-                }
+            let Some(graph) = load_graph(&path) else {
+                return ExitCode::from(2);
             };
             let report = scan_project(&graph);
 
@@ -358,12 +427,8 @@ fn main() -> ExitCode {
         }
 
         Commands::Fuzz { path, mode, out } => {
-            let graph = match ProjectGraph::load(&path) {
-                Ok(g) => g,
-                Err(e) => {
-                    eprintln!("error: {}", e);
-                    return ExitCode::from(2);
-                }
+            let Some(graph) = load_graph(&path) else {
+                return ExitCode::from(2);
             };
             let report = scan_project(&graph);
             let fuzz_mode = match mode {
@@ -390,12 +455,8 @@ fn main() -> ExitCode {
         }
 
         Commands::Analyze { path, mode } => {
-            let graph = match ProjectGraph::load(&path) {
-                Ok(g) => g,
-                Err(e) => {
-                    eprintln!("error: {}", e);
-                    return ExitCode::from(2);
-                }
+            let Some(graph) = load_graph(&path) else {
+                return ExitCode::from(2);
             };
             let report = scan_project(&graph);
             let patches = generate_patches(&graph, &report);
@@ -441,12 +502,8 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
 
-            let graph = match ProjectGraph::load(&path) {
-                Ok(g) => g,
-                Err(e) => {
-                    eprintln!("error: {}", e);
-                    return ExitCode::from(2);
-                }
+            let Some(graph) = load_graph(&path) else {
+                return ExitCode::from(2);
             };
             let scan_report = scan_project(&graph);
 
