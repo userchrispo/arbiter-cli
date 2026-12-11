@@ -8,14 +8,14 @@ Pre-release Roblox security scanner, active Studio / Open Cloud fuzzer harness g
 | :--- | :--- | :--- |
 | `arbiter-dom` | `crates/arbiter-dom` | Parses binary `.rbxl`/`.rbxm` (`rbx_binary 3.0.1`), XML `.rbxlx`/`.rbxmx` (`rbx_xml 3.0.1`), Rojo directories, and `.luau` scripts into `ProjectGraph`; reads `arbiter.toml` |
 | `arbiter-adapters` | `crates/arbiter-adapters` | Discovers Raw `RemoteEvent`/`RemoteFunction`, ProximityPrompt/ClickDetector/DragDetector, Blink `.blink` and Zap `.zap` IDL, ByteNet, Knit, Flamework, and TeleportData surfaces |
-| `arbiter-taint` | `crates/arbiter-taint` | `TaintMask` bitflag engine covering 18 Roblox security rules (`ARB-001`–`ARB-018`), Coverage Ledger, inline waivers, SARIF 2.1.0 output, and a stack-safe `full_moon` parse guard |
+| `arbiter-taint` | `crates/arbiter-taint` | 18 Roblox security rules (`ARB-001`–`ARB-018`), an AST taint engine for the input-validation rules, Coverage Ledger, inline waivers, SARIF 2.1.0 output, and a stack-safe `full_moon` parse guard |
 | `arbiter-patcher` | `crates/arbiter-patcher` | Lossless Luau patch generator (line endings preserved byte-for-byte) with `full_moon` AST verification, unified diffs, and atomic, stale-checked writes |
 | `arbiter-fuzzer` | `crates/arbiter-fuzzer` | Studio / Open Cloud Luau fuzzer harnesses and the red-team engine (Phase-1 explorer, Phase-2 attack harness, 2-client collusion harness, CI regression export) |
 | `arbiter-mcp` | `crates/arbiter-mcp` | JSON-RPC 2.0 stdio MCP server for Cursor, Claude Code, and Devin |
 | `arbiter-cli` | `crates/arbiter-cli` | Unified `arbiter` CLI binary |
 | Studio Plugin | `studio-plugin/ArbiterPlugin.server.luau` | Auditable Roblox Studio plugin: loopback-only (`127.0.0.1:49122`) patch bridge with `ChangeHistoryService` undo, trace recorder, and red-team harness installer |
 
-The plugin talks to a local desktop workbench over loopback; that app is not part of this repository.
+The plugin talks to a local desktop workbench over loopback; that app is not part of this repository. The wire protocol is specified in [`studio-plugin/PROTOCOL.md`](studio-plugin/PROTOCOL.md).
 
 ## Quick Start
 
@@ -45,7 +45,7 @@ cargo build --release --bin arbiter
 | Command | Purpose |
 | :--- | :--- |
 | `scan <path>` | Scan for exploits and backdoors. `--format human\|json\|sarif`, `--diff <base-ref>`, `--fail-on-critical` |
-| `ledger <path>` | Coverage Ledger of every client-triggerable surface. `--json`, `--strict` |
+| `ledger <path>` | Coverage Ledger of every client-triggerable surface. `--json`, `--strict`, `--require-handlers` |
 | `patch <path>` | Preview merged patches; `--apply` writes them to disk; `--json` |
 | `fuzz <path>` | Emit a fuzzer harness. `--mode studio\|open-cloud`, `--out <file>` |
 | `analyze <path>` | Single-pass scan + patches + fuzzer as one JSON document |
@@ -54,7 +54,32 @@ cargo build --release --bin arbiter
 | `mcp` | Run the MCP server over stdio |
 | `init-demo [out]` | Write a demo vulnerable `.rbxl` |
 
-Exit codes: `0` success, `1` policy failure (`--fail-on-critical`, `ledger --strict`, `redteam --fail-on-verified`), `2` usage, I/O, or git error.
+Exit codes: `0` success, `1` policy failure (`--fail-on-critical`, `ledger --strict`, `ledger --require-handlers`, `redteam --fail-on-verified`), `2` usage, I/O, or git error.
+
+## How the input-validation rules work
+
+ARB-001 (economy NaN/type), ARB-002 (UTF-8 to DataStore), ARB-011 (buffer reads) and ARB-012 (non-finite transforms) are computed by an AST taint engine (`crates/arbiter-taint/src/ast_taint.rs`). For every handler (`OnServerEvent`/`OnServerInvoke`, Knit `.Client` methods, ByteNet `listen`, Zap `SetCallback`, prompts and detectors, including callbacks passed by name) it follows each client parameter through locals, arithmetic, field reads, constructors and calls to functions in the same script, and records which guards hold on the path to each sink:
+
+- Guards are scoped to the handler. A check in one handler does not cover another.
+- Branch polarity and IEEE comparisons are respected. `if qty <= 0 then return end` bounds `qty` below but lets NaN through (`NaN <= 0` is false). `if qty > 0 then ... end` does not let NaN through.
+- Local validators (`if not isValidQty(qty) then return end`) and configured `sanitizers` count for the values they are called with.
+- Values looked up on the server with a client key (`Catalog[itemId]`) are not treated as client data.
+- Findings point at a statement inside the handler, and `target_param` names the exact value (`qty`, `data.qty`).
+
+When a script does not parse, a handler's callback cannot be resolved, or a handler is too expensive to analyze, that script falls back to the line heuristics. Those findings have `ast_verified: false`.
+
+## Coverage Ledger
+
+`arbiter ledger` lists every client-triggerable surface with a status:
+
+| Status | Meaning |
+| :--- | :--- |
+| `Vulnerable` | An unwaived finding lies inside this surface's handler code |
+| `Waived` | Every finding inside the handler is waived |
+| `VerifiedSafe` | A handler was found and analyzed, and nothing was reported inside it |
+| `NoHandlerFound` | The remote, prompt, IDL event or packet definition exists, but no server handler for it was found in the scanned sources, so nothing about it was verified |
+
+Findings are attributed to the handler whose lines contain them, not to every surface in the same file. Packet and IDL definitions and place instances take the status of the handler with the same name. `unattributed_findings` counts findings in handler scripts that sit outside every handler (module-level code, for example). `all_resolved` requires zero vulnerable surfaces and zero unattributed findings. `--strict` fails when `all_resolved` is false, and `--require-handlers` fails on any `NoHandlerFound` surface.
 
 ## CI usage
 
@@ -84,12 +109,21 @@ A waiver applies to the finding on its own line or the line directly below it. `
 Placed next to the scanned file or at the root of the scanned directory:
 
 ```toml
-# Calls that fully validate client input; ARB-001/ARB-002 are suppressed in files that use them
+# Calls that fully validate client input. The AST engine treats the values passed to
+# (and returned from) these as sanitized; the heuristic fallback suppresses
+# ARB-001/ARB-002 in any file that calls them.
 sanitizers = [
     "Validate.number",
     "Guard.string",
 ]
 conservation = ["Coins", "Gems"]
+
+# Upper bound for generated ARB-001 guards (`qty > 500`). Without it, the guard
+# rejects non-numbers, NaN, infinities, non-positive and fractional values, but sets
+# no game-specific cap.
+max_quantity = 500
+# Length limit for generated ARB-002 guards (`#name > 50`). Default: 100.
+max_string_length = 50
 ```
 
 ## MCP tools
