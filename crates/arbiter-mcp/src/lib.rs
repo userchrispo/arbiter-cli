@@ -4,7 +4,7 @@ use arbiter_fuzzer::redteam::{
     generate_redteam_report_with_options, RedTeamGoal, RedTeamMode, StudioVerificationBatch,
     TraceSession,
 };
-use arbiter_fuzzer::{generate_fuzz_harness_with_mode, FuzzMode};
+use arbiter_fuzzer::{generate_fuzz_harness_for_project, FuzzMode};
 use arbiter_patcher::{apply_all_patches, generate_patches};
 use arbiter_taint::{all_rules, scan_project, to_sarif_json};
 use serde_json::{json, Value};
@@ -374,7 +374,7 @@ fn call_tool(name: &str, args: &Value) -> Value {
             match ProjectGraph::load(&path) {
                 Ok(graph) => {
                     let report = scan_project(&graph);
-                    let plan = generate_fuzz_harness_with_mode(&report, mode);
+                    let plan = generate_fuzz_harness_for_project(&graph, &report, mode);
                     let text = serde_json::to_string_pretty(&plan).unwrap_or_default();
                     json!({ "content": [{ "type": "text", "text": text }] })
                 }
