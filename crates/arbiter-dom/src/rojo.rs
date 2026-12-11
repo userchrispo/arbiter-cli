@@ -10,7 +10,7 @@
 //! beside `src/` are not scanned. Data files Rojo turns into StringValues, localization
 //! tables or JSON/TOML ModuleScripts are skipped: they hold no Luau to analyze.
 
-use crate::DomError;
+use crate::{Cache, DomError};
 use rbx_dom_weak::types::{Enum, Ref, Variant};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 use serde_json::Value;
@@ -54,7 +54,8 @@ pub(crate) struct RojoBuild {
     pub warnings: Vec<String>,
 }
 
-struct Builder {
+struct Builder<'c> {
+    cache: Option<&'c Cache>,
     dom: WeakDom,
     disk_paths: HashMap<Ref, PathBuf>,
     warnings: Vec<String>,
@@ -71,7 +72,7 @@ struct Scope<'a> {
     ignore: &'a [String],
 }
 
-pub(crate) fn build(project_file: &Path) -> Result<RojoBuild, DomError> {
+pub(crate) fn build(project_file: &Path, cache: Option<&Cache>) -> Result<RojoBuild, DomError> {
     let project = read_project(project_file)?;
     let project_name = project
         .get("name")
@@ -79,6 +80,7 @@ pub(crate) fn build(project_file: &Path) -> Result<RojoBuild, DomError> {
         .unwrap_or("Project")
         .to_string();
     let mut b = Builder {
+        cache,
         dom: WeakDom::new(InstanceBuilder::new("DataModel")),
         disk_paths: HashMap::new(),
         warnings: Vec::new(),
@@ -130,7 +132,7 @@ fn ignore_globs(project: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-impl Builder {
+impl Builder<'_> {
     fn warn(&mut self, msg: String) {
         if self.warnings.len() < 50 {
             self.warnings.push(msg);
@@ -469,6 +471,7 @@ impl Builder {
             .clamp(1, 8)
             .min(pending.len());
         let next = std::sync::atomic::AtomicUsize::new(0);
+        let cache = self.cache;
         let mut loaded: Vec<Option<WeakDom>> = Vec::new();
         loaded.resize_with(pending.len(), || None);
         let results = std::sync::Mutex::new(&mut loaded);
@@ -479,7 +482,7 @@ impl Builder {
                     let Some((_, path)) = pending.get(i) else {
                         break;
                     };
-                    let dom = crate::load_model_dom(path).ok().map(|(d, _)| d);
+                    let dom = crate::load_model_dom(path, cache).ok().map(|(d, _)| d);
                     if let Ok(mut r) = results.lock() {
                         r[i] = dom;
                     }
@@ -838,12 +841,34 @@ mod tests {
         sample_project(&root);
         let folder = ProjectGraph::load(&root).unwrap();
         // The same tree saved as a place file, as `rojo build` would write it.
-        let b = super::build(&root.join("default.project.json")).unwrap();
+        let b = super::build(&root.join("default.project.json"), None).unwrap();
         let place = root.join("Built.rbxl");
         let f = fs::File::create(&place).unwrap();
         rbx_binary::to_writer(f, &b.dom, b.dom.root().children()).unwrap();
         let placed = ProjectGraph::load(&place).unwrap();
         assert_eq!(summary(&placed), summary(&folder));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cached_loads_match_fresh_loads() {
+        let root = temp_dir("cache");
+        sample_project(&root);
+        let cache = Cache::new(root.join(".cache"));
+        let fresh = ProjectGraph::load(&root).unwrap();
+        let first = ProjectGraph::load_cached(&root, Some(&cache)).unwrap();
+        let second = ProjectGraph::load_cached(&root, Some(&cache)).unwrap();
+        assert_eq!(summary(&first), summary(&fresh));
+        assert_eq!(summary(&second), summary(&fresh));
+        let entries: Vec<_> = fs::read_dir(root.join(".cache"))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(entries.len(), 1, "one entry for the one model file");
+        // A damaged entry is ignored, not trusted.
+        fs::write(entries[0].path(), b"not json").unwrap();
+        let third = ProjectGraph::load_cached(&root, Some(&cache)).unwrap();
+        assert_eq!(summary(&third), summary(&fresh));
         let _ = fs::remove_dir_all(&root);
     }
 

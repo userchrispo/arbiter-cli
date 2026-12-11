@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use walkdir::WalkDir;
 
+pub mod cache;
 mod rojo;
+
+pub use cache::Cache;
 
 #[derive(Debug, Error)]
 pub enum DomError {
@@ -179,12 +182,19 @@ fn parse_simple_toml(raw: &str) -> ArbiterConfig {
 }
 
 impl ProjectGraph {
+    /// Loads a place file, Rojo project, folder or single script without a cache.
     pub fn load(path: &Path) -> Result<Self, DomError> {
+        Self::load_cached(path, None)
+    }
+
+    /// Like [`ProjectGraph::load`], reusing the scripts and remotes extracted from a
+    /// place or model file when `cache` already holds them for the file's exact bytes.
+    pub fn load_cached(path: &Path, cache: Option<&Cache>) -> Result<Self, DomError> {
         if !path.exists() {
             return Err(DomError::NotFound(path.to_path_buf()));
         }
         if path.is_dir() {
-            return load_directory(path);
+            return load_directory(path, cache);
         }
         let is_project_file = path
             .file_name()
@@ -195,7 +205,7 @@ impl ProjectGraph {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
-            return load_rojo_project(root, path);
+            return load_rojo_project(root, path, cache);
         }
         let ext = path
             .extension()
@@ -205,15 +215,15 @@ impl ProjectGraph {
         match ext.as_str() {
             // Studio happily saves either format under either name, so trust
             // the file's own header over its extension.
-            "rbxl" | "rbxm" | "rbxlx" | "rbxmx" => load_place(path),
+            "rbxl" | "rbxm" | "rbxlx" | "rbxmx" => load_place(path, cache),
             "luau" | "lua" => load_single_script(path),
             _ => Err(DomError::Unsupported(path.to_path_buf())),
         }
     }
 }
 
-fn load_place(path: &Path) -> Result<ProjectGraph, DomError> {
-    let (dom, binary) = load_model_dom(path)?;
+fn load_place(path: &Path, cache: Option<&Cache>) -> Result<ProjectGraph, DomError> {
+    let (dom, binary) = load_model_dom(path, cache)?;
     let default_name = if binary { "place.rbxl" } else { "place.rbxlx" };
     let mut graph = extract_dom_graph(
         path.file_name()
@@ -246,8 +256,8 @@ const SURFACE_CLASSES: &[&str] = &[
 
 /// The part of a DOM that [`extract_dom_graph`] reads: scripts, client-triggerable
 /// instances, Workspace, and the ancestors of all three (names and classes only).
-/// Place and model files are reduced to this form as they load, which keeps memory low
-/// on large maps.
+/// Place and model files are cached in this form, and loaded through it either way so
+/// cached and fresh loads give the same graph.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PrunedNode {
     class: String,
@@ -316,24 +326,44 @@ fn unprune(node: &PrunedNode) -> InstanceBuilder {
     b.with_children(node.children.iter().map(unprune))
 }
 
-/// Reads a place or model file into a pruned DOM (see [`PrunedNode`]). Returns whether
-/// the file is binary.
-pub(crate) fn load_model_dom(path: &Path) -> Result<(WeakDom, bool), DomError> {
+/// Reads a place or model file into a pruned DOM (see [`PrunedNode`]), from `cache`
+/// when it holds an entry for these exact bytes. Returns whether the file is binary.
+pub(crate) fn load_model_dom(
+    path: &Path,
+    cache: Option<&Cache>,
+) -> Result<(WeakDom, bool), DomError> {
     let bytes = fs::read(path)?;
     let binary = bytes.starts_with(b"<roblox!");
-    let full = if binary {
-        rbx_binary::from_reader(bytes.as_slice()).map_err(|e| DomError::Binary(e.to_string()))?
-    } else {
-        rbx_xml::from_reader_default(bytes.as_slice()).map_err(|e| DomError::Xml(e.to_string()))?
+    let key = cache.and_then(|_| cache::key(&[b"pruned-dom-v1", &bytes]));
+    let cached = cache
+        .zip(key.as_deref())
+        .and_then(|(c, k)| c.get("dom", k))
+        .and_then(|raw| serde_json::from_slice::<Vec<PrunedNode>>(&raw).ok());
+    let tops = match cached {
+        Some(tops) => tops,
+        None => {
+            let full = if binary {
+                rbx_binary::from_reader(bytes.as_slice())
+                    .map_err(|e| DomError::Binary(e.to_string()))?
+            } else {
+                rbx_xml::from_reader_default(bytes.as_slice())
+                    .map_err(|e| DomError::Xml(e.to_string()))?
+            };
+            drop(bytes);
+            let tops: Vec<PrunedNode> = full
+                .root()
+                .children()
+                .iter()
+                .filter_map(|&c| prune(&full, c))
+                .collect();
+            if let (Some(c), Some(k)) = (cache, key.as_deref()) {
+                if let Ok(raw) = serde_json::to_vec(&tops) {
+                    c.put("dom", k, &raw);
+                }
+            }
+            tops
+        }
     };
-    drop(bytes);
-    let tops: Vec<PrunedNode> = full
-        .root()
-        .children()
-        .iter()
-        .filter_map(|&c| prune(&full, c))
-        .collect();
-    drop(full);
     let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
     let root = dom.root_ref();
     for top in &tops {
@@ -535,18 +565,22 @@ fn load_single_script(path: &Path) -> Result<ProjectGraph, DomError> {
     })
 }
 
-fn load_directory(root: &Path) -> Result<ProjectGraph, DomError> {
+fn load_directory(root: &Path, cache: Option<&Cache>) -> Result<ProjectGraph, DomError> {
     let project_file = root.join("default.project.json");
     if project_file.is_file() {
-        return load_rojo_project(root, &project_file);
+        return load_rojo_project(root, &project_file, cache);
     }
     walk_directory(root, true)
 }
 
 /// Loads the scripts a Rojo project maps, at the instance paths Rojo gives them, plus
 /// every `.blink` / `.zap` IDL file under `root` (those are compiled, not synced).
-fn load_rojo_project(root: &Path, project_file: &Path) -> Result<ProjectGraph, DomError> {
-    let build = rojo::build(project_file)?;
+fn load_rojo_project(
+    root: &Path,
+    project_file: &Path,
+    cache: Option<&Cache>,
+) -> Result<ProjectGraph, DomError> {
+    let build = rojo::build(project_file, cache)?;
     for warning in &build.warnings {
         eprintln!("[arbiter-dom] warning: {warning}");
     }

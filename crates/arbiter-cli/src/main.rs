@@ -1,4 +1,4 @@
-use arbiter_dom::{write_demo_vulnerable_rbxl, ProjectGraph};
+use arbiter_dom::{cache, write_demo_vulnerable_rbxl, Cache, ProjectGraph};
 use arbiter_fuzzer::redteam::{
     apply_verification_results, export_ci_regressions, generate_redteam_report_with_options,
     render_redteam_markdown, sample_trace_session, RedTeamGoal, RedTeamMode,
@@ -6,7 +6,10 @@ use arbiter_fuzzer::redteam::{
 };
 use arbiter_fuzzer::{generate_fuzz_harness_with_mode, FuzzMode};
 use arbiter_patcher::{apply_all_patches, generate_merged_patches, generate_patches};
-use arbiter_taint::{all_rules, scan_project, scan_project_with_diff, to_sarif_json, Confidence};
+use arbiter_taint::{
+    all_rules, scan_project, scan_project_with_diff, to_sarif_json, today_utc_iso, Confidence,
+    ScanReport,
+};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 use std::fs;
@@ -172,15 +175,43 @@ enum Commands {
     },
 }
 
-/// Loads a project graph, reporting failures on stderr.
+/// Loads a project graph, reporting failures on stderr. Scripts extracted from place
+/// and model files come from the on-disk cache when it has them for the same bytes.
 fn load_graph(path: &Path) -> Option<ProjectGraph> {
-    match ProjectGraph::load(path) {
+    match ProjectGraph::load_cached(path, Cache::from_env().as_ref()) {
         Ok(g) => Some(g),
         Err(e) => {
             eprintln!("error: {e}");
             None
         }
     }
+}
+
+/// `scan_project`, reused across commands: `scan`, `ledger`, `patch`, `fuzz` and
+/// `analyze` on unchanged sources share one analysis. The key covers the whole graph
+/// (every script's source, path and context, remotes, IDL files, `arbiter.toml`), the
+/// date (waivers expire) and the Arbiter build.
+fn scan_cached(graph: &ProjectGraph) -> ScanReport {
+    let cache = Cache::from_env();
+    let key = cache.as_ref().and_then(|_| {
+        let graph_json = serde_json::to_vec(graph).ok()?;
+        cache::key(&[b"scan-report-v1", &graph_json, today_utc_iso().as_bytes()])
+    });
+    if let (Some(c), Some(k)) = (&cache, &key) {
+        if let Some(report) = c
+            .get("scan", k)
+            .and_then(|raw| serde_json::from_slice::<ScanReport>(&raw).ok())
+        {
+            return report;
+        }
+    }
+    let report = scan_project(graph);
+    if let (Some(c), Some(k)) = (&cache, &key) {
+        if let Ok(raw) = serde_json::to_vec(&report) {
+            c.put("scan", k, &raw);
+        }
+    }
+    report
 }
 
 /// Files changed since `base_ref` (committed, staged, unstaged and untracked) under the
@@ -278,7 +309,11 @@ fn main() -> ExitCode {
                 None => None,
             };
 
-            let report = scan_project_with_diff(&graph, diff, changed_files.as_deref());
+            let report = if diff.is_none() {
+                scan_cached(&graph)
+            } else {
+                scan_project_with_diff(&graph, diff, changed_files.as_deref())
+            };
             match format {
                 OutputFormat::Json => {
                     println!("{}", serde_json::to_string_pretty(&report).unwrap());
@@ -357,7 +392,7 @@ fn main() -> ExitCode {
             let Some(graph) = load_graph(&path) else {
                 return ExitCode::from(2);
             };
-            let report = scan_project(&graph);
+            let report = scan_cached(&graph);
             let ledger = &report.coverage_ledger;
             if json {
                 println!("{}", serde_json::to_string_pretty(ledger).unwrap());
@@ -404,7 +439,7 @@ fn main() -> ExitCode {
             let Some(graph) = load_graph(&path) else {
                 return ExitCode::from(2);
             };
-            let report = scan_project(&graph);
+            let report = scan_cached(&graph);
 
             if apply {
                 match apply_all_patches(&graph, &report) {
@@ -464,7 +499,7 @@ fn main() -> ExitCode {
             let Some(graph) = load_graph(&path) else {
                 return ExitCode::from(2);
             };
-            let report = scan_project(&graph);
+            let report = scan_cached(&graph);
             let fuzz_mode = match mode {
                 CliFuzzMode::Studio => FuzzMode::StudioClient,
                 CliFuzzMode::OpenCloud => FuzzMode::OpenCloudServer,
@@ -492,7 +527,7 @@ fn main() -> ExitCode {
             let Some(graph) = load_graph(&path) else {
                 return ExitCode::from(2);
             };
-            let report = scan_project(&graph);
+            let report = scan_cached(&graph);
             let patches = generate_patches(&graph, &report);
             let fuzz_mode = match mode {
                 CliFuzzMode::Studio => FuzzMode::StudioClient,
@@ -539,7 +574,7 @@ fn main() -> ExitCode {
             let Some(graph) = load_graph(&path) else {
                 return ExitCode::from(2);
             };
-            let scan_report = scan_project(&graph);
+            let scan_report = scan_cached(&graph);
 
             let trace_session = match trace {
                 Some(ref tpath) => match fs::read_to_string(tpath) {

@@ -6,7 +6,7 @@ Pre-release Roblox security scanner, active Studio / Open Cloud fuzzer harness g
 
 | Component | Path | Responsibility |
 | :--- | :--- | :--- |
-| `arbiter-dom` | `crates/arbiter-dom` | Parses binary `.rbxl`/`.rbxm` (`rbx_binary 3.0.1`), XML `.rbxlx`/`.rbxmx` (`rbx_xml 3.0.1`), Rojo projects (built from `default.project.json` as Rojo would), folders and `.luau` scripts into `ProjectGraph`; reads `arbiter.toml` |
+| `arbiter-dom` | `crates/arbiter-dom` | Parses binary `.rbxl`/`.rbxm` (`rbx_binary 3.0.1`), XML `.rbxlx`/`.rbxmx` (`rbx_xml 3.0.1`), Rojo projects (built from `default.project.json` as Rojo would), folders and `.luau` scripts into `ProjectGraph`; reads `arbiter.toml`; on-disk load and scan cache |
 | `arbiter-adapters` | `crates/arbiter-adapters` | Discovers Raw `RemoteEvent`/`RemoteFunction`, ProximityPrompt/ClickDetector/DragDetector, Blink `.blink` and Zap `.zap` IDL, ByteNet, Knit, Flamework, and TeleportData surfaces |
 | `arbiter-taint` | `crates/arbiter-taint` | 18 Roblox security rules (`ARB-001`–`ARB-018`), an AST taint engine for the input-validation rules, Coverage Ledger, inline waivers, SARIF 2.1.0 output, and a stack-safe `full_moon` parse guard |
 | `arbiter-patcher` | `crates/arbiter-patcher` | Lossless Luau patch generator (line endings preserved byte-for-byte) with `full_moon` AST verification, unified diffs, and atomic, stale-checked writes |
@@ -62,6 +62,12 @@ cargo build --release --bin arbiter
 - **Single scripts**.
 
 In place files and Rojo projects alike, a ModuleScript under a LocalScript, under a Script whose `RunContext` is `Client`, or anywhere in `StarterPlayer.StarterPlayerScripts` is client code: it is not searched for server surfaces, so a client-side `ProximityPrompt.Triggered` listener is not reported as an attack surface. A folder scan and a scan of the place built from the same project see the same scripts.
+
+### Cache
+
+Repeated commands on the same input reuse earlier work. The scripts and remotes extracted from each place or model file are cached by a hash of the file's bytes, and the scan report by a hash of the whole loaded project plus the date (waivers expire), so `scan`, `ledger`, `patch`, `fuzz` and `analyze` on an unchanged project analyze it once. Every key also includes a hash of the `arbiter` executable, so a new build never reads an old entry. On a 48 MB, 68k-instance place, the first command takes about 3 s and the next ones about 0.05 s. In a Rojo project, editing a script leaves the model files' entries valid, so only the analysis reruns (about 0.8 s on the same game). Map models in a Rojo project are decoded in parallel.
+
+The cache lives in `ARBITER_CACHE_DIR`, else `$XDG_CACHE_HOME/arbiter` or `~/.cache/arbiter` (`%LOCALAPPDATA%\arbiter` on Windows), holds at most 256 entries, and is off with `ARBITER_NO_CACHE=1`. `scan --diff` always reruns the analysis. The library's `ProjectGraph::load` never caches; `ProjectGraph::load_cached` does.
 
 Exit codes: `0` success, `1` policy failure (`--fail-on-critical`, `ledger --strict`, `ledger --require-handlers`, `redteam --fail-on-verified`), `2` usage, I/O, or git error.
 
