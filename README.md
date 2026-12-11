@@ -17,6 +17,20 @@ Pre-release Roblox security scanner, active Studio / Open Cloud fuzzer harness g
 
 The plugin talks to a local desktop workbench over loopback; that app is not part of this repository. The wire protocol is specified in [`studio-plugin/PROTOCOL.md`](studio-plugin/PROTOCOL.md).
 
+The plugin is type-checked in strict mode with the stock [`luau-analyze`](https://github.com/luau-lang/luau/releases) (both type solvers) in CI. It has no Roblox definitions, so `studio-plugin/typecheck/roblox-shim.luau` declares the Roblox APIs the plugin uses:
+
+```bash
+studio-plugin/typecheck/check.sh path/to/luau-analyze
+```
+
+CI also checks it against Roblox's own API definitions with [`luau-lsp`](https://github.com/JohnnyMorganz/luau-lsp) (pinned release and definitions file, both checksummed), failing on any warning such as a deprecated API:
+
+```bash
+studio-plugin/typecheck/check-roblox.sh path/to/luau-lsp path/to/globalTypes.PluginSecurity.d.luau
+```
+
+`studio-plugin/tests/run.sh path/to/luau` loads the plugin into a small mock of Studio (`studio-plugin/tests/mock-studio.luau`) and checks the patch bridge, acks and harness nonces against `PROTOCOL.md`. The mock is not Roblox: run the plugin in Studio before relying on behaviour the tests don't model.
+
 ## Quick Start
 
 ```bash

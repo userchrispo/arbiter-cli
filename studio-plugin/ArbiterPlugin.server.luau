@@ -18,6 +18,17 @@ local LOOPBACK_BASE = "http://127.0.0.1:49122"
 local POLL_INTERVAL_SEC = 1.5
 local MAX_TRACE_EVENTS = 250
 
+-- Headers for a loopback request. Typed explicitly because Roblox's HTTP options
+-- take `{ [string]: string | Secret }`, which an inline table literal of strings
+-- does not match.
+local function loopbackHeaders(sessionToken: string, withJsonBody: boolean): { [string]: string | Secret }
+	local headers: { [string]: string | Secret } = { Authorization = "Bearer " .. sessionToken }
+	if withJsonBody then
+		headers["Content-Type"] = "application/json"
+	end
+	return headers
+end
+
 local toolbar = plugin:CreateToolbar("Arbiter")
 local scanBtn = toolbar:CreateButton(
 	"Arbiter",
@@ -34,7 +45,7 @@ local widgetInfo = DockWidgetPluginGuiInfo.new(
 	280,
 	320
 )
-local widget = plugin:CreateDockWidgetPluginGui("ArbiterWorkbench", widgetInfo)
+local widget = plugin:CreateDockWidgetPluginGuiAsync("ArbiterWorkbench", widgetInfo)
 widget.Title = "Arbiter Local Workbench"
 
 local statusLabel = Instance.new("TextLabel")
@@ -81,8 +92,45 @@ traceBtn.TextSize = 13
 traceBtn.Text = "Record Phase-1 Playtest Trace"
 traceBtn.Parent = widget
 
+local HARNESS_NONCE_SETTING = "ArbiterHarnessNonces"
+-- Plugin versions before per-install nonces stored one shared nonce here.
+local LEGACY_NONCE_SETTING = "ArbiterRedTeamNonce"
+local HARNESS_SLOTS = { "redteam", "explorer", "collusion" }
+
+-- One nonce per harness slot, replaced on every install of that slot. Stored in
+-- plugin settings so the plugin copies that Studio starts for Play Solo or a
+-- Local Server read the nonces of the harnesses installed in edit mode.
+local function loadHarnessNonces(): { [string]: string }
+	local nonces: { [string]: string } = {}
+	local stored = plugin:GetSetting(HARNESS_NONCE_SETTING)
+	if type(stored) == "table" then
+		for slot, nonce in pairs(stored) do
+			if type(slot) == "string" and type(nonce) == "string" and nonce ~= "" then
+				nonces[slot] = nonce
+			end
+		end
+	end
+	return nonces
+end
+
+local function loadLegacyNonce(): string?
+	local legacy = plugin:GetSetting(LEGACY_NONCE_SETTING)
+	if type(legacy) == "string" and legacy ~= "" then
+		return legacy
+	end
+	return nil
+end
+
 local activeToken: string = tokenBox.Text
-local activeRedTeamNonce: string = tostring(plugin:GetSetting("ArbiterRedTeamNonce") or "")
+local harnessNonces = loadHarnessNonces()
+-- Harnesses installed by an older plugin all carry this one nonce. It is accepted
+-- until every slot has been reinstalled with a fresh nonce.
+local legacyNonce = loadLegacyNonce()
+-- Each harness prints its result line once per run. Forwarding only the first
+-- line per nonce stops another script that saw that line from replaying it with
+-- made-up results.
+local forwardedNonces: { [string]: boolean } = {}
+local linkState = "unknown"
 local polling = false
 local recordingTrace = false
 local traceStartClock = 0
@@ -179,6 +227,10 @@ local function pushTraceEvent(kind: string, targetPath: string, remoteName: stri
 	end)
 end
 
+local function trackConnection(conn: RBXScriptConnection)
+	table.insert(traceConns, conn)
+end
+
 local function clearTraceConns()
 	for _, c in ipairs(traceConns) do
 		c:Disconnect()
@@ -197,35 +249,26 @@ local function startTraceRecording()
 	statusLabel.Text = " [REC] Recording Phase-1 Playtest trace..."
 
 	-- Hook ProximityPrompts
-	table.insert(
-		traceConns,
-		ProximityPromptService.PromptTriggered:Connect(function(prompt: ProximityPrompt, _player: Player)
-			pushTraceEvent("proximity_prompt", prompt:GetFullName(), prompt.Name, { prompt.ActionText })
-		end)
-	)
+	trackConnection(ProximityPromptService.PromptTriggered:Connect(function(prompt: ProximityPrompt, _player: Player)
+		pushTraceEvent("proximity_prompt", prompt:GetFullName(), prompt.Name, { prompt.ActionText })
+	end))
 
 	-- Hook server-side RemoteEvents & ClickDetectors during Studio Play Solo
 	if RunService:IsServer() then
 		for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
 			if desc:IsA("RemoteEvent") then
-				table.insert(
-					traceConns,
-					desc.OnServerEvent:Connect(function(_player: Player, ...: any)
-						pushTraceEvent("remote_event", desc:GetFullName(), desc.Name, { ... })
-					end)
-				)
+				trackConnection(desc.OnServerEvent:Connect(function(_player: Player, ...: any)
+					pushTraceEvent("remote_event", desc:GetFullName(), desc.Name, { ... })
+				end))
 			end
 		end
 	end
 
 	for _, desc in ipairs(workspace:GetDescendants()) do
 		if desc:IsA("ClickDetector") then
-			table.insert(
-				traceConns,
-				desc.MouseClick:Connect(function(_player: Player)
-					pushTraceEvent("click_detector", desc:GetFullName(), desc.Name, {})
-				end)
-			)
+			trackConnection(desc.MouseClick:Connect(function(_player: Player)
+				pushTraceEvent("click_detector", desc:GetFullName(), desc.Name, {})
+			end))
 		end
 	end
 end
@@ -257,18 +300,25 @@ local function stopAndUploadTrace()
 		return HttpService:RequestAsync({
 			Url = LOOPBACK_BASE .. "/api/studio/trace",
 			Method = "POST",
-			Headers = {
-				["Content-Type"] = "application/json",
-				["Authorization"] = "Bearer " .. activeToken,
-			},
+			Headers = loopbackHeaders(activeToken, true),
 			Body = HttpService:JSONEncode(payload),
 		})
 	end)
 	if ok and resp.Success then
 		statusLabel.Text = " [OK] Uploaded " .. tostring(#traceEvents) .. " trace events to Arbiter!"
+	elseif ok and resp.StatusCode == 401 then
+		statusLabel.Text = " [AUTH] Trace not uploaded: invalid session token. Paste token & click Pair, then record again."
+	elseif ok then
+		statusLabel.Text = " [ERR] Arbiter rejected the trace (HTTP " .. tostring(resp.StatusCode) .. ")"
 	else
 		statusLabel.Text = " [ERR] Failed to upload trace to 127.0.0.1:49122"
 	end
+end
+
+-- Rojo and single-file scans report the file's path on disk (for example
+-- `src/server/Shop.server.luau`), which is not a place in the DataModel.
+local function looksLikeFilePath(robloxPath: string): boolean
+	return string.find(robloxPath, "%.luau?$") ~= nil
 end
 
 --- Applies a full_moon-verified patch inside Studio wrapped in ChangeHistoryService
@@ -279,6 +329,12 @@ end
 local function applyVerifiedPatch(robloxPath: string, patchedSource: string, expectedSource: string?): (boolean, string)
 	local candidates = findScriptsByPath(robloxPath)
 	if #candidates == 0 then
+		if looksLikeFilePath(robloxPath) then
+			return false,
+				"Not a DataModel path: "
+					.. robloxPath
+					.. " is a file from a Rojo or file scan. Apply it on disk with `arbiter patch --apply` and let Rojo sync it."
+		end
 		return false, "Script not found in DataModel: " .. robloxPath
 	end
 
@@ -302,8 +358,15 @@ local function applyVerifiedPatch(robloxPath: string, patchedSource: string, exp
 	end
 	local targetScript = target :: LuaSourceContainer
 
-	local stale = false
+	-- Without a recording the edit could not be undone with Ctrl+Z, so refuse
+	-- rather than apply it. TryBeginRecording returns nil while another plugin's
+	-- recording is open or a playtest is running.
 	local recording = ChangeHistoryService:TryBeginRecording("ArbiterPatch", "Arbiter lossless security patch")
+	if not recording then
+		return false, "Studio is busy with another undoable change; patch not applied to " .. robloxPath .. " (retry)"
+	end
+
+	local stale = false
 	local ok, err = pcall(function()
 		ScriptEditorService:UpdateSourceAsync(targetScript, function(oldSource: string): string?
 			-- Re-check inside the update so an edit racing this command is never clobbered.
@@ -316,12 +379,10 @@ local function applyVerifiedPatch(robloxPath: string, patchedSource: string, exp
 	end)
 	local applied = ok and not stale
 
-	if recording then
-		ChangeHistoryService:FinishRecording(
-			recording,
-			if applied then Enum.FinishRecordingOperation.Commit else Enum.FinishRecordingOperation.Cancel
-		)
-	end
+	ChangeHistoryService:FinishRecording(
+		recording,
+		if applied then Enum.FinishRecordingOperation.Commit else Enum.FinishRecordingOperation.Cancel
+	)
 
 	if applied then
 		if expected then
@@ -337,28 +398,100 @@ local function applyVerifiedPatch(robloxPath: string, patchedSource: string, exp
 	return false, tostring(err)
 end
 
-local function installHarnessScript(
-	parentInst: Instance,
+type HarnessSpec = {
+	slot: string,
+	tag: string,
 	scriptName: string,
 	className: string,
-	harnessSource: string,
-	label: string
-): (boolean, string)
-	local nonce = if activeRedTeamNonce ~= "" then activeRedTeamNonce else HttpService:GenerateGUID(false)
-	local authenticatedSource = string.gsub(harnessSource, "__ARBITER_NONCE__", nonce)
-	local recording = ChangeHistoryService:TryBeginRecording("ArbiterRedTeam", label)
+	label: string,
+	parent: () -> Instance?,
+	parentName: string,
+}
+
+local function starterPlayerScripts(): Instance?
+	return StarterPlayer:FindFirstChild("StarterPlayerScripts")
+end
+
+local HARNESSES: { [string]: HarnessSpec } = {
+	run_redteam_harness = {
+		slot = "redteam",
+		tag = "REDTEAM",
+		scriptName = "ArbiterRedTeamHarness",
+		className = "LocalScript",
+		label = "Install Arbiter Red-Team harness",
+		parent = starterPlayerScripts,
+		parentName = "StarterPlayerScripts",
+	},
+	run_explorer_harness = {
+		slot = "explorer",
+		tag = "EXPLORE",
+		scriptName = "ArbiterExplorerHarness",
+		className = "LocalScript",
+		label = "Install Arbiter Autonomous Explorer",
+		parent = starterPlayerScripts,
+		parentName = "StarterPlayerScripts",
+	},
+	run_collusion_harness = {
+		slot = "collusion",
+		tag = "COLLUSION",
+		scriptName = "ArbiterCollusionHarness",
+		className = "Script",
+		label = "Install Arbiter 2-Client Collusion harness",
+		parent = function(): Instance?
+			return ServerScriptService
+		end,
+		parentName = "ServerScriptService",
+	},
+}
+
+local function rememberHarnessNonce(slot: string, nonce: string)
+	harnessNonces[slot] = nonce
+	-- Once every slot has been reinstalled, no harness can still carry the old
+	-- shared nonce, so stop accepting it.
+	if legacyNonce then
+		local allFresh = true
+		for _, s in ipairs(HARNESS_SLOTS) do
+			if not harnessNonces[s] then
+				allFresh = false
+			end
+		end
+		if allFresh then
+			legacyNonce = nil
+			plugin:SetSetting(LEGACY_NONCE_SETTING, nil)
+		end
+	end
+	local stored: { [string]: string } = {}
+	for _, s in ipairs(HARNESS_SLOTS) do
+		local n = harnessNonces[s]
+		if n then
+			stored[s] = n
+		end
+	end
+	plugin:SetSetting(HARNESS_NONCE_SETTING, stored)
+end
+
+local function installHarness(spec: HarnessSpec, harnessSource: string): (boolean, string)
+	local parentInst = spec.parent()
+	if not parentInst then
+		return false, spec.parentName .. " not found"
+	end
+	-- A fresh nonce on every install: a harness left in an older copy of the
+	-- place cannot post results for this one.
+	local nonce = HttpService:GenerateGUID(false)
+	local authenticatedSource, markers = string.gsub(harnessSource, "__ARBITER_NONCE__", nonce)
+	local recording = ChangeHistoryService:TryBeginRecording("ArbiterRedTeam", spec.label)
 	local ok, err = pcall(function()
-		local existing = parentInst:FindFirstChild(scriptName)
+		local existing = parentInst:FindFirstChild(spec.scriptName)
 		local scriptInst: LuaSourceContainer
-		if existing and existing:IsA(className) then
+		if existing and existing:IsA(spec.className) then
 			scriptInst = existing :: LuaSourceContainer
 		else
-			local created = Instance.new(className) :: LuaSourceContainer
-			created.Name = scriptName
+			local created = Instance.new(spec.className) :: LuaSourceContainer
+			created.Name = spec.scriptName
 			created.Parent = parentInst
 			scriptInst = created
 		end
-		ScriptEditorService:UpdateSourceAsync(scriptInst, function(_old: string)
+		ScriptEditorService:UpdateSourceAsync(scriptInst, function(_old: string): string?
 			return authenticatedSource
 		end)
 	end)
@@ -368,32 +501,15 @@ local function installHarnessScript(
 			if ok then Enum.FinishRecordingOperation.Commit else Enum.FinishRecordingOperation.Cancel
 		)
 	end
-	if ok then
-		activeRedTeamNonce = nonce
-		plugin:SetSetting("ArbiterRedTeamNonce", nonce)
-		return true, "Installed " .. parentInst.Name .. "/" .. scriptName
+	if not ok then
+		return false, tostring(err)
 	end
-	return false, tostring(err)
-end
-
-local function installRedTeamHarness(harnessSource: string): (boolean, string)
-	local sps = StarterPlayer:FindFirstChild("StarterPlayerScripts")
-	if not sps then
-		return false, "StarterPlayerScripts not found"
+	rememberHarnessNonce(spec.slot, nonce)
+	local msg = "Installed " .. spec.parentName .. "/" .. spec.scriptName
+	if markers == 0 then
+		msg ..= " (no __ARBITER_NONCE__ marker in the harness, so its results will not reach Arbiter)"
 	end
-	return installHarnessScript(sps, "ArbiterRedTeamHarness", "LocalScript", harnessSource, "Install Arbiter Red-Team harness")
-end
-
-local function installExplorerHarness(harnessSource: string): (boolean, string)
-	local sps = StarterPlayer:FindFirstChild("StarterPlayerScripts")
-	if not sps then
-		return false, "StarterPlayerScripts not found"
-	end
-	return installHarnessScript(sps, "ArbiterExplorerHarness", "LocalScript", harnessSource, "Install Arbiter Autonomous Explorer")
-end
-
-local function installCollusionHarness(harnessSource: string): (boolean, string)
-	return installHarnessScript(ServerScriptService, "ArbiterCollusionHarness", "Script", harnessSource, "Install Arbiter 2-Client Collusion harness")
+	return true, msg
 end
 
 local function ackCommand(sessionToken: string, cmdId: any, applied: boolean, msg: string, verified: boolean?)
@@ -401,10 +517,7 @@ local function ackCommand(sessionToken: string, cmdId: any, applied: boolean, ms
 		HttpService:RequestAsync({
 			Url = LOOPBACK_BASE .. "/api/studio/ack",
 			Method = "POST",
-			Headers = {
-				["Content-Type"] = "application/json",
-				["Authorization"] = "Bearer " .. sessionToken,
-			},
+			Headers = loopbackHeaders(sessionToken, true),
 			Body = HttpService:JSONEncode({
 				id = cmdId,
 				applied = applied,
@@ -415,6 +528,49 @@ local function ackCommand(sessionToken: string, cmdId: any, applied: boolean, ms
 	end)
 end
 
+-- A known action whose fields are missing or have the wrong type is refused with
+-- an ack, so the host is not left waiting for one.
+local function rejectCommand(sessionToken: string, cmd: { [string]: any }, msg: string, verified: boolean?)
+	statusLabel.Text = " [ERR] " .. msg
+	ackCommand(sessionToken, cmd.id, false, msg, verified)
+end
+
+local function handleCommand(sessionToken: string, cmd: { [string]: any })
+	local action = cmd.action
+	if action == "apply_patch" then
+		if type(cmd.roblox_path) ~= "string" or type(cmd.patched_source) ~= "string" then
+			rejectCommand(sessionToken, cmd, "Malformed apply_patch: roblox_path and patched_source must be strings", false)
+			return
+		end
+		-- JSON null decodes to nil, which is the documented "unverified" case. Any
+		-- other non-string value is a broken host, not an old one.
+		local original = cmd.original_source
+		if original ~= nil and type(original) ~= "string" then
+			rejectCommand(sessionToken, cmd, "Malformed apply_patch: original_source must be a string", false)
+			return
+		end
+		local expectedSource: string? = if type(original) == "string" then original else nil
+		local applied, msg = applyVerifiedPatch(cmd.roblox_path, cmd.patched_source, expectedSource)
+		local verified = applied and expectedSource ~= nil
+		statusLabel.Text = (if not applied then " [ERR] " elseif verified then " [OK] " else " [OK, UNVERIFIED] ")
+			.. msg
+		ackCommand(sessionToken, cmd.id, applied, msg, verified)
+		return
+	end
+
+	local spec = if type(action) == "string" then HARNESSES[action] else nil
+	if spec then
+		if type(cmd.harness_luau) ~= "string" then
+			rejectCommand(sessionToken, cmd, "Malformed " .. action .. ": harness_luau must be a string")
+			return
+		end
+		local applied, msg = installHarness(spec, cmd.harness_luau)
+		statusLabel.Text = (if applied then " [" .. spec.tag .. "] " else " [ERR] ") .. msg
+		ackCommand(sessionToken, cmd.id, applied, msg)
+	end
+	-- Unknown actions are ignored without an ack (see PROTOCOL.md).
+end
+
 local function pollOnce(sessionToken: string)
 	if not RunService:IsEdit() or sessionToken == "" then
 		return
@@ -423,48 +579,35 @@ local function pollOnce(sessionToken: string)
 		return HttpService:RequestAsync({
 			Url = LOOPBACK_BASE .. "/api/studio/next-command",
 			Method = "GET",
-			Headers = {
-				["Authorization"] = "Bearer " .. sessionToken,
-			},
+			Headers = loopbackHeaders(sessionToken, false),
 		})
 	end)
 	if not ok then
+		linkState = "offline"
 		statusLabel.Text = " [OFFLINE] Start Arbiter app on 127.0.0.1:49122"
 		return
 	end
 	if resp.StatusCode == 401 then
+		linkState = "auth"
 		statusLabel.Text = " [AUTH] Invalid session token — paste token & click Pair"
 		return
 	end
-	if not resp.Success or resp.Body == "" then
+	if linkState ~= "ok" then
+		linkState = "ok"
+		statusLabel.Text = " [CONNECTED] Listening on 127.0.0.1:49122..."
+	end
+	-- Body is nil on some failures, not only an empty string.
+	local body = resp.Body
+	if not resp.Success or body == nil or body == "" then
 		return
 	end
 	local decodedOk, cmd = pcall(function()
-		return HttpService:JSONDecode(resp.Body)
+		return HttpService:JSONDecode(body)
 	end)
 	if not decodedOk or type(cmd) ~= "table" then
 		return
 	end
-	if cmd.action == "apply_patch" and type(cmd.roblox_path) == "string" and type(cmd.patched_source) == "string" then
-		local expectedSource = if type(cmd.original_source) == "string" then cmd.original_source else nil
-		local applied, msg = applyVerifiedPatch(cmd.roblox_path, cmd.patched_source, expectedSource)
-		local verified = applied and expectedSource ~= nil
-		statusLabel.Text = (if not applied then " [ERR] " elseif verified then " [OK] " else " [OK, UNVERIFIED] ")
-			.. msg
-		ackCommand(sessionToken, cmd.id, applied, msg, verified)
-	elseif cmd.action == "run_redteam_harness" and type(cmd.harness_luau) == "string" then
-		local applied, msg = installRedTeamHarness(cmd.harness_luau)
-		statusLabel.Text = (if applied then " [REDTEAM] " else " [ERR] ") .. msg
-		ackCommand(sessionToken, cmd.id, applied, msg)
-	elseif cmd.action == "run_explorer_harness" and type(cmd.harness_luau) == "string" then
-		local applied, msg = installExplorerHarness(cmd.harness_luau)
-		statusLabel.Text = (if applied then " [EXPLORE] " else " [ERR] ") .. msg
-		ackCommand(sessionToken, cmd.id, applied, msg)
-	elseif cmd.action == "run_collusion_harness" and type(cmd.harness_luau) == "string" then
-		local applied, msg = installCollusionHarness(cmd.harness_luau)
-		statusLabel.Text = (if applied then " [COLLUSION] " else " [ERR] ") .. msg
-		ackCommand(sessionToken, cmd.id, applied, msg)
-	end
+	handleCommand(sessionToken, cmd)
 end
 
 -- Each loop owns a generation number. Re-opening the widget while an old loop is
@@ -501,65 +644,95 @@ end)
 saveBtn.MouseButton1Click:Connect(function()
 	activeToken = string.gsub(tokenBox.Text, "^%s*(.-)%s*$", "%1")
 	plugin:SetSetting("ArbiterSessionToken", activeToken)
+	linkState = "unknown"
 	if activeToken == "" then
 		statusLabel.Text = " [WARN] Enter the Arbiter session token from the desktop app."
 	else
-		statusLabel.Text = " [PAIRED] Listening on 127.0.0.1:49122..."
+		statusLabel.Text = " [PAIRED] Connecting to Arbiter on 127.0.0.1:49122..."
 		ensurePollLoop()
 	end
 end)
 
-scanBtn.Click:Connect(function()
-	widget.Enabled = not widget.Enabled
+-- The widget opens from the toolbar button, from its own close button (which
+-- only closes), and by itself when Studio restores the last layout. Follow the
+-- property so polling starts and stops in every case.
+local function onWidgetEnabledChanged()
+	scanBtn:SetActive(widget.Enabled)
 	if widget.Enabled then
 		if activeToken == "" then
 			statusLabel.Text = " Paste your Arbiter session token & click Pair."
 		else
-			statusLabel.Text = " [CONNECTED] Listening on 127.0.0.1:49122..."
+			linkState = "unknown"
+			statusLabel.Text = " Connecting to Arbiter on 127.0.0.1:49122..."
 			ensurePollLoop()
 		end
 	else
 		polling = false
 	end
+end
+
+local widgetConn = widget:GetPropertyChangedSignal("Enabled"):Connect(onWidgetEnabledChanged)
+
+scanBtn.Click:Connect(function()
+	widget.Enabled = not widget.Enabled
 end)
 
-local logConn = LogService.MessageOut:Connect(function(message: string, _msgType: Enum.MessageType)
-	if activeToken == "" or activeRedTeamNonce == "" then
-		return
-	end
-	local resultsPrefix = "[Arbiter RedTeam:" .. activeRedTeamNonce .. "] RESULTS_JSON="
-	local tracePrefix = "[Arbiter RedTeam:" .. activeRedTeamNonce .. "] TRACE_JSON="
-	local endpoint = ""
-	local jsonBody = ""
+if widget.Enabled then
+	onWidgetEnabledChanged()
+end
 
-	local rPos = string.find(message, resultsPrefix, 1, true)
-	if rPos then
-		endpoint = "/api/studio/redteam-result"
-		jsonBody = string.sub(message, rPos + #resultsPrefix)
-	else
-		local tPos = string.find(message, tracePrefix, 1, true)
-		if tPos then
-			endpoint = "/api/studio/trace"
-			jsonBody = string.sub(message, tPos + #tracePrefix)
-		else
-			return
+-- `[Arbiter RedTeam:<nonce>] RESULTS_JSON=<json>` or `... TRACE_JSON=<json>`.
+local HARNESS_LINE = "^%[Arbiter RedTeam:([%w%-]+)%] (%u+)_JSON=()"
+
+local function isActiveNonce(nonce: string): boolean
+	if nonce == legacyNonce then
+		return true
+	end
+	for _, n in pairs(harnessNonces) do
+		if n == nonce then
+			return true
 		end
 	end
+	return false
+end
 
-	pcall(function()
-		HttpService:RequestAsync({
+local logConn = LogService.MessageOut:Connect(function(message: string)
+	if activeToken == "" then
+		return
+	end
+	local nonce, kind, bodyStart = string.match(message, HARNESS_LINE)
+	if not nonce or not kind or not bodyStart or not isActiveNonce(nonce) or forwardedNonces[nonce] then
+		return
+	end
+	local endpoint = if kind == "RESULTS"
+		then "/api/studio/redteam-result"
+		elseif kind == "TRACE" then "/api/studio/trace"
+		else nil
+	if not endpoint then
+		return
+	end
+	-- Claim the nonce before yielding on HTTP so a second line can't slip in.
+	forwardedNonces[nonce] = true
+	local jsonBody = string.sub(message, tonumber(bodyStart) or (#message + 1))
+
+	local ok, resp = pcall(function()
+		return HttpService:RequestAsync({
 			Url = LOOPBACK_BASE .. endpoint,
 			Method = "POST",
-			Headers = {
-				["Content-Type"] = "application/json",
-				["Authorization"] = "Bearer " .. activeToken,
-			},
+			Headers = loopbackHeaders(activeToken, true),
 			Body = jsonBody,
 		})
 	end)
-	statusLabel.Text = if endpoint == "/api/studio/trace"
-		then " [EXPLORE] Uploaded autonomous Phase-1 trace to Arbiter!"
-		else " [REDTEAM] Posted verified Studio results to Arbiter!"
+	if ok and resp.Success then
+		statusLabel.Text = if kind == "TRACE"
+			then " [EXPLORE] Uploaded autonomous Phase-1 trace to Arbiter!"
+			else " [REDTEAM] Posted verified Studio results to Arbiter!"
+	else
+		-- Not delivered: let the harness's next run (or this line, if printed again) through.
+		forwardedNonces[nonce] = nil
+		local detail = if ok then "HTTP " .. tostring(resp.StatusCode) else "Arbiter app not reachable"
+		statusLabel.Text = " [ERR] Harness results not delivered (" .. detail .. ")"
+	end
 end)
 
 plugin.Unloading:Connect(function()
@@ -567,4 +740,5 @@ plugin.Unloading:Connect(function()
 	recordingTrace = false
 	clearTraceConns()
 	logConn:Disconnect()
+	widgetConn:Disconnect()
 end)
