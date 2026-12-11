@@ -1660,7 +1660,14 @@ fn check_economy_nan(
         mask.remove(TaintMask::MAY_BE_FRACTIONAL);
     }
 
-    if mask.contains(TaintMask::MAY_BE_NAN) || mask.contains(TaintMask::UNTRUSTED_TYPE) {
+    // Same requirement as the AST engine: a type check and a NaN check are not
+    // enough when a negative or infinite amount still reaches the currency.
+    if mask.intersects(
+        TaintMask::MAY_BE_NAN
+            | TaintMask::UNTRUSTED_TYPE
+            | TaintMask::MAY_BE_NEGATIVE
+            | TaintMask::MAY_BE_INF,
+    ) {
         // Point to the naive guard line ONLY within the enclosing handler, else the sink line
         let handler_start = find_enclosing_handler_start(lines, idx);
         let report_idx = lines[handler_start..=idx]

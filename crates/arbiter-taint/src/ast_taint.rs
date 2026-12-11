@@ -1454,6 +1454,11 @@ struct Flow {
     /// derived this way that is proven non-NaN (and bounded) proves the same of the
     /// root: a guard on `cost = price * qty` counts for `qty`.
     relational: bool,
+    /// Reached only through multiplication by values that are not the client's and
+    /// as the left operand of `/` and `//` (and `math.floor`/`ceil`/`round`): the
+    /// value keeps the root's sign when server prices and rates are positive, so a
+    /// lower bound proven on `cost = price * qty` also bounds `qty` from below.
+    scaled: bool,
     guards: G,
 }
 
@@ -1465,6 +1470,7 @@ fn join(into: &mut Roots, from: Roots) {
             .and_modify(|e| {
                 e.transparent |= f.transparent;
                 e.relational &= f.relational;
+                e.scaled &= f.scaled;
                 e.guards &= f.guards;
             })
             .or_insert(f);
@@ -1482,6 +1488,7 @@ fn opaque(mut roots: Roots) -> Roots {
     for f in roots.values_mut() {
         f.transparent = false;
         f.relational = false;
+        f.scaled = false;
     }
     roots
 }
@@ -1490,6 +1497,7 @@ fn fresh(mut roots: Roots) -> Roots {
     for f in roots.values_mut() {
         f.guards = G::empty();
         f.relational = false;
+        f.scaled = false;
     }
     roots
 }
@@ -1498,6 +1506,15 @@ fn fresh(mut roots: Roots) -> Roots {
 fn non_relational(mut roots: Roots) -> Roots {
     for f in roots.values_mut() {
         f.relational = false;
+        f.scaled = false;
+    }
+    roots
+}
+
+/// The value no longer has its roots' sign (`qty + 100`, `-qty`).
+fn unscaled(mut roots: Roots) -> Roots {
+    for f in roots.values_mut() {
+        f.scaled = false;
     }
     roots
 }
@@ -1550,6 +1567,7 @@ impl State {
                     Flow {
                         transparent: f.transparent,
                         relational: f.relational,
+                        scaled: f.scaled,
                         guards: f.guards | v.guards() | root_now,
                     },
                 );
@@ -1571,6 +1589,7 @@ impl State {
                         Flow {
                             transparent: true,
                             relational: true,
+                            scaled: true,
                             guards: G::empty(),
                         },
                     );
@@ -1633,12 +1652,13 @@ impl State {
             if bits.is_empty() {
                 continue;
             }
+            let lower = v.guards() & G::LOWER;
             for (r, f) in &v.roots {
                 if f.relational && r != p {
                     pending.push(Fact {
                         path: r.clone(),
                         comp: None,
-                        bits,
+                        bits: if f.scaled { bits | lower } else { bits },
                     });
                 }
             }
@@ -1962,6 +1982,7 @@ impl<'a, 's> Analyzer<'a, 's> {
                 Flow {
                     transparent: true,
                     relational: true,
+                    scaled: true,
                     guards: G::empty(),
                 },
             );
@@ -2011,7 +2032,14 @@ impl<'a, 's> Analyzer<'a, 's> {
                     let g = flow.guards;
                     let missing: Vec<&'static str> = match (rule, ev.kind) {
                         (AstRule::Economy, SinkKind::Economy) if hint & NUMERIC != 0 => {
-                            if g.contains(G::TYPE_NUM) && g.contains(G::NAN) {
+                            // A currency sink needs a number that is not NaN, not
+                            // negative and not infinite: `qty = -1e6` refunds through
+                            // `Coins -= 10 * qty`, and `math.huge` passes `qty < 1`.
+                            // An upper bound (a cap, or the server's balance in
+                            // `Coins < cost`) excludes +inf as well as `INF` does.
+                            if g.contains(G::TYPE_NUM | G::NAN | G::LOWER)
+                                && g.intersects(G::INF | G::UPPER)
+                            {
                                 continue;
                             }
                             let mut m = Vec::new();
@@ -2378,11 +2406,20 @@ impl<'a, 's> Analyzer<'a, 's> {
                         // `k / inf` and `k // inf` are finite and `NaN ^ 0` is 1, so a
                         // divisor or an exponent operand is not relational.
                         let (a, b) = match binop {
-                            BinOp::Slash(_) | BinOp::DoubleSlash(_) | BinOp::Percent(_) => {
+                            BinOp::Slash(_) | BinOp::DoubleSlash(_) => {
+                                let a = if b.is_empty() { a } else { unscaled(a) };
                                 (a, non_relational(b))
                             }
+                            BinOp::Percent(_) => (unscaled(a), non_relational(b)),
                             BinOp::Caret(_) => (non_relational(a), non_relational(b)),
-                            _ => (a, b),
+                            BinOp::Star(_) => {
+                                let (sa, sb) = (b.is_empty(), a.is_empty());
+                                (
+                                    if sa { a } else { unscaled(a) },
+                                    if sb { b } else { unscaled(b) },
+                                )
+                            }
+                            _ => (unscaled(a), unscaled(b)),
                         };
                         let mut out = a;
                         join(&mut out, b);
@@ -2422,7 +2459,7 @@ impl<'a, 's> Analyzer<'a, 's> {
                 match unop {
                     UnOp::Minus(_) => {
                         self.hint(&inner, NUMERIC);
-                        inner
+                        unscaled(inner)
                     }
                     UnOp::Hash(_) => Roots::new(),
                     _ => Roots::new(),
@@ -2610,16 +2647,36 @@ impl<'a, 's> Analyzer<'a, 's> {
                     G::LOWER
                 };
                 let constant_arg = vals.iter().any(Roots::is_empty);
+                // Luau keeps the first argument and replaces it only when a later one
+                // compares smaller (larger), and every comparison with NaN is false:
+                // `math.min(nan, 10)` is NaN but `math.min(10, nan)` is 10. A client
+                // value that is never the first argument cannot make the result NaN.
+                let first_is_server = vals.first().is_some_and(Roots::is_empty);
                 let mut out = non_relational(joined(vals));
                 self.hint(&out, NUMERIC);
                 if constant_arg {
                     out = with_guards(out, G::TYPE_NUM | bound);
                 }
+                if first_is_server && args.len() > 1 {
+                    out = with_guards(out, G::NAN);
+                }
                 return out;
+            }
+            "math.random" => {
+                // An integer in [a, b], or an error for an empty or NaN interval, so
+                // the result is never NaN; a client bound sizes it, so its upper bound
+                // is the bound's own.
+                let out = non_relational(joined(vals));
+                self.hint(&out, NUMERIC);
+                let mut bits = G::TYPE_NUM | G::NAN | G::INT;
+                if args.len() == 2 && number_literal(args[0]).is_some_and(|c| c >= 0.0) {
+                    bits |= G::LOWER;
+                }
+                return with_guards(out, bits);
             }
             "math.abs" => {
                 self.hint(&arg0, NUMERIC);
-                return with_guards(arg0, G::TYPE_NUM | G::LOWER);
+                return with_guards(unscaled(arg0), G::TYPE_NUM | G::LOWER);
             }
             "utf8.len" => {
                 self.hint(&arg0, STRING);
@@ -3111,14 +3168,20 @@ fn compare_facts(
         }
     }
 
-    // Polarity-independent shape checks.
+    // `math.floor(x) == x` and `x % 1 == 0` hold (or their `~=` forms fail).
+    let equal_holds = matches!((cmp, positive), (Cmp::Eq, true) | (Cmp::Ne, false));
+    // Shape checks.
     for (a, b) in [(lhs, rhs), (rhs, lhs)] {
         if let Some((f, arg)) = unary_call(a) {
             let Some(s) = subject(arg) else { continue };
             let bits = match f.as_str() {
+                // `math.floor(math.huge) == math.huge`: an integer, not a finite one.
                 "math.floor" | "math.ceil" | "math.round"
                     if subject(b).is_some_and(|t| t.path == s.path) =>
                 {
+                    if !equal_holds {
+                        return;
+                    }
                     G::INT
                 }
                 "#" | "string.len" => G::LEN,
@@ -3140,12 +3203,14 @@ fn compare_facts(
             rhs: r,
         } = strip(a)
         {
-            if number_literal(r) == Some(1.0) && number_literal(b) == Some(0.0) {
+            // `math.huge % 1` and `nan % 1` are NaN, and NaN ~= 0, so the check
+            // excludes NaN and infinity as well as fractions.
+            if number_literal(r) == Some(1.0) && number_literal(b) == Some(0.0) && equal_holds {
                 if let Some(s) = subject(l) {
                     out.push(Fact {
                         path: s.path,
                         comp: None,
-                        bits: G::INT,
+                        bits: G::INT | G::NAN | G::INF,
                     });
                 }
             }
@@ -3386,7 +3451,7 @@ end)
     fn guard_in_another_handler_does_not_protect_this_one() {
         let src = r#"
 A.OnServerEvent:Connect(function(player, amount)
-    if typeof(amount) ~= "number" or amount ~= amount then return end
+    if typeof(amount) ~= "number" or amount ~= amount or amount < 1 or amount > 100 then return end
     profile.Data.Coins += amount
 end)
 B.OnServerEvent:Connect(function(player, amount)
@@ -3699,7 +3764,7 @@ end)
         // `qty <= stock` rules out NaN for `qty` even though `stock` is on the right.
         let src = r#"
 Remote.OnServerEvent:Connect(function(player, qty)
-    if typeof(qty) ~= "number" then return end
+    if typeof(qty) ~= "number" or qty < 1 then return end
     if not (stock >= qty) then return end
     Inventory.Grant(player, qty)
 end)
@@ -3797,7 +3862,7 @@ return Shop
         // same-named function in the handler script is not mistaken for the module's.
         let guarded = r#"local M = {}
 local function charge(player, n)
-    if typeof(n) ~= "number" or n ~= n then return end
+    if typeof(n) ~= "number" or n ~= n or n < 1 or n > 100 then return end
     player.Data.Coins -= n * 10
 end
 M.Process = function(player, n) charge(player, n) end
@@ -3810,7 +3875,7 @@ return M
             with_modules(&handler, &[("ServerStorage/Modules/Shop", guarded)])
         );
         let unguarded = guarded.replace(
-            "    if typeof(n) ~= \"number\" or n ~= n then return end\n",
+            "    if typeof(n) ~= \"number\" or n ~= n or n < 1 or n > 100 then return end\n",
             "",
         );
         assert_eq!(
