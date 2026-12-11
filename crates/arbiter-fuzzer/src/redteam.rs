@@ -502,7 +502,7 @@ pub fn generate_redteam_report_with_options(
                     .collect::<Vec<_>>()
                     .join(", ");
                 let poc = format!(
-                    "local remote = ReplicatedStorage:FindFirstChild(\"{esc_last}\", true)\n\
+                    "local remote = arbiterFindRemote(\"{esc_last}\")\n\
                      if remote then\n\
                          executed = true\n\
                          -- Skip prerequisite `{}` and invoke final step directly\n\
@@ -606,7 +606,7 @@ pub fn generate_redteam_report_with_options(
                 let nan_args = format_mutated_args(&ev.args, num_idx, "0/0");
                 let neg_args = format_mutated_args(&ev.args, num_idx, "-1000000");
                 let poc = format!(
-                    "local remote = ReplicatedStorage:FindFirstChild(\"{esc_remote}\", true)\n\
+                    "local remote = arbiterFindRemote(\"{esc_remote}\")\n\
                      if remote then\n\
                          executed = true\n\
                          pcall(function() remote:{call_method}({nan_args}) end)\n\
@@ -654,7 +654,7 @@ pub fn generate_redteam_report_with_options(
                     .collect::<Vec<_>>()
                     .join(", ");
                 let poc = format!(
-                    "local remote = ReplicatedStorage:FindFirstChild(\"{esc_remote}\", true)\n\
+                    "local remote = arbiterFindRemote(\"{esc_remote}\")\n\
                      if remote then\n\
                          executed = true\n\
                          for _ = 1, 5 do\n\
@@ -699,7 +699,7 @@ pub fn generate_redteam_report_with_options(
                 let linked = find_linked_rules(report, &ev.remote_name, &["ARB-002", "ARB-015"]);
                 let utf8_args = format_mutated_args(&ev.args, str_idx, "\"\\255\\254ArbiterDup\"");
                 let poc = format!(
-                    "local remote = ReplicatedStorage:FindFirstChild(\"{esc_remote}\", true)\n\
+                    "local remote = arbiterFindRemote(\"{esc_remote}\")\n\
                      if remote then\n\
                          executed = true\n\
                          pcall(function() remote:{call_method}({utf8_args}) end)\n\
@@ -734,7 +734,7 @@ pub fn generate_redteam_report_with_options(
                 let confused_args = format_mutated_args(&ev.args, 0, "{ __arbiter = true }");
                 let deep_args = format_mutated_args(&ev.args, 0, "deep");
                 let poc = format!(
-                    "local remote = ReplicatedStorage:FindFirstChild(\"{esc_remote}\", true)\n\
+                    "local remote = arbiterFindRemote(\"{esc_remote}\")\n\
                      if remote then\n\
                          executed = true\n\
                          local deep = {{}}\n\
@@ -798,7 +798,7 @@ pub fn generate_redteam_report_with_options(
             RedTeamGoal::Currency
         };
         let poc = format!(
-            "local remote = ReplicatedStorage:FindFirstChild(\"{esc}\", true)\n\
+            "local remote = arbiterFindRemote(\"{esc}\")\n\
              if remote then\n\
                  executed = true\n\
                  pcall(function() remote:{call_method}(\"ArbiterRedTeam\", -1000000) end)\n\
@@ -910,6 +910,49 @@ pub fn apply_verification_results(report: &mut RedTeamReport, batch: &StudioVeri
     report.summary.truncated_scenarios = prev_truncated;
 }
 
+/// Luau helper that adds economy-looking numeric player attributes (`Cash`, `Gems`,
+/// `FuelPower`) to a leaderstats snapshot, keyed as `@Name`. Many games keep
+/// currency in attributes rather than leaderstats.
+const REDTEAM_ECONOMY_LUAU: &str = r##"local ARBITER_ECONOMY_WORDS = { "cash", "coin", "gem", "money", "gold", "credit", "token", "diamond", "fuel", "currency" }
+local function arbiterAddEconomyAttributes(plr, snap)
+    if not plr then return snap end
+    for name, value in pairs(plr:GetAttributes()) do
+        if type(value) == "number" then
+            local lower = string.lower(name)
+            for _, word in ipairs(ARBITER_ECONOMY_WORDS) do
+                if string.find(lower, word, 1, true) then
+                    snap["@" .. name] = value
+                    break
+                end
+            end
+        end
+    end
+    return snap
+end"##;
+
+/// Luau helper that finds a remote by exact name, then case-insensitively (scanner
+/// surface names often come from variables such as `intent` for `TowNet.Intent`).
+const REDTEAM_FIND_REMOTE_LUAU: &str = r##"local function arbiterFindRemote(name)
+    local rs = game:GetService("ReplicatedStorage")
+    local hit = rs:FindFirstChild(name, true)
+    if hit then return hit end
+    local lower = string.lower(name)
+    for _, inst in ipairs(rs:GetDescendants()) do
+        if (inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction") or inst:IsA("UnreliableRemoteEvent")) and string.lower(inst.Name) == lower then
+            return inst
+        end
+    end
+    return nil
+end"##;
+
+fn redteam_helpers(with_remote_lookup: bool) -> String {
+    if with_remote_lookup {
+        format!("{REDTEAM_ECONOMY_LUAU}\n{REDTEAM_FIND_REMOTE_LUAU}")
+    } else {
+        REDTEAM_ECONOMY_LUAU.to_string()
+    }
+}
+
 fn build_studio_attack_harness(
     target_name: &str,
     session_id: &str,
@@ -918,6 +961,7 @@ fn build_studio_attack_harness(
 ) -> String {
     let safe_target = sanitize_comment(target_name);
     let safe_session = escape_luau(session_id);
+    let econ_helpers = redteam_helpers(true);
     let mut luau = format!(
         "-- Arbiter Red-Team Phase-2 Studio Attack Harness\n\
          -- Target: {safe_target} | Scenarios: {count}\n\
@@ -931,6 +975,7 @@ fn build_studio_attack_harness(
          if not RunService:IsStudio() then\n\
              error(\"[Arbiter RedTeam] Refusing to run outside Roblox Studio sandbox!\")\n\
          end\n\n\
+         {econ_helpers}\n\
          local function snapshotEconomy()\n\
              local snap = {{}}\n\
              local player = Players.LocalPlayer or Players:GetPlayers()[1]\n\
@@ -943,6 +988,7 @@ fn build_studio_attack_harness(
                      end\n\
                  end\n\
              end\n\
+             arbiterAddEconomyAttributes(player, snap)\n\
              return snap\n\
          end\n\n\
          local function detectExploit(technique, beforeSnap, afterSnap, expectedDelta)\n\
@@ -1059,6 +1105,7 @@ fn build_studio_attack_harness(
 pub fn build_autonomous_explorer_harness(target_name: &str, max_duration_sec: u32) -> String {
     let safe_target = sanitize_comment(target_name);
     let dur = max_duration_sec.clamp(5, 180);
+    let econ_helpers = redteam_helpers(false);
     format!(
         "-- Arbiter Red-Team Phase-1 Autonomous Playtest Explorer (Studio Play Solo)\n\
          -- Target: {safe_target} | Max Duration: {dur}s\n\
@@ -1079,6 +1126,7 @@ pub fn build_autonomous_explorer_harness(target_name: &str, max_duration_sec: u3
          local startClock = os.clock()\n\
          local MAX_DURATION = {dur}\n\
          local events = {{}}\n\n\
+         {econ_helpers}\n\
          local function snapshotEconomy()\n\
              local snap = {{}}\n\
              local ls = player:FindFirstChild(\"leaderstats\")\n\
@@ -1089,6 +1137,7 @@ pub fn build_autonomous_explorer_harness(target_name: &str, max_duration_sec: u3
                      end\n\
                  end\n\
              end\n\
+             arbiterAddEconomyAttributes(player, snap)\n\
              return snap\n\
          end\n\n\
          local function walkNear(targetPos)\n\
@@ -1186,6 +1235,7 @@ pub fn build_collusion_attack_harness(
 ) -> String {
     let safe_target = sanitize_comment(target_name);
     let safe_session = escape_luau(session_id);
+    let econ_helpers = redteam_helpers(true);
     let mut luau = format!(
         "-- Arbiter Red-Team Slice 3: 2-Client Local Server Collusion & Mid-Yield Disconnect Harness\n\
          -- Target: {safe_target} | Run inside Roblox Studio Local Server (2 Players)\n\n\
@@ -1197,6 +1247,7 @@ pub fn build_collusion_attack_harness(
          if not RunService:IsStudio() or not RunService:IsServer() then\n\
              error(\"[Arbiter Collusion] Must run server-side inside Roblox Studio Local Server!\")\n\
          end\n\n\
+         {econ_helpers}\n\
          local function snapshotPlayerEconomy(plr)\n\
              local snap = {{}}\n\
              local ls = plr:FindFirstChild(\"leaderstats\")\n\
@@ -1207,6 +1258,7 @@ pub fn build_collusion_attack_harness(
                      end\n\
                  end\n\
              end\n\
+             arbiterAddEconomyAttributes(plr, snap)\n\
              return snap\n\
          end\n\n\
          local function sumCombinedEconomy(players)\n\
@@ -1287,7 +1339,7 @@ pub fn build_collusion_attack_harness(
                      local beforeA = snapshotPlayerEconomy(pA)\n\
                      local beforeB = snapshotPlayerEconomy(pB)\n\
                      local beforePair = sumCombinedEconomy({{ pA, pB }})\n\
-                     local remote = ReplicatedStorage:FindFirstChild(\"{esc_leaf}\", true)\n\
+                     local remote = arbiterFindRemote(\"{esc_leaf}\")\n\
                      local observedChange = false\n\
                      local exploited = false\n\
                      local evidence = \"Collusion monitor observed no state transition (pair with client replay; kept Unproven)\"\n\
@@ -1356,6 +1408,7 @@ pub fn export_ci_regressions(
     out_dir: &std::path::Path,
 ) -> std::io::Result<usize> {
     std::fs::create_dir_all(out_dir)?;
+    let econ_helpers = redteam_helpers(true);
     let selected: Vec<&RedTeamScenario> = {
         let verified: Vec<&RedTeamScenario> = report
             .scenarios
@@ -1388,6 +1441,7 @@ pub fn export_ci_regressions(
              local localPlayer = Players.LocalPlayer\n\
              assert(localPlayer ~= nil, \"[Arbiter CI] LocalPlayer unavailable\")\n\
              localPlayer:WaitForChild(\"leaderstats\", 5)\n\n\
+             {econ_helpers}\n\
              local function snapshotEconomy()\n\
                  local snap = {{}}\n\
                  local ls = localPlayer:FindFirstChild(\"leaderstats\")\n\
@@ -1398,6 +1452,7 @@ pub fn export_ci_regressions(
                          end\n\
                      end\n\
                  end\n\
+                 arbiterAddEconomyAttributes(localPlayer, snap)\n\
                  return snap\n\
              end\n\n\
              local beforeSnap = snapshotEconomy()\n\

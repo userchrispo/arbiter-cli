@@ -4,7 +4,7 @@ use arbiter_fuzzer::redteam::{
     render_redteam_markdown, sample_trace_session, RedTeamGoal, RedTeamMode,
     StudioVerificationBatch, TraceSession,
 };
-use arbiter_fuzzer::{generate_fuzz_harness_with_mode, FuzzMode};
+use arbiter_fuzzer::{generate_fuzz_harness_for_project, FuzzMode};
 use arbiter_patcher::{
     apply_all_patches, generate_merged_patches, generate_patches, generate_review_patches,
     PatchProposal,
@@ -644,7 +644,7 @@ fn main() -> ExitCode {
                 CliFuzzMode::Studio => FuzzMode::StudioClient,
                 CliFuzzMode::OpenCloud => FuzzMode::OpenCloudServer,
             };
-            let plan = generate_fuzz_harness_with_mode(&report, fuzz_mode);
+            let plan = generate_fuzz_harness_for_project(&graph, &report, fuzz_mode);
 
             if let Some(out_path) = out {
                 if let Err(e) = fs::write(&out_path, &plan.harness_luau) {
@@ -673,7 +673,7 @@ fn main() -> ExitCode {
                 CliFuzzMode::Studio => FuzzMode::StudioClient,
                 CliFuzzMode::OpenCloud => FuzzMode::OpenCloudServer,
             };
-            let fuzz = generate_fuzz_harness_with_mode(&report, fuzz_mode);
+            let fuzz = generate_fuzz_harness_for_project(&graph, &report, fuzz_mode);
             let combined = json!({
                 "report": report,
                 "patches": patches,
