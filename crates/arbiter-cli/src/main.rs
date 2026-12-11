@@ -426,8 +426,10 @@ fn main() -> ExitCode {
                         } else {
                             for p in &merged {
                                 println!(
-                                    "=== {} ({}) [AST verified: {}] ===",
-                                    p.rule_id, p.roblox_path, p.ast_verified
+                                    "=== {} ({}) [{}] ===",
+                                    p.rule_id,
+                                    p.roblox_path,
+                                    p.label()
                                 );
                                 println!("{}", p.unified_diff);
                             }
@@ -450,10 +452,7 @@ fn main() -> ExitCode {
                     println!("No auto-patchable findings.");
                 } else {
                     for p in &patches {
-                        println!(
-                            "=== {} ({}) [AST verified: {}] ===",
-                            p.rule_id, p.roblox_path, p.ast_verified
-                        );
+                        println!("=== {} ({}) [{}] ===", p.rule_id, p.roblox_path, p.label());
                         println!("{}", p.unified_diff);
                     }
                 }

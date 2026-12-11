@@ -69,7 +69,14 @@ ARB-001 (economy NaN/type), ARB-002 (UTF-8 to DataStore), ARB-011 (buffer reads)
 - Values looked up on the server with a client key (`Catalog[itemId]`) are not treated as client data.
 - Findings point at a statement inside the handler, and `target_param` names the exact value (`qty`, `data.qty`).
 
-When a script does not parse, a handler's callback cannot be resolved, or a handler is too expensive to analyze, that script falls back to the line heuristics. `ast_verified` is `true` only on findings the AST engine computed; heuristic findings, including every rule other than ARB-001/002/011/012, have `ast_verified: false`.
+ARB-003, ARB-004, ARB-006 and ARB-015 are decided per handler by `crates/arbiter-taint/src/ast_rules.rs`, which walks each handler body (and the same-script functions it calls, up to three levels) in source order:
+
+- ARB-003: a trade/claim/redeem/reward handler that yields (`task.wait`, `wait`, DataStore calls) before it takes a lock. A lock is a check-then-set on a shared value (`if busy[player] then return end; busy[player] = true`), a write to a lock-named value, or a call to a lock/acquire helper. A lock in another handler, or a local inside this one, does not count.
+- ARB-004: a chest/pickup/collect/harvest handler with no distance check of its own (`.Magnitude`, `:GetPivot()`, `:DistanceFromCharacter()`, a distance/range helper). Prompt and click-detector handlers are skipped, since Roblox enforces their activation distance.
+- ARB-006: a `ProcessReceipt` callback (assigned or declared) that never reads `PurchaseId`, itself or in a function it calls. A `PurchaseId` mentioned elsewhere in the script no longer hides it.
+- ARB-015: every `SetAsync`/`UpdateAsync`/`IncrementAsync`/`RemoveAsync` on a DataStore that is not inside `pcall`/`xpcall`, one finding per call. One `pcall` elsewhere in the script no longer hides the rest, and MemoryStore maps are skipped.
+
+When a script does not parse, a handler's callback cannot be resolved, or a handler is too expensive to analyze, that script falls back to the line heuristics (for ARB-006, when a `ProcessReceipt` callback cannot be resolved). `ast_verified` is `true` only on findings the AST engine or `ast_rules` computed; heuristic findings, including every other rule, have `ast_verified: false`. `arbiter patch` labels each patch with both facts, for example `[findings: AST-confirmed, patched Luau parses: yes]`; in `--json` output these are `findings_ast_verified` and `ast_verified`.
 
 ## Coverage Ledger
 

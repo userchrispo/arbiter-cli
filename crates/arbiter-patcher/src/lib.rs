@@ -29,7 +29,28 @@ pub struct PatchProposal {
     pub original_source: String,
     pub patched_source: String,
     pub unified_diff: String,
+    /// The patched source parses as Luau. Patches are only applied when it does.
     pub ast_verified: bool,
+    /// Every finding this patch fixes was computed by the AST engine (not a line
+    /// heuristic).
+    #[serde(default)]
+    pub findings_ast_verified: bool,
+}
+
+impl PatchProposal {
+    /// One-line label for terminal output: where the findings came from and whether
+    /// the patched source parses.
+    pub fn label(&self) -> String {
+        format!(
+            "findings: {}, patched Luau parses: {}",
+            if self.findings_ast_verified {
+                "AST-confirmed"
+            } else {
+                "heuristic"
+            },
+            if self.ast_verified { "yes" } else { "no" }
+        )
+    }
 }
 
 fn unified_diff(roblox_path: &str, original: &str, patched: &str) -> String {
@@ -78,6 +99,7 @@ pub fn generate_patches(graph: &ProjectGraph, report: &ScanReport) -> Vec<PatchP
                 patched_source: patched,
                 unified_diff: diff,
                 ast_verified,
+                findings_ast_verified: finding.ast_verified,
             });
         }
     }
@@ -119,6 +141,7 @@ pub fn generate_merged_patches(graph: &ProjectGraph, report: &ScanReport) -> Vec
         let mut current = script.source.clone();
         let mut applied_rules: Vec<String> = Vec::new();
         let mut first_line = usize::MAX;
+        let mut all_ast = true;
 
         for f in findings {
             if let Some(next) = build_patched_source(&current, f, &graph.config) {
@@ -126,6 +149,7 @@ pub fn generate_merged_patches(graph: &ProjectGraph, report: &ScanReport) -> Vec
                     current = next;
                     applied_rules.push(f.rule_id.clone());
                     first_line = first_line.min(f.line);
+                    all_ast &= f.ast_verified;
                 }
             }
         }
@@ -148,6 +172,7 @@ pub fn generate_merged_patches(graph: &ProjectGraph, report: &ScanReport) -> Vec
                 patched_source: current,
                 unified_diff: diff,
                 ast_verified,
+                findings_ast_verified: all_ast,
             });
         }
     }
@@ -509,6 +534,11 @@ end)
         let patches = generate_patches(&graph, &report);
         assert_eq!(patches.len(), 1);
         assert!(patches[0].ast_verified);
+        assert!(patches[0].findings_ast_verified);
+        assert_eq!(
+            patches[0].label(),
+            "findings: AST-confirmed, patched Luau parses: yes"
+        );
         assert!(patches[0]
             .patched_source
             .contains("-- Keep this comment intact!"));
