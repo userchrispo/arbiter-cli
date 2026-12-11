@@ -269,7 +269,13 @@ impl<'a, 'v> Flow<'a, 'v> {
         if let Some(t) = tested {
             self.context.push(t);
         }
+        // The branch may not run, so an outcome it overwrites (`if tooFast then hits =
+        // 0 end`) still holds after it.
+        let before = fr.tainted.clone();
         self.block(block, fr);
+        for (k, v) in before {
+            fr.tainted.entry(k).or_insert(v);
+        }
         if pushed {
             self.context.pop();
         }
@@ -419,6 +425,15 @@ impl<'a, 'v> Flow<'a, 'v> {
         if !name.is_empty() {
             self.follow(&name, args, &vals, line, fr, false);
         }
+        // `task.spawn(fn, ...)` and friends call `fn` with the rest of the arguments.
+        if matches!(
+            name.as_str(),
+            "task.spawn" | "task.defer" | "pcall" | "coroutine.wrap"
+        ) {
+            if let Some(f) = args.first().and_then(|a| path_of(a)) {
+                self.follow(&f, &args[1..], &vals[1..], line, fr, false);
+            }
+        }
         first
     }
 
@@ -436,7 +451,10 @@ impl<'a, 'v> Flow<'a, 'v> {
         let Some(body) = self.view.functions.get(name).copied() else {
             return;
         };
-        if vals.iter().all(Option::is_none) && self.context.is_empty() {
+        let passes_client = args
+            .iter()
+            .any(|a| path_of(a).is_some_and(|ap| fr.client.contains(&ap)));
+        if vals.iter().all(Option::is_none) && self.context.is_empty() && !passes_client {
             return;
         }
         if self.depth >= MAX_CALL_DEPTH || self.stack.contains(&(body as *const _)) {
@@ -464,6 +482,11 @@ impl<'a, 'v> Flow<'a, 'v> {
                 .is_some_and(|ap| fr.client.contains(&ap))
             {
                 callee.client.insert(p.clone());
+                // A client value received under an outcome name (`commit(player,
+                // cursor01)`) is an outcome from here on.
+                if is_outcome_name(p) {
+                    callee.tainted.entry(p.clone()).or_insert_with(|| p.clone());
+                }
             }
         }
         let site = self.site_line;
@@ -547,6 +570,19 @@ end)
         assert_eq!(outcome(src), vec![(3, "data.score".to_string())]);
         let attr = "R.OnServerEvent:Connect(function(player, accuracy)\n    player:SetAttribute(\"Cash\", player:GetAttribute(\"Cash\") + accuracy * 5)\nend)\n";
         assert_eq!(outcome(attr), vec![(2, "accuracy".to_string())]);
+    }
+
+    #[test]
+    fn an_outcome_reset_in_one_branch_still_reaches_the_roll() {
+        let src = "R.OnServerEvent:Connect(function(player, payload)\n    local hits = math.clamp(payload.hits, 0, 3)\n    if tooFast(player) then\n        hits = 0\n    end\n    DropMath.roll(player, hits)\nend)\n";
+        assert_eq!(outcome(src), vec![(6, "payload.hits".to_string())]);
+    }
+
+    #[test]
+    fn a_client_value_passed_on_under_an_outcome_name_is_an_outcome() {
+        let src = "local Pull = {}\nfunction Pull.commit(player, cursor01)\n    local timing = TowMath.timingFromCursor(cursor01)\n    Economy.addCash(player, 100 * TowMath.cashMult(timing))\nend\nR.OnServerEvent:Connect(function(p, c)\n    task.spawn(Pull.commit, p, c)\nend)\n";
+        // Reported at the call inside the handler, where a fix or waiver goes.
+        assert_eq!(outcome(src), vec![(7, "cursor01".to_string())]);
     }
 
     #[test]
