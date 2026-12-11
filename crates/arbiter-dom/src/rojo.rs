@@ -3,7 +3,10 @@
 //! Follows Rojo 7's sync rules for the files Arbiter cares about: the project file's
 //! `tree` (`$className`, `$path`, `$properties`, nested `*.project.json`),
 //! `globIgnorePaths`, script classes from file suffixes (`.server.luau` -> Script,
-//! `.client.luau` -> LocalScript, other `.luau`/`.lua` -> ModuleScript), `init*` scripts
+//! `.client.luau` -> LocalScript, `.local.luau` -> LocalScript, `.legacy.luau` -> Script,
+//! `.plugin.luau` -> a Plugin-context Script, other `.luau`/`.lua` -> ModuleScript; with
+//! `emitLegacyScripts: false`, `.server`/`.client` become Scripts with RunContext
+//! Server/Client, as Rojo 7.5 and Studio Script Sync emit them), `init*` scripts
 //! that turn their folder into the script, `*.meta.json` / `init.meta.json`
 //! (`className`, `Disabled`, `RunContext`), `.model.json` models and `.rbxm`/`.rbxmx`
 //! models. Only paths the project maps are read, so tools, tests and research folders
@@ -63,6 +66,8 @@ struct Builder<'c> {
     scripts: usize,
     projects: usize,
     capped: bool,
+    /// The root project's `emitLegacyScripts`.
+    legacy_scripts: bool,
     pending_models: Vec<(Ref, PathBuf)>,
 }
 
@@ -89,6 +94,10 @@ pub(crate) fn build(project_file: &Path, cache: Option<&Cache>) -> Result<RojoBu
         projects: 1,
         capped: false,
         pending_models: Vec::new(),
+        legacy_scripts: project
+            .get("emitLegacyScripts")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
     };
     let root = b.dom.root_ref();
     let tree = project.get("tree").cloned().unwrap_or(Value::Null);
@@ -259,14 +268,15 @@ impl Builder<'_> {
         {
             return self.add_binary_or_xml_model(path, name.unwrap_or(stem), parent);
         }
-        let (class, stem) = script_class(file_name)?;
+        let (class, stem, run_context) = script_class(file_name, self.legacy_scripts)?;
         let source = self.read_script(path)?;
-        let inst = self.dom.insert(
-            parent,
-            InstanceBuilder::new(class)
-                .with_name(name.unwrap_or(stem))
-                .with_property("Source", source),
-        );
+        let mut builder = InstanceBuilder::new(class)
+            .with_name(name.unwrap_or(stem))
+            .with_property("Source", source);
+        if let Some(rc) = run_context {
+            builder = builder.with_property("RunContext", Variant::Enum(Enum::from_u32(rc)));
+        }
+        let inst = self.dom.insert(parent, builder);
         self.disk_paths.insert(inst, path.to_path_buf());
         let meta_path = path.with_file_name(format!("{stem}.meta.json"));
         self.apply_meta(&meta_path, inst);
@@ -317,24 +327,33 @@ impl Builder<'_> {
             "init.server.lua",
             "init.client.luau",
             "init.client.lua",
+            "init.local.luau",
+            "init.local.lua",
+            "init.legacy.luau",
+            "init.legacy.lua",
+            "init.plugin.luau",
+            "init.plugin.lua",
             "init.luau",
             "init.lua",
         ]
         .iter()
         .map(|f| dir.join(f))
         .find(|p| p.is_file());
+        let legacy = self.legacy_scripts;
         let inst = match init.as_ref().and_then(|p| {
-            let (class, _) = script_class(p.file_name()?.to_str()?)?;
-            Some((p, class))
+            let (class, _, run_context) = script_class(p.file_name()?.to_str()?, legacy)?;
+            Some((p, class, run_context))
         }) {
-            Some((init_path, class)) => {
+            Some((init_path, class, run_context)) => {
                 let source = self.read_script(init_path).unwrap_or_default();
-                let inst = self.dom.insert(
-                    parent,
-                    InstanceBuilder::new(class)
-                        .with_name(name)
-                        .with_property("Source", source),
-                );
+                let mut builder = InstanceBuilder::new(class)
+                    .with_name(name)
+                    .with_property("Source", source);
+                if let Some(rc) = run_context {
+                    builder =
+                        builder.with_property("RunContext", Variant::Enum(Enum::from_u32(rc)));
+                }
+                let inst = self.dom.insert(parent, builder);
                 self.disk_paths.insert(inst, init_path.clone());
                 inst
             }
@@ -553,20 +572,48 @@ fn strip_suffix_ci<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
     (name.is_char_boundary(n) && name[n..].eq_ignore_ascii_case(suffix)).then(|| &name[..n])
 }
 
-/// Rojo's class for a Luau file and the instance name it gets.
-pub(crate) fn script_class(file_name: &str) -> Option<(&'static str, &str)> {
-    const RULES: &[(&str, &str)] = &[
-        (".server.luau", "Script"),
-        (".server.lua", "Script"),
-        (".client.luau", "LocalScript"),
-        (".client.lua", "LocalScript"),
-        (".luau", "ModuleScript"),
-        (".lua", "ModuleScript"),
+/// `Enum.RunContext` values.
+const RUN_CONTEXT_LEGACY: u32 = 0;
+const RUN_CONTEXT_SERVER: u32 = 1;
+const RUN_CONTEXT_CLIENT: u32 = 2;
+const RUN_CONTEXT_PLUGIN: u32 = 3;
+
+/// Rojo's class for a Luau file, the instance name it gets and the RunContext it sets.
+/// `legacy` is the project's `emitLegacyScripts` (default `true`): when it is `false`,
+/// `.server` and `.client` files become Scripts with RunContext Server and Client, which
+/// is also what Studio's Script Sync writes.
+pub(crate) fn script_class(
+    file_name: &str,
+    legacy: bool,
+) -> Option<(&'static str, &str, Option<u32>)> {
+    let server = if legacy {
+        ("Script", None)
+    } else {
+        ("Script", Some(RUN_CONTEXT_SERVER))
+    };
+    let client = if legacy {
+        ("LocalScript", None)
+    } else {
+        ("Script", Some(RUN_CONTEXT_CLIENT))
+    };
+    let rules: [(&str, (&'static str, Option<u32>)); 12] = [
+        (".server.luau", server),
+        (".server.lua", server),
+        (".client.luau", client),
+        (".client.lua", client),
+        (".local.luau", ("LocalScript", None)),
+        (".local.lua", ("LocalScript", None)),
+        (".legacy.luau", ("Script", Some(RUN_CONTEXT_LEGACY))),
+        (".legacy.lua", ("Script", Some(RUN_CONTEXT_LEGACY))),
+        (".plugin.luau", ("Script", Some(RUN_CONTEXT_PLUGIN))),
+        (".plugin.lua", ("Script", Some(RUN_CONTEXT_PLUGIN))),
+        (".luau", ("ModuleScript", None)),
+        (".lua", ("ModuleScript", None)),
     ];
-    RULES.iter().find_map(|(suffix, class)| {
+    rules.iter().find_map(|(suffix, (class, rc))| {
         strip_suffix_ci(file_name, suffix)
             .filter(|stem| !stem.is_empty())
-            .map(|stem| (*class, stem))
+            .map(|stem| (*class, stem, *rc))
     })
 }
 
@@ -946,5 +993,51 @@ mod tests {
         assert!(glob_match("tools/*", "tools/x.luau"));
         assert!(!glob_match("tools/*", "tools/sub/x.luau"));
         assert!(glob_match("a?c", "abc"));
+    }
+
+    #[test]
+    fn script_suffixes_and_emit_legacy_scripts_set_class_and_run_context() {
+        // With emitLegacyScripts false, `.client.luau` is a Script with RunContext
+        // Client: it runs on the client even from ReplicatedStorage, so its code ships
+        // to every player. `.local` is a LocalScript, `.legacy` a legacy Script, and a
+        // `.plugin` Script never runs in a game.
+        for legacy in [true, false] {
+            let root = temp_dir(if legacy { "legacy_on" } else { "legacy_off" });
+            write(
+                &root,
+                "default.project.json",
+                &format!(
+                    r#"{{"name":"G","emitLegacyScripts":{legacy},"tree":{{"$className":"DataModel",
+  "ReplicatedStorage":{{"$className":"ReplicatedStorage","Shared":{{"$path":"src/shared"}}}},
+  "ServerScriptService":{{"$className":"ServerScriptService","Server":{{"$path":"src/server"}}}}}}}}"#
+                ),
+            );
+            write(&root, "src/shared/Hud.client.luau", "print(1)\n");
+            write(&root, "src/shared/Ui.local.luau", "print(2)\n");
+            write(&root, "src/server/Main.server.luau", "print(3)\n");
+            write(&root, "src/server/Old.legacy.luau", "print(4)\n");
+            write(&root, "src/server/Tool.plugin.luau", "print(5)\n");
+            write(&root, "src/server/Lib/init.plugin.luau", "print(6)\n");
+            let g = ProjectGraph::load(&root).unwrap();
+            assert_eq!(
+                summary(&g),
+                vec![
+                    "ReplicatedStorage/Shared/Hud Client false",
+                    "ReplicatedStorage/Shared/Ui Client false",
+                    "ServerScriptService/Server/Lib Server true",
+                    "ServerScriptService/Server/Main Server false",
+                    "ServerScriptService/Server/Old Server false",
+                    "ServerScriptService/Server/Tool Server true",
+                ],
+                "emitLegacyScripts = {legacy}"
+            );
+            let (class, _, rc) = script_class("Hud.client.luau", legacy).unwrap();
+            if legacy {
+                assert_eq!((class, rc), ("LocalScript", None));
+            } else {
+                assert_eq!((class, rc), ("Script", Some(RUN_CONTEXT_CLIENT)));
+            }
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 }

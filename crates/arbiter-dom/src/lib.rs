@@ -443,14 +443,17 @@ fn extract_dom_graph(
                     }
                     _ => String::new(),
                 };
-                let disabled = match inst.properties.get(&"Disabled".into()) {
-                    Some(Variant::Bool(b)) => *b,
-                    _ => false,
-                };
                 let run_context_enum = match inst.properties.get(&"RunContext".into()) {
                     Some(Variant::Enum(e)) => Some(e.to_u32()),
                     _ => None,
                 };
+                // A Plugin-context Script runs only as a Studio plugin, never in a
+                // live server or client.
+                let disabled = run_context_enum == Some(3)
+                    || match inst.properties.get(&"Disabled".into()) {
+                        Some(Variant::Bool(b)) => *b,
+                        _ => false,
+                    };
                 let exec_context = match inst.class.as_str() {
                     "LocalScript" => ExecContext::Client,
                     "ModuleScript" if client_only => ExecContext::Client,
@@ -766,9 +769,19 @@ fn has_segment(segs: &[String], names: &[&str]) -> bool {
 fn infer_context_from_filename(name: &str, path: &Path) -> ExecContext {
     let lower = name.to_ascii_lowercase();
     let segs = dir_segments(path);
-    if lower.ends_with(".server.luau") || lower.ends_with(".server.lua") {
+    // A `.legacy` script is a Script with RunContext Legacy, which runs on
+    // the server; `.local` is Rojo's LocalScript suffix.
+    if lower.ends_with(".server.luau")
+        || lower.ends_with(".server.lua")
+        || lower.ends_with(".legacy.luau")
+        || lower.ends_with(".legacy.lua")
+    {
         ExecContext::Server
-    } else if lower.ends_with(".client.luau") || lower.ends_with(".client.lua") {
+    } else if lower.ends_with(".client.luau")
+        || lower.ends_with(".client.lua")
+        || lower.ends_with(".local.luau")
+        || lower.ends_with(".local.lua")
+    {
         ExecContext::Client
     } else if has_segment(&segs, &["serverscriptservice", "server"]) {
         ExecContext::Server
