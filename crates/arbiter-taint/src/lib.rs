@@ -1024,9 +1024,41 @@ fn module_source(graph: &ProjectGraph, path: &str) -> Option<String> {
         return Some(m.source.clone());
     }
     let wanted = path.rsplit('/').next()?;
-    let mut named = modules().filter(|s| module_name(&s.roblox_path) == wanted);
-    let m = named.next()?;
-    named.next().is_none().then(|| m.source.clone())
+    let named: Vec<&ScriptUnit> = modules()
+        .filter(|s| module_name(&s.roblox_path) == wanted)
+        .collect();
+    if let [m] = named.as_slice() {
+        return Some(m.source.clone());
+    }
+    // Several modules share the name (`src/server/Shop.luau`, `src/shared/Shop.luau`):
+    // prefer the one whose folders match the required path's (`ReplicatedStorage/
+    // Shared/Shop`), and give up when that does not single one out.
+    let parents: Vec<&str> = path.rsplit('/').skip(1).collect();
+    let score = |s: &ScriptUnit| {
+        module_folders(&s.roblox_path)
+            .zip(&parents)
+            .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+            .count()
+    };
+    let best = named.iter().map(|s| score(s)).max()?;
+    let mut top = named.iter().filter(|s| score(s) == best);
+    let m = top.next()?;
+    (best > 0 && top.next().is_none()).then(|| m.source.clone())
+}
+
+/// Folders a ModuleScript sits in, innermost first: `src/shared/Shop.luau` ->
+/// `shared`, `src`; `src/shared/Shop/init.luau` -> `shared`, `src`.
+fn module_folders(path: &str) -> impl Iterator<Item = &str> {
+    let mut segs = path.rsplit('/');
+    let last = segs.next().unwrap_or(path);
+    let is_init = matches!(
+        last,
+        "init.luau" | "init.lua" | "init.server.luau" | "init.client.luau"
+    );
+    if is_init {
+        segs.next();
+    }
+    segs
 }
 
 /// Server scripts other than `own_path` that may define the cross-script `key`: a
@@ -2413,7 +2445,32 @@ end)
         let mut twin = module.clone();
         twin.id = "m2".into();
         twin.roblox_path = "src/shared/Shop.luau".into();
-        let report = scan_project(&graph_of(vec![handler, module, twin]));
+        twin.source = "local Shop = {}\nfunction Shop.Process() end\nreturn Shop\n".into();
+        let report = scan_project(&graph_of(vec![
+            handler.clone(),
+            module.clone(),
+            twin.clone(),
+        ]));
+        assert!(!report.findings.iter().any(|f| f.rule_id == "ARB-001"));
+
+        // A require whose folders match one of them picks that one.
+        let mut shared_handler = handler.clone();
+        shared_handler.source = shared_handler.source.replace(
+            "game:GetService(\"ServerStorage\").Shop",
+            "game:GetService(\"ReplicatedStorage\").Shared.Shop",
+        );
+        module.roblox_path = "src/shared/Shop/init.luau".into();
+        twin.roblox_path = "src/server/Shop.luau".into();
+        let report = scan_project(&graph_of(vec![
+            shared_handler.clone(),
+            module.clone(),
+            twin.clone(),
+        ]));
+        assert!(report.findings.iter().any(|f| f.rule_id == "ARB-001"));
+        // ... and the other way round, the harmless one.
+        module.roblox_path = "src/server/Shop/init.luau".into();
+        twin.roblox_path = "src/shared/Shop.luau".into();
+        let report = scan_project(&graph_of(vec![shared_handler, module, twin]));
         assert!(!report.findings.iter().any(|f| f.rule_id == "ARB-001"));
     }
 
