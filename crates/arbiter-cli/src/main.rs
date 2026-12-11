@@ -198,7 +198,10 @@ fn main() -> ExitCode {
                     println!("{}", serde_json::to_string_pretty(&report).unwrap());
                 }
                 OutputFormat::Sarif => {
-                    println!("{}", serde_json::to_string_pretty(&to_sarif_json(&report)).unwrap());
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&to_sarif_json(&report)).unwrap()
+                    );
                 }
                 OutputFormat::Human => {
                     println!(
@@ -428,7 +431,9 @@ fn main() -> ExitCode {
         } => {
             if let Some(sample_out) = sample_trace {
                 let sample = sample_trace_session();
-                if let Err(e) = fs::write(&sample_out, serde_json::to_string_pretty(&sample).unwrap()) {
+                if let Err(e) =
+                    fs::write(&sample_out, serde_json::to_string_pretty(&sample).unwrap())
+                {
                     eprintln!("error writing sample trace {}: {}", sample_out.display(), e);
                     return ExitCode::from(2);
                 }
@@ -526,7 +531,11 @@ fn main() -> ExitCode {
                         ci_dir.display()
                     ),
                     Err(e) => {
-                        eprintln!("error exporting CI regressions to {}: {}", ci_dir.display(), e);
+                        eprintln!(
+                            "error exporting CI regressions to {}: {}",
+                            ci_dir.display(),
+                            e
+                        );
                         return ExitCode::from(2);
                     }
                 }

@@ -167,7 +167,10 @@ pub fn handle_request(req: &Value) -> Option<Value> {
         }),
         "tools/call" => {
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             call_tool(tool_name, &args)
         }
         _ => {
@@ -247,7 +250,10 @@ fn call_tool(name: &str, args: &Value) -> Value {
                 Ok(p) => p,
                 Err(e) => return tool_error(e),
             };
-            let format = args.get("format").and_then(|v| v.as_str()).unwrap_or("json");
+            let format = args
+                .get("format")
+                .and_then(|v| v.as_str())
+                .unwrap_or("json");
             match ProjectGraph::load(&path) {
                 Ok(graph) => {
                     let report = scan_project(&graph);
@@ -343,8 +349,9 @@ fn call_tool(name: &str, args: &Value) -> Value {
                 Some(tp) if !tp.trim().is_empty() => match validate_target_path(tp) {
                     Ok(valid_tp) => match std::fs::read_to_string(&valid_tp)
                         .map_err(|e| e.to_string())
-                        .and_then(|s| serde_json::from_str::<TraceSession>(&s).map_err(|e| e.to_string()))
-                    {
+                        .and_then(|s| {
+                            serde_json::from_str::<TraceSession>(&s).map_err(|e| e.to_string())
+                        }) {
                         Ok(t) => Some(t),
                         Err(e) => return tool_error(format!("Invalid trace_path: {}", e)),
                     },
@@ -394,10 +401,7 @@ fn call_tool(name: &str, args: &Value) -> Value {
                 .and_then(|v| v.as_u64())
                 .map(|d| d.clamp(5, 180) as u32)
                 .unwrap_or(30);
-            let target_name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Place");
+            let target_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("Place");
             let harness = build_autonomous_explorer_harness(target_name, max_dur);
             json!({ "content": [{ "type": "text", "text": harness }] })
         }
@@ -407,15 +411,19 @@ fn call_tool(name: &str, args: &Value) -> Value {
                 Ok(p) => p,
                 Err(e) => return tool_error(e),
             };
-            let raw_res = args.get("results_path").and_then(|v| v.as_str()).unwrap_or("");
+            let raw_res = args
+                .get("results_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let res_path = match validate_target_path(raw_res) {
                 Ok(p) => p,
                 Err(e) => return tool_error(e),
             };
             let batch = match std::fs::read_to_string(&res_path)
                 .map_err(|e| e.to_string())
-                .and_then(|s| serde_json::from_str::<StudioVerificationBatch>(&s).map_err(|e| e.to_string()))
-            {
+                .and_then(|s| {
+                    serde_json::from_str::<StudioVerificationBatch>(&s).map_err(|e| e.to_string())
+                }) {
                 Ok(b) => b,
                 Err(e) => return tool_error(format!("Invalid results_path: {}", e)),
             };
@@ -462,7 +470,10 @@ mod tests {
         let ping = handle_request(&json!({"jsonrpc": "2.0", "id": 2, "method": "ping"})).unwrap();
         assert_eq!(ping["result"], json!({}));
 
-        assert!(handle_request(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).is_none());
+        assert!(
+            handle_request(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+                .is_none()
+        );
 
         let tools =
             handle_request(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})).unwrap();

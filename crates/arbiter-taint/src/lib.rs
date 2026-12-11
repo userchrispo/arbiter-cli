@@ -1,6 +1,6 @@
-use bitflags::bitflags;
 use arbiter_adapters::{discover_remotes, DiscoveredRemote};
 use arbiter_dom::{ExecContext, ProjectGraph, ScriptUnit};
+use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -305,8 +305,13 @@ pub fn scan_project_with_diff(
     let mut findings = Vec::new();
     let mut waived_findings = Vec::new();
     for mut f in raw_findings {
-        if let Some(script) = graph.scripts.iter().find(|s| s.roblox_path == f.roblox_path) {
-            if let Some((reason, expires)) = find_inline_waiver(&script.source, f.line, &f.rule_id) {
+        if let Some(script) = graph
+            .scripts
+            .iter()
+            .find(|s| s.roblox_path == f.roblox_path)
+        {
+            if let Some((reason, expires)) = find_inline_waiver(&script.source, f.line, &f.rule_id)
+            {
                 let is_expired = expires
                     .as_deref()
                     .map(|exp| exp < TODAY_ISO)
@@ -368,13 +373,23 @@ pub fn scan_project_with_diff(
     }
 }
 
-fn find_inline_waiver(source: &str, line: usize, rule_id: &str) -> Option<(String, Option<String>)> {
+fn find_inline_waiver(
+    source: &str,
+    line: usize,
+    rule_id: &str,
+) -> Option<(String, Option<String>)> {
     let lines: Vec<&str> = source.lines().collect();
     let idx = line.saturating_sub(1);
-    let check_indices = if idx > 0 { vec![idx, idx - 1] } else { vec![idx] };
+    let check_indices = if idx > 0 {
+        vec![idx, idx - 1]
+    } else {
+        vec![idx]
+    };
     for i in check_indices {
         let Some(l) = lines.get(i) else { continue };
-        let Some(pos) = l.find("arbiter-ignore") else { continue };
+        let Some(pos) = l.find("arbiter-ignore") else {
+            continue;
+        };
         let rest = l[pos + "arbiter-ignore".len()..].trim();
         if !rest.starts_with(rule_id) {
             continue;
@@ -556,7 +571,9 @@ fn extract_first_handler_client_params(src: &str) -> Vec<String> {
                 .skip(1) // skip `player`
                 .filter_map(|p| {
                     let name = p.split(':').next()?.trim();
-                    if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    if !name.is_empty()
+                        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
                         Some(name.to_string())
                     } else {
                         None
@@ -574,7 +591,11 @@ fn extract_first_call_arg(line: &str, call_prefix: &str) -> Option<String> {
     let open = after.find('(')?;
     let arg_part = &after[open + 1..];
     let first = arg_part.split([',', ')']).next()?.trim();
-    if !first.is_empty() && first.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+    if !first.is_empty()
+        && first
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
         Some(first.to_string())
     } else {
         None
@@ -684,7 +705,9 @@ fn analyze_script(script: &ScriptUnit, graph: &ProjectGraph, findings: &mut Vec<
     check_backdoors(&clean_script, &lines, ast_verified, findings);
 
     // ARB-010: Secrets leaked in ReplicatedStorage or Client scripts
-    if clean_script.top_service.eq_ignore_ascii_case("ReplicatedStorage")
+    if clean_script
+        .top_service
+        .eq_ignore_ascii_case("ReplicatedStorage")
         || clean_script.exec_context == ExecContext::Client
     {
         check_replicated_secrets(&clean_script, &lines, ast_verified, findings);
@@ -692,8 +715,20 @@ fn analyze_script(script: &ScriptUnit, graph: &ProjectGraph, findings: &mut Vec<
 
     // Server & shared module checks
     if clean_script.exec_context != ExecContext::Client {
-        check_economy_nan(&clean_script, &lines, ast_verified, &graph.config.sanitizers, findings);
-        check_utf8_datastore(&clean_script, &lines, ast_verified, &graph.config.sanitizers, findings);
+        check_economy_nan(
+            &clean_script,
+            &lines,
+            ast_verified,
+            &graph.config.sanitizers,
+            findings,
+        );
+        check_utf8_datastore(
+            &clean_script,
+            &lines,
+            ast_verified,
+            &graph.config.sanitizers,
+            findings,
+        );
         check_race_condition(&clean_script, &lines, ast_verified, findings);
         check_missing_distance(&clean_script, &lines, ast_verified, findings);
         check_process_receipt(&clean_script, &lines, ast_verified, findings);
@@ -767,8 +802,16 @@ fn check_economy_nan(
 
     let sink_line = lines.iter().position(|l| {
         let low = l.to_ascii_lowercase();
-        (low.contains("coins") || low.contains("gems") || low.contains("cash") || low.contains("gold") || low.contains("inventory.grant") || low.contains("price *"))
-            && (low.contains("-=") || low.contains("+=") || low.contains("*") || low.contains("grant"))
+        (low.contains("coins")
+            || low.contains("gems")
+            || low.contains("cash")
+            || low.contains("gold")
+            || low.contains("inventory.grant")
+            || low.contains("price *"))
+            && (low.contains("-=")
+                || low.contains("+=")
+                || low.contains("*")
+                || low.contains("grant"))
     });
     let Some(idx) = sink_line else { return };
 
@@ -894,8 +937,10 @@ fn check_utf8_datastore(
     let cparams = extract_enclosing_handler_client_params(lines, idx);
     let is_likely_string_param = |p: &str| -> bool {
         let lp = p.to_ascii_lowercase();
-        let typed_string = src.contains(&format!("{p}: string")) || src.contains(&format!("{p} : string"));
-        let typeof_string = (src.contains(&format!("typeof({p})")) || src.contains(&format!("type({p})")))
+        let typed_string =
+            src.contains(&format!("{p}: string")) || src.contains(&format!("{p} : string"));
+        let typeof_string = (src.contains(&format!("typeof({p})"))
+            || src.contains(&format!("type({p})")))
             && src.contains("\"string\"");
         let name_hint = lp.contains("name")
             || lp.contains("bio")
@@ -956,10 +1001,11 @@ fn check_race_condition(
         return;
     }
     let low = src.to_ascii_lowercase();
-    let is_trade_or_claim = low.contains("trade") || low.contains("claim") || low.contains("redeem");
-    let yield_line = lines
-        .iter()
-        .position(|l| l.contains("task.wait(") || l.contains(":UpdateAsync(") || l.contains(":SetAsync("));
+    let is_trade_or_claim =
+        low.contains("trade") || low.contains("claim") || low.contains("redeem");
+    let yield_line = lines.iter().position(|l| {
+        l.contains("task.wait(") || l.contains(":UpdateAsync(") || l.contains(":SetAsync(")
+    });
     let has_lock = low.contains("debounce")
         || low.contains("inflight")
         || low.contains("in_flight")
@@ -1000,8 +1046,12 @@ fn check_missing_distance(
         return;
     }
     let low = src.to_ascii_lowercase();
-    let is_world_action = low.contains("chest") || low.contains("pickup") || low.contains("collect") || low.contains("harvest");
-    let has_dist_check = low.contains(".magnitude") || low.contains("distance") || low.contains("getpivot");
+    let is_world_action = low.contains("chest")
+        || low.contains("pickup")
+        || low.contains("collect")
+        || low.contains("harvest");
+    let has_dist_check =
+        low.contains(".magnitude") || low.contains("distance") || low.contains("getpivot");
 
     if is_world_action && !has_dist_check {
         let idx = lines
@@ -1050,8 +1100,8 @@ fn check_backdoors(
         let suspicious_byte_escape = trimmed.contains("\\114\\101\\113")
             || low.contains("\\x72\\x65\\x71")
             || code_compact.contains("string.char(114,101,113");
-        let suspicious_insert =
-            code_compact.contains("InsertService:LoadAsset(") || code_compact.contains(":LoadAsset(");
+        let suspicious_insert = code_compact.contains("InsertService:LoadAsset(")
+            || code_compact.contains(":LoadAsset(");
         let suspicious_numeric_require = has_numeric_require(&code_only);
 
         if suspicious_getfenv
@@ -1143,7 +1193,10 @@ fn check_invoke_client(
     ast_verified: bool,
     findings: &mut Vec<Finding>,
 ) {
-    if let Some(idx) = lines.iter().position(|l| !l.trim().starts_with("--") && l.contains(":InvokeClient(")) {
+    if let Some(idx) = lines
+        .iter()
+        .position(|l| !l.trim().starts_with("--") && l.contains(":InvokeClient("))
+    {
         findings.push(Finding {
             rule_id: "ARB-007".into(),
             title: "RemoteFunction:InvokeClient infinite-yield DoS".into(),
@@ -1171,10 +1224,14 @@ fn check_teleport_data(
 ) {
     let src = &script.source;
     // False-positive avoidance: suppress when TeleportData is only a token verified via GetAsync
-    if src.contains(":GetAsync(") && (src.contains("TransferStore") || src.contains("MemoryStore")) {
+    if src.contains(":GetAsync(") && (src.contains("TransferStore") || src.contains("MemoryStore"))
+    {
         return;
     }
-    if let Some(idx) = lines.iter().position(|l| !l.trim().starts_with("--") && l.contains("TeleportData")) {
+    if let Some(idx) = lines
+        .iter()
+        .position(|l| !l.trim().starts_with("--") && l.contains("TeleportData"))
+    {
         findings.push(Finding {
             rule_id: "ARB-008".into(),
             title: "Client-spoofable TeleportData trust".into(),
@@ -1204,7 +1261,10 @@ fn check_network_owner(
     if !has_remote_entry(src) {
         return;
     }
-    if let Some(idx) = lines.iter().position(|l| !l.trim().starts_with("--") && l.contains(":SetNetworkOwner(")) {
+    if let Some(idx) = lines
+        .iter()
+        .position(|l| !l.trim().starts_with("--") && l.contains(":SetNetworkOwner("))
+    {
         // Strip the method name `SetNetworkOwner` so `"Owner"` inside the call doesn't make ARB-009 dead code!
         let without_method = src.replace("SetNetworkOwner", "");
         let low = without_method.to_ascii_lowercase();
@@ -1284,7 +1344,10 @@ fn check_buffer_bounds(
     if !has_remote_entry(src) {
         return;
     }
-    if let Some(idx) = lines.iter().position(|l| !l.trim().starts_with("--") && l.contains("buffer.read")) {
+    if let Some(idx) = lines
+        .iter()
+        .position(|l| !l.trim().starts_with("--") && l.contains("buffer.read"))
+    {
         if !src.contains("buffer.len(") {
             let buf_param = extract_first_call_arg(lines[idx], "buffer.read");
             findings.push(Finding {
@@ -1320,8 +1383,11 @@ fn check_cframe_nan(
     if let Some(idx) = lines.iter().position(|l| {
         !l.trim().starts_with("--") && (l.contains(":PivotTo(") || l.contains(".CFrame ="))
     }) {
-        let checks_finite = src.contains("~= ") && (src.contains(".X") || src.contains("math.huge"));
-        if !checks_finite && (src.contains("targetPos") || src.contains("targetCFrame") || src.contains("pos")) {
+        let checks_finite =
+            src.contains("~= ") && (src.contains(".X") || src.contains("math.huge"));
+        if !checks_finite
+            && (src.contains("targetPos") || src.contains("targetCFrame") || src.contains("pos"))
+        {
             findings.push(Finding {
                 rule_id: "ARB-012".into(),
                 title: "Unvalidated CFrame/Vector3 NaN propagation".into(),
@@ -1352,7 +1418,8 @@ fn check_shared_table_race(
     if !src.contains("task.desynchronize") {
         return;
     }
-    let uses_shared = src.contains("SharedTable") || src.to_ascii_lowercase().contains("sharedbalances");
+    let uses_shared =
+        src.contains("SharedTable") || src.to_ascii_lowercase().contains("sharedbalances");
     let atomic_guard = src.contains("SharedTable.update") || src.contains("SharedTable.increment");
     if uses_shared && !atomic_guard {
         let idx = lines
@@ -1558,7 +1625,9 @@ fn check_yield_hazard_toctou(
         || low.contains("locks[")
         || low.contains("processing[");
     let has_post_yield_liveness = lines[y_idx..].iter().any(|l| {
-        l.contains(":IsActive()") || l.contains("player.Parent") || l.contains("Players:GetPlayerByUserId")
+        l.contains(":IsActive()")
+            || l.contains("player.Parent")
+            || l.contains("Players:GetPlayerByUserId")
     });
 
     if !has_lock || !has_post_yield_liveness {
@@ -1713,7 +1782,10 @@ end)
             config: Default::default(),
         };
         let report = scan_project(&graph);
-        assert!(report.waived_findings.iter().any(|w| w.rule_id == "ARB-007"));
+        assert!(report
+            .waived_findings
+            .iter()
+            .any(|w| w.rule_id == "ARB-007"));
         assert!(!report.findings.iter().any(|f| f.rule_id == "ARB-007"));
         assert!(report.findings.iter().any(|f| f.rule_id == "ARB-018"));
     }

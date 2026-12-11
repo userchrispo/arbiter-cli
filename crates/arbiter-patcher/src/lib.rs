@@ -128,7 +128,11 @@ pub fn generate_merged_patches(graph: &ProjectGraph, report: &ScanReport) -> Vec
                 rule_id: applied_rules.join("+"),
                 roblox_path: script.roblox_path.clone(),
                 disk_path: script.disk_path.clone(),
-                line: if first_line == usize::MAX { 1 } else { first_line },
+                line: if first_line == usize::MAX {
+                    1
+                } else {
+                    first_line
+                },
                 original_source: script.source.clone(),
                 patched_source: current,
                 unified_diff: diff,
@@ -327,7 +331,9 @@ end)
         let patches = generate_patches(&graph, &report);
         assert_eq!(patches.len(), 1);
         assert!(patches[0].ast_verified);
-        assert!(patches[0].patched_source.contains("-- Keep this comment intact!"));
+        assert!(patches[0]
+            .patched_source
+            .contains("-- Keep this comment intact!"));
 
         let mut patched_graph = graph.clone();
         patched_graph.scripts[0].source = patches[0].patched_source.clone();

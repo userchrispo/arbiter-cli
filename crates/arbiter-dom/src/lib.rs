@@ -195,7 +195,10 @@ fn extract_dom_graph(target_name: String, source_format: String, dom: &WeakDom) 
         }
 
         let roblox_path = ancestry.join("/");
-        let top_service = ancestry.first().cloned().unwrap_or_else(|| "DataModel".into());
+        let top_service = ancestry
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "DataModel".into());
         let is_in_workspace = top_service.eq_ignore_ascii_case("Workspace");
 
         if inst.class.as_str() == "Workspace" {
@@ -344,7 +347,14 @@ fn load_directory(root: &Path) -> Result<ProjectGraph, DomError> {
             let name = e.file_name().to_string_lossy();
             !matches!(
                 name.as_ref(),
-                ".git" | "node_modules" | "target" | "Packages" | "ServerPackages" | "DevPackages" | "luau_packages" | "roblox_packages"
+                ".git"
+                    | "node_modules"
+                    | "target"
+                    | "Packages"
+                    | "ServerPackages"
+                    | "DevPackages"
+                    | "luau_packages"
+                    | "roblox_packages"
             )
         })
         .flatten()
@@ -456,9 +466,15 @@ fn infer_context_from_filename(name: &str, path: &Path) -> ExecContext {
         ExecContext::Server
     } else if lower.ends_with(".client.luau") || lower.ends_with(".client.lua") {
         ExecContext::Client
-    } else if full.contains("serverscriptservice") || full.contains("/server/") || full.starts_with("server/") {
+    } else if full.contains("serverscriptservice")
+        || full.contains("/server/")
+        || full.starts_with("server/")
+    {
         ExecContext::Server
-    } else if full.contains("starterplayerscripts") || full.contains("/client/") || full.starts_with("client/") {
+    } else if full.contains("starterplayerscripts")
+        || full.contains("/client/")
+        || full.starts_with("client/")
+    {
         ExecContext::Client
     } else {
         ExecContext::Module
@@ -467,7 +483,10 @@ fn infer_context_from_filename(name: &str, path: &Path) -> ExecContext {
 
 fn infer_service_from_path(path: &Path, ctx: ExecContext) -> String {
     let full = path.to_string_lossy().to_ascii_lowercase();
-    if full.contains("replicatedstorage") || full.contains("/shared/") || full.starts_with("shared/") {
+    if full.contains("replicatedstorage")
+        || full.contains("/shared/")
+        || full.starts_with("shared/")
+    {
         "ReplicatedStorage".to_string()
     } else if full.contains("workspace") {
         "Workspace".to_string()
@@ -527,11 +546,20 @@ end)
 
     let rs = dom.insert(root, InstanceBuilder::new("ReplicatedStorage"));
     let remotes = dom.insert(rs, InstanceBuilder::new("Folder").with_name("Remotes"));
-    dom.insert(remotes, InstanceBuilder::new("RemoteEvent").with_name("BuyItem"));
-    dom.insert(remotes, InstanceBuilder::new("RemoteEvent").with_name("RenamePet"));
+    dom.insert(
+        remotes,
+        InstanceBuilder::new("RemoteEvent").with_name("BuyItem"),
+    );
+    dom.insert(
+        remotes,
+        InstanceBuilder::new("RemoteEvent").with_name("RenamePet"),
+    );
 
     let workspace = dom.insert(root, InstanceBuilder::new("Workspace"));
-    let oak = dom.insert(workspace, InstanceBuilder::new("Model").with_name("OakTree"));
+    let oak = dom.insert(
+        workspace,
+        InstanceBuilder::new("Model").with_name("OakTree"),
+    );
     dom.insert(
         oak,
         InstanceBuilder::new("Script")

@@ -127,10 +127,16 @@ pub fn generate_fuzz_harness_with_mode(report: &ScanReport, mode: FuzzMode) -> F
             );
             for r in &unique_remotes {
                 let esc = escape_luau_string(&r.name);
-                if matches!(r.adapter, AdapterKind::ProximityPrompt | AdapterKind::ClickDetector) {
+                if matches!(
+                    r.adapter,
+                    AdapterKind::ProximityPrompt | AdapterKind::ClickDetector
+                ) {
                     luau.push_str(&format!("-- World surface ({:?}): {esc}\n", r.adapter));
                 } else {
-                    luau.push_str(&format!("fuzzRemoteInstance(\"{esc}\", \"{:?}\")\n", r.adapter));
+                    luau.push_str(&format!(
+                        "fuzzRemoteInstance(\"{esc}\", \"{:?}\")\n",
+                        r.adapter
+                    ));
                 }
             }
         }
@@ -263,7 +269,11 @@ mod tests {
         redteam::apply_verification_results(&mut rt, &batch);
         assert_eq!(rt.summary.verified_exploits, 1);
         assert_eq!(
-            rt.scenarios.iter().find(|s| s.id == second_id).unwrap().status,
+            rt.scenarios
+                .iter()
+                .find(|s| s.id == second_id)
+                .unwrap()
+                .status,
             redteam::ScenarioStatus::Unproven
         );
         let md = redteam::render_redteam_markdown(&rt);
@@ -280,7 +290,9 @@ mod tests {
             2,
         );
         assert!(full_moon::parse(&rt_collusion.explorer_harness_luau).is_ok());
-        assert!(!rt_collusion.explorer_harness_luau.contains("VirtualInputManager"));
+        assert!(!rt_collusion
+            .explorer_harness_luau
+            .contains("VirtualInputManager"));
         let collusion_src = rt_collusion.collusion_harness_luau.as_deref().unwrap();
         assert!(full_moon::parse(collusion_src).is_ok());
         assert!(collusion_src.contains("RunService:IsServer()"));
@@ -311,7 +323,11 @@ mod tests {
             let p = entry.unwrap().path();
             if p.extension().and_then(|e| e.to_str()) == Some("luau") {
                 let src = std::fs::read_to_string(&p).unwrap();
-                assert!(full_moon::parse(&src).is_ok(), "invalid CI Luau: {}", p.display());
+                assert!(
+                    full_moon::parse(&src).is_ok(),
+                    "invalid CI Luau: {}",
+                    p.display()
+                );
                 assert!(src.contains("assert(executed"));
                 assert!(src.contains("error(\"[Arbiter CI]"));
             }
@@ -371,18 +387,33 @@ mod tests {
             2,
         );
         assert!(rt.scenarios.len() <= 120, "must enforce MAX_SCENARIOS cap");
-        assert!(rt.summary.truncated_scenarios > 0, "must disclose truncated scenario count");
         assert!(
-            rt.scenarios.iter().any(|s| s.technique == "out_of_order_sequence"),
+            rt.summary.truncated_scenarios > 0,
+            "must disclose truncated scenario count"
+        );
+        assert!(
+            rt.scenarios
+                .iter()
+                .any(|s| s.technique == "out_of_order_sequence"),
             "workflow checks must be retained even when trace exceeds MAX_SCENARIOS"
         );
         let unique_ids: std::collections::BTreeSet<&str> =
             rt.scenarios.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(unique_ids.len(), rt.scenarios.len(), "scenario IDs must be strictly unique");
-        assert!(!rt.studio_attack_harness_luau.contains("fireproximityprompt("));
+        assert_eq!(
+            unique_ids.len(),
+            rt.scenarios.len(),
+            "scenario IDs must be strictly unique"
+        );
+        assert!(!rt
+            .studio_attack_harness_luau
+            .contains("fireproximityprompt("));
         assert!(rt.studio_attack_harness_luau.contains("InputHoldBegin()"));
-        assert!(rt.studio_attack_harness_luau.contains("IsA(\"ClickDetector\")"));
-        assert!(rt.studio_attack_harness_luau.contains("UNHANDLED_SERVER_ERROR:"));
+        assert!(rt
+            .studio_attack_harness_luau
+            .contains("IsA(\"ClickDetector\")"));
+        assert!(rt
+            .studio_attack_harness_luau
+            .contains("UNHANDLED_SERVER_ERROR:"));
         assert!(rt.studio_attack_harness_luau.contains("deep, 1"));
         assert!(full_moon::parse(&rt.studio_attack_harness_luau).is_ok());
         assert!(full_moon::parse(&rt.explorer_harness_luau).is_ok());

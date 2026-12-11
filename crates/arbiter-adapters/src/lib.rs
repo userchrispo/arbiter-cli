@@ -43,12 +43,24 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
 
     // 1. Parse .blink IDL files for schema-aware binary buffer events
     for blink in &graph.blink_files {
-        parse_idl_file(&blink.source, &blink.path.to_string_lossy(), AdapterKind::BlinkIdl, &mut found, &mut seen_names);
+        parse_idl_file(
+            &blink.source,
+            &blink.path.to_string_lossy(),
+            AdapterKind::BlinkIdl,
+            &mut found,
+            &mut seen_names,
+        );
     }
 
     // 2. Parse .zap IDL files for schema-aware binary buffer events
     for zap in &graph.zap_files {
-        parse_idl_file(&zap.source, &zap.path.to_string_lossy(), AdapterKind::Zap, &mut found, &mut seen_names);
+        parse_idl_file(
+            &zap.source,
+            &zap.path.to_string_lossy(),
+            AdapterKind::Zap,
+            &mut found,
+            &mut seen_names,
+        );
     }
 
     // 3. Scan Luau scripts for Raw RemoteEvent, ByteNet/ByteNet-Max, Knit, Zap, Flamework, ProximityPrompt, ClickDetector, TeleportData
@@ -110,8 +122,14 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
                     uses_binary_buffer: false,
                     schema_fields: Vec::new(),
                 });
-            } else if trimmed.contains(".DragStart:Connect") || trimmed.contains(".DragContinue:Connect") {
-                let marker = if trimmed.contains(".DragStart") { ".DragStart" } else { ".DragContinue" };
+            } else if trimmed.contains(".DragStart:Connect")
+                || trimmed.contains(".DragContinue:Connect")
+            {
+                let marker = if trimmed.contains(".DragStart") {
+                    ".DragStart"
+                } else {
+                    ".DragContinue"
+                };
                 let name = extract_prefix_ident(trimmed, marker);
                 seen_names.insert(name.clone());
                 found.push(DiscoveredRemote {
@@ -123,8 +141,10 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
                     uses_binary_buffer: false,
                     schema_fields: Vec::new(),
                 });
-            } else if trimmed.contains("ByteNetMax.defineQuery") || trimmed.contains("defineQuery(") {
-                let name = extract_assignment_name(trimmed).unwrap_or_else(|| "ByteNetMaxQuery".into());
+            } else if trimmed.contains("ByteNetMax.defineQuery") || trimmed.contains("defineQuery(")
+            {
+                let name =
+                    extract_assignment_name(trimmed).unwrap_or_else(|| "ByteNetMaxQuery".into());
                 let schema_fields = extract_bytenet_fields(&lines, idx);
                 seen_names.insert(name.clone());
                 found.push(DiscoveredRemote {
@@ -136,8 +156,11 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
                     uses_binary_buffer: true,
                     schema_fields,
                 });
-            } else if trimmed.contains("ByteNet.definePacket") || trimmed.contains(".listen(function") {
-                let name = extract_assignment_name(trimmed).unwrap_or_else(|| "ByteNetPacket".into());
+            } else if trimmed.contains("ByteNet.definePacket")
+                || trimmed.contains(".listen(function")
+            {
+                let name =
+                    extract_assignment_name(trimmed).unwrap_or_else(|| "ByteNetPacket".into());
                 let schema_fields = extract_bytenet_fields(&lines, idx);
                 seen_names.insert(name.clone());
                 found.push(DiscoveredRemote {
@@ -184,8 +207,11 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
                     uses_binary_buffer: true,
                     schema_fields: Vec::new(),
                 });
-            } else if trimmed.contains("Networking.createEvent") || trimmed.contains("EventMiddleware") {
-                let name = extract_assignment_name(trimmed).unwrap_or_else(|| "FlameworkEvent".into());
+            } else if trimmed.contains("Networking.createEvent")
+                || trimmed.contains("EventMiddleware")
+            {
+                let name =
+                    extract_assignment_name(trimmed).unwrap_or_else(|| "FlameworkEvent".into());
                 seen_names.insert(name.clone());
                 found.push(DiscoveredRemote {
                     name,
@@ -261,7 +287,8 @@ fn parse_idl_file(
                 .to_string();
             let mut fields = Vec::new();
             let mut j = i + 1;
-            let mut depth = trimmed.matches('{').count() as i32 - trimmed.matches('}').count() as i32;
+            let mut depth =
+                trimmed.matches('{').count() as i32 - trimmed.matches('}').count() as i32;
             while j < lines.len() && (depth > 0 || j == i + 1) {
                 let l = lines[j].trim();
                 depth += l.matches('{').count() as i32 - l.matches('}').count() as i32;
@@ -424,10 +451,17 @@ ChestPrompt.Triggered:Connect(function(player) end)
 
         let remotes = discover_remotes(&graph);
         assert_eq!(remotes.len(), 6);
-        let egg = remotes.iter().find(|r| r.name == "PurchaseEgg").expect("blink");
+        let egg = remotes
+            .iter()
+            .find(|r| r.name == "PurchaseEgg")
+            .expect("blink");
         assert!(egg.uses_binary_buffer);
         assert_eq!(egg.schema_fields.len(), 2);
-        assert!(remotes.iter().any(|r| r.name == "ConfirmSwap" && r.adapter == AdapterKind::Zap));
-        assert!(remotes.iter().any(|r| r.name == "ChestPrompt" && r.adapter == AdapterKind::ProximityPrompt));
+        assert!(remotes
+            .iter()
+            .any(|r| r.name == "ConfirmSwap" && r.adapter == AdapterKind::Zap));
+        assert!(remotes
+            .iter()
+            .any(|r| r.name == "ChestPrompt" && r.adapter == AdapterKind::ProximityPrompt));
     }
 }

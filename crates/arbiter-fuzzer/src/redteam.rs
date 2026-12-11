@@ -29,10 +29,23 @@ where
     }
 }
 
-fn stable_scenario_id(goal: RedTeamGoal, technique: &str, entry_surface: &str, title: &str) -> String {
+fn stable_scenario_id(
+    goal: RedTeamGoal,
+    technique: &str,
+    entry_surface: &str,
+    title: &str,
+) -> String {
     // Deterministic 64-bit FNV-1a hash so scenario IDs stay stable across plan/goal changes
     let mut hash: u64 = 0xcbf29ce484222325;
-    for part in [goal.as_str(), "|", technique, "|", entry_surface, "|", title] {
+    for part in [
+        goal.as_str(),
+        "|",
+        technique,
+        "|",
+        entry_surface,
+        "|",
+        title,
+    ] {
         for b in part.as_bytes() {
             hash ^= *b as u64;
             hash = hash.wrapping_mul(0x100000001b3);
@@ -358,7 +371,8 @@ pub fn generate_redteam_report_with_options(
                              kill_chain: Vec<String>,
                              poc_luau: String,
                              observed_before: BTreeMap<String, f64>,
-                             remediation: String| -> Option<String> {
+                             remediation: String|
+     -> Option<String> {
         if !active_goals.contains(&goal) {
             return None;
         }
@@ -399,7 +413,12 @@ pub fn generate_redteam_report_with_options(
         let remote_events: Vec<&TraceEvent> = session
             .events
             .iter()
-            .filter(|e| matches!(e.kind, TraceEventKind::RemoteEvent | TraceEventKind::RemoteFunction))
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    TraceEventKind::RemoteEvent | TraceEventKind::RemoteFunction
+                )
+            })
             .collect();
         if remote_events.len() >= 2 {
             let mut pairs: Vec<(&TraceEvent, &TraceEvent)> = Vec::new();
@@ -414,9 +433,9 @@ pub fn generate_redteam_report_with_options(
                 }
                 let (a, b) = (win[0], win[1]);
                 if a.remote_name != b.remote_name
-                    && !pairs
-                        .iter()
-                        .any(|(pa, pb)| pa.remote_name == a.remote_name && pb.remote_name == b.remote_name)
+                    && !pairs.iter().any(|(pa, pb)| {
+                        pa.remote_name == a.remote_name && pb.remote_name == b.remote_name
+                    })
                 {
                     pairs.push((a, b));
                 }
@@ -578,7 +597,8 @@ pub fn generate_redteam_report_with_options(
 
             // 2. Heartbeat burst dupe replay (5x concurrent in same frame)
             {
-                let linked = find_linked_rules(report, &ev.remote_name, &["ARB-003", "ARB-018", "ARB-014"]);
+                let linked =
+                    find_linked_rules(report, &ev.remote_name, &["ARB-003", "ARB-018", "ARB-014"]);
                 let orig_args = ev
                     .args
                     .iter()
@@ -702,7 +722,10 @@ pub fn generate_redteam_report_with_options(
         if covered_remotes.contains(&r.name.to_ascii_lowercase()) {
             continue;
         }
-        if matches!(r.adapter, AdapterKind::ProximityPrompt | AdapterKind::ClickDetector) {
+        if matches!(
+            r.adapter,
+            AdapterKind::ProximityPrompt | AdapterKind::ClickDetector
+        ) {
             continue;
         }
         covered_remotes.insert(r.name.to_ascii_lowercase());
@@ -740,7 +763,9 @@ pub fn generate_redteam_report_with_options(
 
     let mut summary = compute_summary(&scenarios);
     summary.truncated_scenarios = truncated_scenarios;
-    let session_label = trace.map(|t| t.session_id.as_str()).unwrap_or("ledger-only");
+    let session_label = trace
+        .map(|t| t.session_id.as_str())
+        .unwrap_or("ledger-only");
     let harness = build_studio_attack_harness(
         &report.target_name,
         session_label,
@@ -792,7 +817,11 @@ fn compute_summary(scenarios: &[RedTeamScenario]) -> RedTeamSummary {
 
 pub fn apply_verification_results(report: &mut RedTeamReport, batch: &StudioVerificationBatch) {
     for res in &batch.results {
-        if let Some(sc) = report.scenarios.iter_mut().find(|s| s.id == res.scenario_id) {
+        if let Some(sc) = report
+            .scenarios
+            .iter_mut()
+            .find(|s| s.id == res.scenario_id)
+        {
             if !res.observed_before.is_empty() {
                 sc.observed_before = res.observed_before.clone();
             }
@@ -1385,7 +1414,12 @@ pub fn render_redteam_markdown(report: &RedTeamReport) -> String {
         };
         md.push_str(&format!(
             "| `{}` | `{}` | `{:?}` | `{}` | `{}` | {} |\n",
-            sc.id, sc.goal.as_str(), sc.status, sc.entry_surface, sc.technique, rules
+            sc.id,
+            sc.goal.as_str(),
+            sc.status,
+            sc.entry_surface,
+            sc.technique,
+            rules
         ));
     }
 
