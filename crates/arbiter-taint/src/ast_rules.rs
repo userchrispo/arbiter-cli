@@ -25,8 +25,8 @@
 //! by a helper), so the Coverage Ledger attributes them to their surface.
 
 use crate::ast_taint::{
-    args_of, callee_text, ident, index_key, index_view, is_economy_call, last_segment, line_of,
-    string_literal, strip, var_path, words, IndexView,
+    args_of, body_span, callee_text, ident, index_key, index_view, is_economy_call, last_segment,
+    line_of, string_literal, strip, var_path, words, IndexView,
 };
 use crate::parse_guard::with_parsed_ast;
 use full_moon::ast::{
@@ -123,7 +123,15 @@ fn analyze_ast(ast: &Ast, src: &str, script_path: &str) -> StructAnalysis {
         let anchor_text = line_code(src, anchor);
         findings.extend(race(&w.events, anchor_text));
         if !h.engine_bounded {
-            findings.extend(distance(&w.events, anchor_text, anchor));
+            // A named callback (`Connect(onPickup)`) is registered outside its body; the
+            // Coverage Ledger attributes by the body's lines, so report it there.
+            let (start, end) = body_span(body);
+            let line = if (start..=end).contains(&anchor) {
+                anchor
+            } else {
+                start
+            };
+            findings.extend(distance(&w.events, anchor_text, line));
         }
         findings.extend(datastore_writes(&w.events, &facts));
         match crate::ast_outcome::client_outcome(&view, h) {
@@ -1064,6 +1072,10 @@ mod tests {
 
         let prompt = "chest.ProximityPrompt.Triggered:Connect(function(player)\n    Inventory.Grant(player, 'Gold')\nend)\n";
         assert!(hits(prompt, StructRule::Distance).is_empty());
+
+        // A named callback is reported on its body, where the ledger looks for it.
+        let named = "local function onPickup(player, item)\n    item:Destroy()\nend\nPickup.OnServerEvent:Connect(onPickup)\n";
+        assert_eq!(hits(named, StructRule::Distance), vec![1]);
     }
 
     #[test]

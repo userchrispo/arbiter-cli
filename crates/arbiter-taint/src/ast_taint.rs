@@ -263,7 +263,7 @@ pub(crate) fn line_of(node: &impl Node) -> usize {
     node.start_position().map(|p| p.line()).unwrap_or(0)
 }
 
-fn body_span(body: &FunctionBody) -> (usize, usize) {
+pub(crate) fn body_span(body: &FunctionBody) -> (usize, usize) {
     let start = line_of(body.parameters_parentheses());
     let end = body
         .end_token()
