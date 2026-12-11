@@ -974,6 +974,42 @@ fn contains_ident(code: &str, ident: &str) -> bool {
     false
 }
 
+/// Whether `src` compares `p` against an upper cap: `p > N` / `p >= N` with a literal
+/// above 1, `p > MAX_QTY` (a name with max, limit or cap), or the mirrored `N < p`.
+/// `p > 0` and `p >= 1` are lower bounds and do not count.
+fn caps_param_above(src: &str, p: &str) -> bool {
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
+    let mut toks: Vec<String> = Vec::new();
+    let mut chars = src.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_whitespace() {
+            continue;
+        }
+        let mut tok = c.to_string();
+        if is_word(c) {
+            while let Some(&n) = chars.peek().filter(|&&n| is_word(n)) {
+                tok.push(n);
+                chars.next();
+            }
+        } else if matches!(c, '<' | '>' | '=' | '~') && chars.peek() == Some(&'=') {
+            tok.push('=');
+            chars.next();
+        }
+        toks.push(tok);
+    }
+    let is_cap = |tok: &str| {
+        if let Ok(n) = tok.parse::<f64>() {
+            return n > 1.0;
+        }
+        let low = tok.to_ascii_lowercase();
+        low.contains("max") || low.contains("limit") || low.contains("cap")
+    };
+    toks.windows(3).any(|w| {
+        (w[0] == p && matches!(w[1].as_str(), ">" | ">=") && is_cap(&w[2]))
+            || (w[2] == p && matches!(w[1].as_str(), "<" | "<=") && is_cap(&w[0]))
+    })
+}
+
 /// Source of the ModuleScript a `require` resolves to (`ServerStorage/Modules/Shop`).
 /// Rojo and folder projects key scripts by file path, so when no module has that exact
 /// path, a module whose name matches the last segment is used if it is the only one.
@@ -1316,21 +1352,24 @@ fn check_economy_nan(
         .as_deref()
         .map(|p| compact.contains(&format!("{p}~={p}")) || compact.contains(&format!("{p}=={p}")))
         .unwrap_or(false);
+    // Without a known parameter, fall back to common quantity names.
+    let named_nan = target_param.is_none()
+        && (src.contains("~= qty") || src.contains("~= amount") || src.contains("~= count"));
     if has_param_nan
-        || src.contains("~= qty")
-        || src.contains("~= amount")
-        || src.contains("~= count")
+        || named_nan
         || src.contains("math.isnan")
         || src.contains("math.isfinite")
         || src.contains("x ~= x")
     {
         mask.remove(TaintMask::MAY_BE_NAN);
     }
+    let capped = target_param
+        .as_deref()
+        .is_some_and(|p| caps_param_above(src, p));
     if src.contains("math.huge")
         || src.contains("math.isfinite")
         || src.contains("math.clamp")
-        || src.contains("> 99")
-        || src.contains("> 100")
+        || capped
     {
         mask.remove(TaintMask::MAY_BE_INF);
     }
@@ -2626,14 +2665,63 @@ end)
     }
 
     #[test]
+    fn heuristic_infinity_guard_must_cap_the_target_parameter() {
+        assert!(caps_param_above("if qty > 99 then", "qty"));
+        assert!(caps_param_above("if qty>=MAX_QTY then", "qty"));
+        assert!(caps_param_above("if 500 < qty then", "qty"));
+        assert!(!caps_param_above("if qty > 0 then", "qty"));
+        assert!(!caps_param_above("if qty >= 1 then", "qty"));
+        assert!(!caps_param_above("if level > 99 then", "qty"));
+        assert!(!caps_param_above("if myqty > 99 then", "qty"));
+
+        // An unrelated `> 99` no longer clears MAY_BE_INF in the fallback.
+        let src = "Remote.OnServerEvent:Connect(function(player, qty)\n\
+                   \x20   if player.Level > 99 then return end\n\
+                   \x20   if qty <= 0 then return end\n\
+                   \x20   profile.Data.Coins -= qty\n\
+                   end) )) broken";
+        let report = scan_project(&graph_of(vec![server_script("b", "SSS/B", src)]));
+        let f = report
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "ARB-001")
+            .unwrap();
+        assert!(
+            f.remaining_taint.iter().any(|l| l == "MAY_BE_INF"),
+            "{:?}",
+            f.remaining_taint
+        );
+        let capped = src.replace("qty <= 0", "qty <= 0 or qty > 50");
+        let report = scan_project(&graph_of(vec![server_script("b", "SSS/B", &capped)]));
+        let f = report
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "ARB-001")
+            .unwrap();
+        assert!(
+            !f.remaining_taint.iter().any(|l| l == "MAY_BE_INF"),
+            "{:?}",
+            f.remaining_taint
+        );
+    }
+
+    #[test]
     fn only_ast_engine_findings_are_marked_ast_verified() {
         let src = "local DataStore = game:GetService(\"DataStoreService\"):GetDataStore(\"d\")\n\
                    Remote.OnServerEvent:Connect(function(player, newName)\n\
                    \x20   DataStore:SetAsync(player.UserId, newName)\n\
                    end)\n";
         let report = scan_project(&graph_of(vec![server_script("a", "SSS/A", src)]));
-        let utf8 = report.findings.iter().find(|f| f.rule_id == "ARB-002").unwrap();
-        let pcall = report.findings.iter().find(|f| f.rule_id == "ARB-015").unwrap();
+        let utf8 = report
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "ARB-002")
+            .unwrap();
+        let pcall = report
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "ARB-015")
+            .unwrap();
         assert!(utf8.ast_verified, "ARB-002 comes from the AST engine");
         assert!(!pcall.ast_verified, "ARB-015 is a line heuristic");
     }
