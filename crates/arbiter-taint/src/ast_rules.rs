@@ -14,8 +14,10 @@
 //!   value, or a call to a lock/acquire helper.
 //! - **ARB-004.** A chest/pickup/collect/harvest handler with no distance check
 //!   (`.Magnitude`, `:GetPivot()`, `:DistanceFromCharacter()`, a distance/range helper).
-//!   Prompt and click-detector handlers are skipped: Roblox enforces their activation
-//!   distance.
+//!   `ProximityPrompt.Triggered` handlers are skipped: it is the one event whose
+//!   activation distance the server checks. ClickDetector clicks, prompt hold events,
+//!   DragDetector events and `Touched` get no server check, so one of those that
+//!   grants value or performs a pickup needs its own distance check.
 //! - **ARB-006.** The `ProcessReceipt` callback (or a function it calls) never reads
 //!   `PurchaseId`.
 //! - **ARB-015.** Each `SetAsync` / `UpdateAsync` / `IncrementAsync` / `RemoveAsync` on a
@@ -25,8 +27,8 @@
 //! by a helper), so the Coverage Ledger attributes them to their surface.
 
 use crate::ast_taint::{
-    args_of, callee_text, ident, index_key, index_view_with, is_economy_call, last_segment,
-    line_of, string_literal, strip, var_path, words, IndexView, Registrar,
+    args_of, callee_text, ident, index_key, index_view_with, is_currency_target, is_economy_call,
+    last_segment, line_of, string_literal, strip, var_path, words, IndexView, Registrar,
 };
 use crate::parse_guard::with_parsed_ast;
 use full_moon::ast::{
@@ -53,6 +55,9 @@ pub(crate) enum StructRule {
     EconomyDistance,
     /// ARB-019
     ClientOutcome,
+    /// ARB-004, instance variant: a click, prompt-hold, drag or touch handler that
+    /// grants value with no distance check.
+    InstanceDistance,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,7 +138,9 @@ fn analyze_ast(
         let anchor = h.anchor_line;
         let anchor_text = line_code(src, anchor);
         findings.extend(race(&w.events, anchor_text));
-        if !h.engine_bounded {
+        if h.instance_event {
+            findings.extend(instance_distance(&w.events, anchor_text, anchor));
+        } else if !h.engine_bounded {
             findings.extend(distance(&w.events, anchor_text, anchor));
         }
         findings.extend(datastore_writes(&w.events, &facts));
@@ -339,6 +346,45 @@ fn distance(events: &[Event], anchor_text: &str, anchor: usize) -> Option<Struct
     };
     Some(StructFinding {
         rule,
+        line: anchor,
+        method: None,
+        target: None,
+    })
+}
+
+/// ARB-004 for client-triggered instances: the engine checks no distance on clicks,
+/// prompt hold events, drags or touches, so one that grants value (an economy call,
+/// or a write to a currency field) or performs a pickup needs a check of its own.
+/// A server region query (`GetPartsInPart`, `GetTouchingParts`) counts as one.
+fn instance_distance(events: &[Event], anchor_text: &str, anchor: usize) -> Option<StructFinding> {
+    let validated = has_distance_check(events)
+        || events.iter().any(|e| {
+            matches!(&e.kind, Kind::Call { name, .. }
+                if matches!(last_segment(name), "GetPartsInPart" | "GetPartBoundsInRadius" | "GetPartBoundsInBox" | "GetTouchingParts"))
+        });
+    if validated {
+        return None;
+    }
+    let on_path = |e: &&Event| !e.deferred;
+    let economy_call = events
+        .iter()
+        .filter(on_path)
+        .any(|e| matches!(&e.kind, Kind::Call { name, .. } if is_economy_call(last_segment(name))));
+    let writes = events
+        .iter()
+        .filter(on_path)
+        .any(|e| matches!(e.kind, Kind::Assign { .. } | Kind::CurrencyUpdate));
+    let currency_field = events.iter().filter(on_path).any(|e| match &e.kind {
+        Kind::Index(k) => is_currency_target(k),
+        Kind::Call { name, receiver, .. } => name == "SetAttribute" && is_currency_target(receiver),
+        _ => false,
+    });
+    let pickup = action_text(events, anchor_text).any(|t| mentions_any(t, &PICKUP_ACTIONS));
+    if !(economy_call || (writes && currency_field) || pickup) {
+        return None;
+    }
+    Some(StructFinding {
+        rule: StructRule::InstanceDistance,
         line: anchor,
         method: None,
         target: None,
@@ -593,6 +639,9 @@ enum Kind {
     Condition(Vec<String>),
     /// An assignment to a non-local variable or field, by its root name.
     Assign { root: String, truthy: bool },
+    /// A write to a currency field (`player.leaderstats.Coins.Value += 1`, `= n`).
+    /// Kept apart from `Assign` so it never counts as setting a lock.
+    CurrencyUpdate,
 }
 
 #[derive(Debug, Clone)]
@@ -731,6 +780,9 @@ impl<'a, 'v> Walker<'a, 'v> {
                 }
                 for (i, v) in a.variables().iter().enumerate() {
                     self.var(v);
+                    if var_path(v).is_some_and(|p| p.split('.').skip(1).any(is_currency_target)) {
+                        self.emit(Kind::CurrencyUpdate, line);
+                    }
                     let Some(root) = var_root(v) else { continue };
                     if self.is_local(&root) {
                         continue;
@@ -744,6 +796,11 @@ impl<'a, 'v> Walker<'a, 'v> {
             Stmt::CompoundAssignment(c) => {
                 self.expr(c.rhs());
                 self.var(c.lhs());
+                let currency =
+                    var_path(c.lhs()).is_some_and(|p| p.split('.').skip(1).any(is_currency_target));
+                if currency {
+                    self.emit(Kind::CurrencyUpdate, line);
+                }
             }
             Stmt::FunctionCall(call) => {
                 let suffixes: Vec<&'a Suffix> = call.suffixes().collect();
@@ -1073,8 +1130,38 @@ mod tests {
         let two = "A.OnServerEvent:Connect(function(p, c)\n    local d = (p.Character:GetPivot().Position - c.Position).Magnitude\nend)\nPickup.OnServerEvent:Connect(function(p, item)\n    item:Destroy()\nend)\n";
         assert_eq!(hits(two, StructRule::Distance), vec![4]);
 
+        // Triggered is the one prompt event whose distance the server checks.
         let prompt = "chest.ProximityPrompt.Triggered:Connect(function(player)\n    Inventory.Grant(player, 'Gold')\nend)\n";
         assert!(hits(prompt, StructRule::Distance).is_empty());
+        assert!(hits(prompt, StructRule::InstanceDistance).is_empty());
+    }
+
+    #[test]
+    fn clicks_prompt_holds_and_touches_get_no_free_distance_check() {
+        // ClickDetector: "the server performs no checks on any event".
+        let click = "Button.ClickDetector.MouseClick:Connect(function(player)\n    player.leaderstats.Coins.Value += 50\nend)\n";
+        assert_eq!(hits(click, StructRule::InstanceDistance), vec![1]);
+        // The hold events carry no distance or HoldDuration check.
+        let hold = "Prompt.PromptButtonHoldEnded:Connect(function(player)\n    Inventory.Grant(player, 'Gold')\nend)\n";
+        assert_eq!(hits(hold, StructRule::InstanceDistance), vec![1]);
+        // A client can make the server see a touch from anywhere.
+        let touch = "coin.Touched:Connect(function(hit)\n    local player = Players:GetPlayerFromCharacter(hit.Parent)\n    if player then PlayerData.addCoins(player, 1) coin:Destroy() end\nend)\n";
+        assert_eq!(hits(touch, StructRule::InstanceDistance), vec![1]);
+
+        // A server distance check or region query is enough.
+        let set = "Button.ClickDetector.MouseClick:Connect(function(player)\n    local cash = player.leaderstats.Cash\n    player.leaderstats.Cash.Value = cash.Value + 50\nend)\n";
+        assert_eq!(hits(set, StructRule::InstanceDistance), vec![1]);
+
+        let checked = "Button.ClickDetector.MouseClick:Connect(function(player)\n    if player:DistanceFromCharacter(Button.Position) > 12 then return end\n    player.leaderstats.Coins.Value += 50\nend)\n";
+        assert!(hits(checked, StructRule::InstanceDistance).is_empty());
+        let region = "pad.Touched:Connect(function(hit)\n    local parts = workspace:GetPartsInPart(pad)\n    PlayerData.addCoins(player, 1)\nend)\n";
+        assert!(hits(region, StructRule::InstanceDistance).is_empty());
+
+        // Handlers that grant nothing (doors, sounds, kill bricks) are left alone.
+        let door = "Door.ClickDetector.MouseClick:Connect(function(player)\n    Door.Transparency = 0.5\nend)\n";
+        assert!(hits(door, StructRule::InstanceDistance).is_empty());
+        let kill = "lava.Touched:Connect(function(hit)\n    local h = hit.Parent:FindFirstChild('Humanoid')\n    if h then h.Health = 0 end\nend)\n";
+        assert!(hits(kill, StructRule::InstanceDistance).is_empty());
     }
 
     #[test]

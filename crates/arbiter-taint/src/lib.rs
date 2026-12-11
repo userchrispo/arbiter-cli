@@ -230,7 +230,7 @@ pub fn all_rules() -> Vec<RuleMetadata> {
             name: "Missing server-side distance validation",
             category: "Authorization",
             severity: Severity::High,
-            summary: "World interaction remote trusts client pickup/chest/hit trigger without checking HumanoidRootPart Magnitude on the server. Sell/buy/claim remotes tied to a stall, NPC or pad get a Medium advisory variant.",
+            summary: "World interaction remote trusts client pickup/chest/hit trigger without checking HumanoidRootPart Magnitude on the server; ClickDetector, prompt-hold, DragDetector and Touched rewards too, since the engine checks distance only for ProximityPrompt.Triggered. Sell/buy/claim remotes tied to a stall, NPC or pad get a Medium advisory variant.",
         },
         RuleMetadata {
             id: "ARB-005",
@@ -928,11 +928,16 @@ fn strip_comments_preserving_lines(source: &str) -> String {
 }
 
 /// Line markers that open a client-triggerable server handler.
-const HANDLER_MARKERS: [&str; 7] = [
+const HANDLER_MARKERS: [&str; 12] = [
     ".OnServerEvent",
     ".OnServerInvoke",
     ".Triggered",
     ".MouseClick",
+    ".RightMouseClick",
+    ".PromptButtonHoldBegan",
+    ".PromptButtonHoldEnded",
+    ".TriggerEnded",
+    ".Touched:",
     ".listen(",
     ".SetCallback(",
     ".Client:",
@@ -1399,6 +1404,7 @@ fn analyze_script(
                         StructRule::Race => "ARB-003",
                         StructRule::Distance => "ARB-004",
                         StructRule::EconomyDistance => "ARB-004/economy",
+                        StructRule::InstanceDistance => "ARB-004/instance",
                         StructRule::DataStorePcall => "ARB-015",
                         StructRule::ClientOutcome => "ARB-019",
                     };
@@ -2432,6 +2438,14 @@ fn structural_rule_finding(
             Severity::High,
             "World pickup/chest remote grants rewards without verifying server-side HumanoidRootPart distance.".into(),
             "Compute (root.Position - target.Position).Magnitude <= MAX_INTERACT_STUDS on the server before granting rewards.",
+            mask_to_labels(TaintMask::UNVERIFIED_DIST),
+        ),
+        "ARB-004/instance" => (
+            "Click, prompt-hold or touch reward without a distance check".into(),
+            "Authorization",
+            Severity::High,
+            "This ClickDetector, ProximityPrompt hold, DragDetector or Touched handler grants value without checking on the server that the player is near the object. Roblox checks distance only for ProximityPrompt.Triggered; an exploiting client can fire the other events from anywhere, even with MaxActivationDistance or Enabled set.".into(),
+            "Check (root.Position - part.Position).Magnitude <= MAX_INTERACT_STUDS on the server before granting (for Touched, use the touching character's HumanoidRootPart), and add a per-player cooldown.",
             mask_to_labels(TaintMask::UNVERIFIED_DIST),
         ),
         "ARB-004/economy" => (

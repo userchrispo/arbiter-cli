@@ -10,6 +10,9 @@ pub enum AdapterKind {
     ProximityPrompt,
     ClickDetector,
     DragDetector,
+    /// A server `BasePart.Touched` connection. Clients can report touches from any
+    /// distance, so these count as client-triggerable.
+    Touched,
     BlinkIdl,
     ByteNet,
     ByteNetMax,
@@ -142,8 +145,17 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
                     false,
                     Vec::new(),
                 );
-            } else if trimmed.contains(".Triggered:Connect") {
-                let name = resolve(surface_name_before(trimmed, ".Triggered"));
+            } else if let Some(marker) = [
+                ".Triggered:Connect",
+                ".PromptButtonHoldBegan:Connect",
+                ".PromptButtonHoldEnded:Connect",
+                ".TriggerEnded:Connect",
+            ]
+            .into_iter()
+            .find(|m| trimmed.contains(m))
+            {
+                let event = marker.trim_end_matches(":Connect");
+                let name = resolve(surface_name_before(trimmed, event));
                 push(
                     name,
                     AdapterKind::ProximityPrompt,
@@ -153,8 +165,15 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
                     false,
                     Vec::new(),
                 );
-            } else if trimmed.contains(".MouseClick:Connect") {
-                let name = resolve(surface_name_before(trimmed, ".MouseClick"));
+            } else if trimmed.contains(".MouseClick:Connect")
+                || trimmed.contains(".RightMouseClick:Connect")
+            {
+                let event = if trimmed.contains(".RightMouseClick") {
+                    ".RightMouseClick"
+                } else {
+                    ".MouseClick"
+                };
+                let name = resolve(surface_name_before(trimmed, event));
                 push(
                     name,
                     AdapterKind::ClickDetector,
@@ -166,16 +185,30 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
                 );
             } else if trimmed.contains(".DragStart:Connect")
                 || trimmed.contains(".DragContinue:Connect")
+                || trimmed.contains(".DragEnd:Connect")
             {
                 let marker = if trimmed.contains(".DragStart") {
                     ".DragStart"
-                } else {
+                } else if trimmed.contains(".DragContinue") {
                     ".DragContinue"
+                } else {
+                    ".DragEnd"
                 };
                 let name = resolve(surface_name_before(trimmed, marker));
                 push(
                     name,
                     AdapterKind::DragDetector,
+                    handler,
+                    idx,
+                    extract_function_params(trimmed),
+                    false,
+                    Vec::new(),
+                );
+            } else if trimmed.contains(".Touched:Connect") {
+                let name = resolve(surface_name_before(trimmed, ".Touched"));
+                push(
+                    name,
+                    AdapterKind::Touched,
                     handler,
                     idx,
                     extract_function_params(trimmed),
@@ -629,6 +662,9 @@ local MovePacket = ByteNet.definePacket({
     })
 })
 ChestPrompt.Triggered:Connect(function(player) end)
+HoldPrompt.PromptButtonHoldEnded:Connect(function(player) end)
+CashButton.RightMouseClick:Connect(function(player) end)
+Coin.Touched:Connect(function(hit) end)
 "#
                 .into(),
                 top_service: "ServerScriptService".into(),
@@ -649,7 +685,11 @@ ChestPrompt.Triggered:Connect(function(player) end)
         };
 
         let remotes = discover_remotes(&graph);
-        assert_eq!(remotes.len(), 6);
+        assert_eq!(remotes.len(), 9);
+        let kind = |n: &str| remotes.iter().find(|r| r.name == n).map(|r| r.adapter);
+        assert_eq!(kind("HoldPrompt"), Some(AdapterKind::ProximityPrompt));
+        assert_eq!(kind("CashButton"), Some(AdapterKind::ClickDetector));
+        assert_eq!(kind("Coin"), Some(AdapterKind::Touched));
         let egg = remotes
             .iter()
             .find(|r| r.name == "PurchaseEgg")

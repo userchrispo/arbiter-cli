@@ -65,7 +65,10 @@ fn build_plan(report: &ScanReport, model: GameModel, mode: FuzzMode) -> FuzzPlan
     let is_remote = |t: &RemoteTarget| {
         !matches!(
             t.adapter,
-            AdapterKind::ProximityPrompt | AdapterKind::ClickDetector | AdapterKind::DragDetector
+            AdapterKind::ProximityPrompt
+                | AdapterKind::ClickDetector
+                | AdapterKind::DragDetector
+                | AdapterKind::Touched
         )
     };
     let remote_count = model.remotes.len();

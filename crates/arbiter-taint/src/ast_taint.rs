@@ -550,8 +550,13 @@ enum ParamLayout {
     PlayerFirst,
     /// `function(data, player)`: ByteNet `listen`.
     PlayerLast,
-    /// Prompts and click/drag detectors: only the player is passed.
+    /// `ProximityPrompt.Triggered`: only the player is passed, and the server checks
+    /// the activation distance.
     NoClientParams,
+    /// Clicks, prompt hold events, drags and touches: no client data is passed, but
+    /// the server checks no distance, so an exploiting client can fire them from
+    /// anywhere (Creator Docs, "Client-triggered instances").
+    InstanceEvent,
 }
 
 struct HandlerSite<'a> {
@@ -1098,9 +1103,18 @@ impl<'a> ScriptIndex<'a> {
                 }
                 let layout = match before.as_deref() {
                     Some("OnServerEvent") => ParamLayout::PlayerFirst,
-                    Some("Triggered" | "MouseClick" | "DragStart" | "DragContinue" | "DragEnd") => {
-                        ParamLayout::NoClientParams
-                    }
+                    Some("Triggered") => ParamLayout::NoClientParams,
+                    Some(
+                        "MouseClick"
+                        | "RightMouseClick"
+                        | "DragStart"
+                        | "DragContinue"
+                        | "DragEnd"
+                        | "PromptButtonHoldBegan"
+                        | "PromptButtonHoldEnded"
+                        | "TriggerEnded"
+                        | "Touched",
+                    ) => ParamLayout::InstanceEvent,
                     _ => return,
                 };
                 (layout, args_of(m.args()))
@@ -2099,7 +2113,7 @@ impl<'a, 's> Analyzer<'a, 's> {
             ParamLayout::PlayerLast => {
                 params.pop();
             }
-            ParamLayout::NoClientParams => params.clear(),
+            ParamLayout::NoClientParams | ParamLayout::InstanceEvent => params.clear(),
         }
 
         let mut state = State::default();
@@ -3556,9 +3570,12 @@ pub(crate) struct HandlerView<'a> {
     pub anchor_line: usize,
     /// `None` when the callback could not be resolved in this script.
     pub body: Option<&'a FunctionBody>,
-    /// Prompts and click/drag detectors: Roblox enforces the activation distance and
-    /// passes no client arguments.
+    /// `ProximityPrompt.Triggered`: Roblox enforces the activation distance and passes
+    /// no client arguments.
     pub engine_bounded: bool,
+    /// Click, prompt-hold, drag and touch events: no client arguments, and no
+    /// distance check by the engine.
+    pub instance_event: bool,
     /// Parameters that carry client data (all but the player).
     pub client_params: Vec<String>,
 }
@@ -3614,12 +3631,13 @@ pub(crate) fn index_view_with<'a>(
                         let n = params.len().saturating_sub(1);
                         params.into_iter().take(n).collect()
                     }
-                    ParamLayout::NoClientParams => Vec::new(),
+                    ParamLayout::NoClientParams | ParamLayout::InstanceEvent => Vec::new(),
                 };
                 HandlerView {
                     anchor_line: s.anchor_line,
                     body: s.body,
                     engine_bounded: s.layout == ParamLayout::NoClientParams,
+                    instance_event: s.layout == ParamLayout::InstanceEvent,
                     client_params,
                 }
             })

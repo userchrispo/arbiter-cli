@@ -772,7 +772,10 @@ pub fn generate_redteam_report_with_options(
         }
         if matches!(
             r.adapter,
-            AdapterKind::ProximityPrompt | AdapterKind::ClickDetector
+            AdapterKind::ProximityPrompt
+                | AdapterKind::ClickDetector
+                | AdapterKind::DragDetector
+                | AdapterKind::Touched
         ) {
             continue;
         }

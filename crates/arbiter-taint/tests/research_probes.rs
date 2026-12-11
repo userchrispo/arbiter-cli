@@ -217,3 +217,35 @@ fn client_repeat_count_and_loop_limit_need_a_cap() {
     );
     assert!(availability("rep_capped.server.luau", "ARB-021").is_empty());
 }
+
+// -- ARB-004: clicks and touches get no distance check from the engine --------------
+
+fn instance_distance(name: &str) -> Vec<usize> {
+    let report = scan(name);
+    rule(&report, "ARB-004")
+        .into_iter()
+        .filter(|f| f.title.starts_with("Click, prompt-hold or touch"))
+        .map(|f| f.line)
+        .collect()
+}
+
+#[test]
+fn click_and_touch_rewards_need_a_server_distance_check() {
+    // An exploit fires the ClickDetector from across the map: +100 cash per click.
+    assert_eq!(instance_distance("click_reward.server.luau"), vec![2]);
+    // A client can report a touch on every coin without moving.
+    assert_eq!(instance_distance("touch_coin.server.luau"), vec![3]);
+    assert!(instance_distance("touch_checked.server.luau").is_empty());
+    // Triggered is the one event whose distance the server checks.
+    assert!(rule(&scan("prompt_triggered.server.luau"), "ARB-004").is_empty());
+
+    // The touch handler is a surface in the Coverage Ledger.
+    let report = scan("touch_coin.server.luau");
+    let rows: Vec<_> = report
+        .coverage_ledger
+        .entries
+        .iter()
+        .map(|s| (s.adapter.as_str(), format!("{:?}", s.status)))
+        .collect();
+    assert_eq!(rows, vec![("Touched", "Vulnerable".to_string())]);
+}
