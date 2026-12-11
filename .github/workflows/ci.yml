@@ -2,11 +2,17 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # Work branches are checked too, so they are known good before they are merged.
+    branches: [main, "claude/**"]
   pull_request:
 
 permissions:
   contents: read
+
+# A newer push to the same branch replaces a run still in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always

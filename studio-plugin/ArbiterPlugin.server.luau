@@ -333,7 +333,7 @@ local function applyVerifiedPatch(robloxPath: string, patchedSource: string, exp
 			return false,
 				"Not a DataModel path: "
 					.. robloxPath
-					.. " is a file from a Rojo or file scan. Apply it on disk with `arbiter patch --apply` and let Rojo sync it."
+					.. " is a file path. Send the patch's studio_path, or apply it on disk with `arbiter patch --apply`."
 		end
 		return false, "Script not found in DataModel: " .. robloxPath
 	end

@@ -48,18 +48,26 @@ host is not left waiting.
 }
 ```
 
-`roblox_path`, `patched_source` and `original_source` correspond to the fields
-of the same name in each entry of `arbiter patch --json`. A host should forward
-`original_source` unchanged. `roblox_path` and `patched_source` must be strings.
-`original_source` must be a string, or absent or `null` (the unverified case
-below); any other value is refused as malformed.
+`patched_source` and `original_source` correspond to the fields of the same
+name in each entry of `arbiter patch --json`, and the command's `roblox_path` is
+that entry's `studio_path`. A host should forward `original_source` unchanged.
+`roblox_path` and `patched_source` must be strings. `original_source` must be a
+string, or absent or `null` (the unverified case below); any other value is
+refused as malformed.
 
-`roblox_path` is a `/`-separated DataModel path, as `arbiter` reports it for
-`.rbxl` and `.rbxlx` scans. Rojo-folder and single-file scans report the
-file's path on disk instead (for example `src/server/Shop.server.luau`). The
-plugin cannot map that to an instance, so it refuses such a patch with a
-`Not a DataModel path` message. Apply those patches on disk with
-`arbiter patch --apply` and let Rojo sync them.
+`roblox_path` is a `/`-separated DataModel path. `studio_path` equals the
+entry's `roblox_path` when the scan read a place file or a Rojo project. A plain
+folder or a single `.luau` file has no instance tree, so its `roblox_path` is a
+file path; `studio_path` then maps it the way `rojo init`'s default project
+syncs it (`src/server/Shop.server.luau` -> `ServerScriptService/Server/Shop`,
+`src/client` -> `StarterPlayer/StarterPlayerScripts/Client`, `src/shared` ->
+`ReplicatedStorage/Shared`), or from a folder named after a service. That
+mapping is a best guess: if no script there has `original_source`, the plugin
+refuses the patch rather than writing elsewhere. Entries written by older
+versions have no `studio_path`. If a host sends a file path anyway (one ending
+in `.lua` or `.luau` that matches no script), the plugin refuses it with a
+`Not a DataModel path` message; apply such a patch on disk with
+`arbiter patch --apply`.
 
 - **With `original_source` (verified).** The plugin looks at every script at
   `roblox_path` and picks the one whose current editor source equals
