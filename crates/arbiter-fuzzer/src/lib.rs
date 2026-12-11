@@ -794,7 +794,7 @@ mod tests {
         let collusion_src = rt_collusion.collusion_harness_luau.as_deref().unwrap();
         assert!(arbiter_taint::luau_parses(collusion_src));
         assert!(collusion_src.contains("RunService:IsServer()"));
-        assert!(collusion_src.contains("FindFirstChild(\"BuyPet\", true)"));
+        assert!(collusion_src.contains("arbiterFindRemote(\"BuyPet\")"));
         assert!(collusion_src.contains("snapshotsDiffer(beforeA, afterA)"));
 
         // Slash-delimited path with dotted remote name keeps full remote name intact
@@ -811,7 +811,7 @@ mod tests {
             .collusion_harness_luau
             .as_deref()
             .unwrap()
-            .contains("FindFirstChild(\"Trade.Confirm\", true)"));
+            .contains("arbiterFindRemote(\"Trade.Confirm\")"));
 
         let ci_dir = std::env::temp_dir().join("arbiter_ci_regression_test");
         let _ = std::fs::remove_dir_all(&ci_dir);
