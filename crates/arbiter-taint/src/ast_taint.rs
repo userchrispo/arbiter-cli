@@ -81,12 +81,38 @@ pub(crate) struct AstFinding {
 }
 
 /// A client-triggerable handler and the source lines its code occupies.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct HandlerSpan {
     /// Line of the registration (`Connect`, `OnServerInvoke =`, Knit method header).
     pub anchor_line: usize,
     pub start_line: usize,
     pub end_line: usize,
+    /// One action of a dispatcher (`Intent:BuyHook`): a function registered in the
+    /// dispatcher's handler table, here or in another script.
+    pub action: Option<String>,
+    /// Set when this handler forwards its arguments to a function looked up by a
+    /// client-chosen key (`handlers[action](player, payload)`).
+    pub dispatch: Option<Dispatch>,
+}
+
+/// An action-dispatch table: one remote whose handler calls `table[action]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Dispatch {
+    /// Instance name of the dispatcher's remote (`Intent`), used to label actions.
+    pub remote: String,
+    /// Functions that store into the table (`PlayerService.onIntent(name, fn)`), by
+    /// their last name segment (`onIntent`).
+    pub registrars: Vec<String>,
+    /// Actions registered in the dispatcher's own script (`handlers.Buy = fn`).
+    pub local_actions: usize,
+}
+
+/// A function that registers actions into a dispatch table, and the remote they
+/// become actions of. Calls `<anything>.<method>("Name", fn)` register action `Name`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Registrar {
+    pub method: String,
+    pub remote: String,
 }
 
 #[derive(Debug, Clone)]
@@ -101,7 +127,28 @@ pub(crate) struct AstAnalysis {
 /// Parses and analyzes `src` on its own. Returns `None` when it does not parse.
 #[cfg(test)]
 pub(crate) fn analyze(src: &str, sanitizers: &[String]) -> Option<AstAnalysis> {
-    analyze_in_project(src, "", sanitizers, &|_| None, &|_| Vec::new())
+    analyze_in_project(src, "", sanitizers, &|_| None, &|_| Vec::new(), &[])
+}
+
+/// Registrars of the action-dispatch tables in `src`: for `Intent.OnServerEvent`
+/// calling `handlers[action](player, payload)`, every function of the script that
+/// stores into `handlers` (`PlayerService.onIntent`). Empty when `src` does not parse.
+pub(crate) fn find_registrars(src: &str, script_path: &str) -> Vec<Registrar> {
+    crate::parse_guard::with_parsed_ast(src, |ast| {
+        let program = Program::new(vec![(ast, script_path)]);
+        program.units[0]
+            .sites
+            .iter()
+            .filter_map(|s| s.dispatch.as_ref())
+            .flat_map(|d| {
+                d.registrars.iter().map(|m| Registrar {
+                    method: m.clone(),
+                    remote: d.remote.clone(),
+                })
+            })
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// Most ModuleScripts followed from one script (directly or through other modules).
@@ -119,6 +166,8 @@ const MAX_LISTENERS: usize = 4;
 /// `peers` returns other server scripts (path, source) that may define a cross-script
 /// key: the Roblox path of a bindable this script fires (`ServerStorage/Spend`), or a
 /// `_G.Name` / `shared.Name` function it calls.
+/// `registrars` (from [`find_registrars`] over the project) turn calls such as
+/// `PlayerService.onIntent("BuyHook", fn)` into handlers of the `Intent:BuyHook` action.
 /// Returns `None` when `src` does not parse.
 pub(crate) fn analyze_in_project(
     src: &str,
@@ -126,11 +175,13 @@ pub(crate) fn analyze_in_project(
     sanitizers: &[String],
     modules: &(dyn Fn(&str) -> Option<String> + Sync),
     peers: &(dyn Fn(&str) -> Vec<(String, String)> + Sync),
+    registrars: &[Registrar],
 ) -> Option<AstAnalysis> {
     use crate::parse_guard::{with_parsed_ast, with_parsed_asts};
     let sanitizers = sanitizers.to_vec();
+    let registrars = registrars.to_vec();
     let (alone, requires, keys) = with_parsed_ast(src, |ast| {
-        let program = Program::new(vec![(ast, script_path)]);
+        let program = Program::with_registrars(vec![(ast, script_path)], &registrars);
         let u = &program.units[0];
         let requires: Vec<String> = u.imports.values().cloned().collect();
         let keys = u.cross_script_keys.clone();
@@ -204,7 +255,7 @@ pub(crate) fn analyze_in_project(
                 units.push((ast, path));
             }
         }
-        analyze_program(&Program::new(units), &sanitizers)
+        analyze_program(&Program::with_registrars(units, &registrars), &sanitizers)
     });
     Some(analysis.unwrap_or(alone))
 }
@@ -221,6 +272,8 @@ fn analyze_program(program: &Program<'_>, sanitizers: &[String]) -> AstAnalysis 
                 anchor_line: site.anchor_line,
                 start_line: site.anchor_line,
                 end_line: site.anchor_line,
+                action: site.action.clone(),
+                dispatch: site.dispatch.clone(),
             });
             continue;
         };
@@ -231,6 +284,8 @@ fn analyze_program(program: &Program<'_>, sanitizers: &[String]) -> AstAnalysis 
             anchor_line: site.anchor_line,
             start_line,
             end_line,
+            action: site.action.clone(),
+            dispatch: site.dispatch.clone(),
         });
         let mut analyzer = Analyzer::new(program, sanitizers);
         let handler_findings = analyzer.run_handler(site, body);
@@ -492,6 +547,19 @@ struct HandlerSite<'a> {
     anchor_line: usize,
     body: Option<&'a FunctionBody>,
     layout: ParamLayout,
+    /// Instance name of the remote or prompt the handler is registered on, when known.
+    surface: Option<String>,
+    action: Option<String>,
+    dispatch: Option<Dispatch>,
+}
+
+/// A registration whose callback is resolved once every function of the script is known.
+struct Pending<'a> {
+    line: usize,
+    cb: PendingCallback<'a>,
+    layout: ParamLayout,
+    surface: Option<String>,
+    action: Option<String>,
 }
 
 #[derive(Default)]
@@ -500,7 +568,14 @@ struct ScriptIndex<'a> {
     script_path: String,
     functions: HashMap<String, &'a FunctionBody>,
     sites: Vec<HandlerSite<'a>>,
-    pending: Vec<(usize, PendingCallback<'a>, ParamLayout)>,
+    pending: Vec<Pending<'a>>,
+    /// Registrars known from the dispatcher pre-pass (method name -> remote name).
+    registrars: HashMap<String, String>,
+    /// Functions stored into table fields: `T.Buy = fn`, `T["Buy"] = fn`,
+    /// `local T = { Buy = fn }` as (table, key, callback, line).
+    table_fields: Vec<(String, String, PendingCallback<'a>, usize)>,
+    /// Locals bound to a remote fetched by name: `local intent = Net.remote("Intent")`.
+    remote_names: HashMap<String, String>,
     /// Locals bound to instances: `local RS = game:GetService("ReplicatedStorage")`.
     instances: HashMap<String, String>,
     /// Locals bound to required ModuleScripts, by the module's Roblox path.
@@ -527,11 +602,19 @@ struct Program<'a> {
 
 impl<'a> Program<'a> {
     fn new(asts: Vec<(&'a Ast, &str)>) -> Self {
+        Self::with_registrars(asts, &[])
+    }
+
+    fn with_registrars(asts: Vec<(&'a Ast, &str)>, registrars: &[Registrar]) -> Self {
         let mut units = Vec::new();
         let mut unit_of = HashMap::new();
         for (ast, path) in asts {
             let mut index = ScriptIndex {
                 script_path: path.to_string(),
+                registrars: registrars
+                    .iter()
+                    .map(|r| (r.method.clone(), r.remote.clone()))
+                    .collect(),
                 ..ScriptIndex::default()
             };
             index.collect(ast.nodes());
@@ -659,19 +742,108 @@ impl<'a> ScriptIndex<'a> {
                 self.bindable_listeners.push((path, body));
             }
         }
-        for (anchor_line, cb, layout) in std::mem::take(&mut self.pending) {
-            let body = match cb {
-                PendingCallback::Body(b) => Some(b),
-                PendingCallback::Named(n) => self.functions.get(&n).copied(),
-                PendingCallback::Unknown => None,
-            };
+        for p in std::mem::take(&mut self.pending) {
+            let body = self.resolve_callback(p.cb);
             self.sites.push(HandlerSite {
-                anchor_line,
+                anchor_line: p.line,
                 body,
-                layout,
+                layout: p.layout,
+                surface: p.surface,
+                action: p.action,
+                dispatch: None,
             });
         }
+        self.find_dispatch_tables();
         self.sites.sort_by_key(|s| s.anchor_line);
+    }
+
+    fn resolve_callback(&self, cb: PendingCallback<'a>) -> Option<&'a FunctionBody> {
+        match cb {
+            PendingCallback::Body(b) => Some(b),
+            PendingCallback::Named(n) => self.functions.get(&n).copied(),
+            PendingCallback::Unknown => None,
+        }
+    }
+
+    /// Marks handlers that dispatch on a client-chosen key, finds the functions that
+    /// fill their table, and adds the table's same-script entries as action handlers.
+    fn find_dispatch_tables(&mut self) {
+        let mut actions = Vec::new();
+        for i in 0..self.sites.len() {
+            let site = &self.sites[i];
+            let (Some(body), ParamLayout::PlayerFirst) = (site.body, site.layout) else {
+                continue;
+            };
+            let client: Vec<String> = body
+                .parameters()
+                .iter()
+                .skip(1)
+                .filter_map(|p| match p {
+                    Parameter::Name(n) => Some(ident(n)),
+                    _ => None,
+                })
+                .collect();
+            let Some(table) = dispatch_table(body.block(), &client) else {
+                continue;
+            };
+            let remote = site
+                .surface
+                .clone()
+                .unwrap_or_else(|| last_segment(&table).to_string());
+            let mut registrars: Vec<String> = self
+                .functions
+                .iter()
+                .filter(|(_, f)| stores_param_into(f, &table))
+                .map(|(name, _)| last_segment(name).to_string())
+                .collect();
+            registrars.sort();
+            registrars.dedup();
+            let mut local_actions = 0;
+            for (t, key, cb, line) in &self.table_fields {
+                if *t != table {
+                    continue;
+                }
+                let body = match cb {
+                    PendingCallback::Body(b) => Some(*b),
+                    PendingCallback::Named(n) => self.functions.get(n).copied(),
+                    PendingCallback::Unknown => None,
+                };
+                local_actions += 1;
+                actions.push(HandlerSite {
+                    anchor_line: *line,
+                    body,
+                    layout: ParamLayout::PlayerFirst,
+                    surface: None,
+                    action: Some(format!("{remote}:{key}")),
+                    dispatch: None,
+                });
+            }
+            self.sites[i].dispatch = Some(Dispatch {
+                remote,
+                registrars,
+                local_actions,
+            });
+        }
+        // An entry registered both ways (a registrar call that also appears as a
+        // table field) is one site.
+        for a in actions {
+            if !self.sites.iter().any(|s| s.anchor_line == a.anchor_line) {
+                self.sites.push(a);
+            }
+        }
+    }
+
+    /// Instance name of the remote a handler is registered on (`Remotes.Buy`,
+    /// `intent` bound to `Net.remote("Intent")`).
+    fn surface_name(&self, prefix: &Prefix, receiver: &[&Suffix]) -> Option<String> {
+        let text = callee_text(prefix, receiver)?;
+        if let Some(name) = self.remote_names.get(&text) {
+            return Some(name.clone());
+        }
+        if let Some(path) = text_instance_path(&text, &self.instances, &self.script_path) {
+            return path.rsplit('/').next().map(str::to_string);
+        }
+        Some(last_segment(&text).to_string())
     }
 
     fn walk_block(&mut self, block: &'a Block) {
@@ -698,11 +870,13 @@ impl<'a> ScriptIndex<'a> {
                     let method = ident(m);
                     // Knit: `function Service.Client:Method(player, ...)`
                     if names.last().map(String::as_str) == Some("Client") {
-                        self.pending.push((
-                            line_of(stmt),
-                            PendingCallback::Body(fd.body()),
-                            ParamLayout::PlayerFirst,
-                        ));
+                        self.pending.push(Pending {
+                            line: line_of(stmt),
+                            cb: PendingCallback::Body(fd.body()),
+                            layout: ParamLayout::PlayerFirst,
+                            surface: Some(method.clone()),
+                            action: None,
+                        });
                     }
                     self.functions.insert(format!("{full}:{method}"), fd.body());
                     full = format!("{full}.{method}");
@@ -715,6 +889,27 @@ impl<'a> ScriptIndex<'a> {
                     let name = ident(name);
                     if let Expression::Function(f) = strip(e) {
                         self.functions.insert(name.clone(), f.body());
+                    }
+                    if let Expression::TableConstructor(t) = strip(e) {
+                        for field in t.fields() {
+                            let (key, value) = match field {
+                                Field::NameKey { key, value, .. } => (ident(key), value),
+                                Field::ExpressionKey { key, value, .. } => {
+                                    match string_literal(key) {
+                                        Some(k) => (k, value),
+                                        None => continue,
+                                    }
+                                }
+                                _ => continue,
+                            };
+                            if let Some(cb) = function_value(value) {
+                                self.table_fields
+                                    .push((name.clone(), key, cb, line_of(value)));
+                            }
+                        }
+                    }
+                    if let Some(remote) = named_lookup(e) {
+                        self.remote_names.insert(name.clone(), remote);
                     }
                     if let Some(module) = required_path(e, &self.instances, &self.script_path) {
                         self.imports.insert(name, module);
@@ -733,6 +928,16 @@ impl<'a> ScriptIndex<'a> {
                     if let (Some(p), Expression::Function(f)) = (&path, strip(e)) {
                         self.functions.insert(p.clone(), f.body());
                     }
+                    if let (Some(p), Some(cb)) = (&path, function_value(e)) {
+                        if let Some((table, key)) = p.rsplit_once('.') {
+                            self.table_fields.push((
+                                table.to_string(),
+                                key.to_string(),
+                                cb,
+                                line_of(stmt),
+                            ));
+                        }
+                    }
                     if let Some(owner) = path.as_deref().and_then(|p| p.strip_suffix(".OnInvoke")) {
                         if let Some(bindable) =
                             text_instance_path(owner, &self.instances, &self.script_path)
@@ -746,8 +951,28 @@ impl<'a> ScriptIndex<'a> {
                         || var_ends_with(v, "OnServerInvoke")
                     {
                         let cb = callback_of(e);
-                        self.pending
-                            .push((line_of(stmt), cb, ParamLayout::PlayerFirst));
+                        let surface = path.as_deref().and_then(|p| {
+                            let owner = p.strip_suffix(".OnServerInvoke")?;
+                            self.remote_names.get(owner).cloned().or_else(|| {
+                                Some(
+                                    match text_instance_path(
+                                        owner,
+                                        &self.instances,
+                                        &self.script_path,
+                                    ) {
+                                        Some(path) => path.rsplit('/').next()?.to_string(),
+                                        None => last_segment(owner).to_string(),
+                                    },
+                                )
+                            })
+                        });
+                        self.pending.push(Pending {
+                            line: line_of(stmt),
+                            cb,
+                            layout: ParamLayout::PlayerFirst,
+                            surface,
+                            action: None,
+                        });
                     }
                 }
                 for e in a.expressions() {
@@ -836,7 +1061,7 @@ impl<'a> ScriptIndex<'a> {
     fn check_registration(&mut self, prefix: &'a Prefix, suffixes: Vec<&'a Suffix>, line: usize) {
         self.note_cross_script_call(prefix, &suffixes);
         let n = suffixes.len();
-        if n < 2 {
+        if self.check_action_registration(prefix, &suffixes, line) || n < 2 {
             return;
         }
         // `Spend.Event:Connect(f)` on a BindableEvent: a server-side listener.
@@ -883,8 +1108,208 @@ impl<'a> ScriptIndex<'a> {
             .first()
             .map(|e| callback_of(e))
             .unwrap_or(PendingCallback::Unknown);
-        self.pending.push((line, cb, layout));
+        let surface = match last {
+            Suffix::Call(Call::MethodCall(_)) => self.surface_name(prefix, &suffixes[..n - 2]),
+            _ => self.surface_name(prefix, &suffixes[..n - 1]),
+        };
+        self.pending.push(Pending {
+            line,
+            cb,
+            layout,
+            surface,
+            action: None,
+        });
     }
+
+    /// `PlayerService.onIntent("BuyHook", fn)` where `onIntent` is a known registrar:
+    /// `fn` handles the `BuyHook` action of the dispatcher's remote.
+    fn check_action_registration(
+        &mut self,
+        prefix: &'a Prefix,
+        suffixes: &[&'a Suffix],
+        line: usize,
+    ) -> bool {
+        if self.registrars.is_empty() {
+            return false;
+        }
+        let (method, args) = match suffixes.last() {
+            Some(Suffix::Call(Call::AnonymousCall(a))) => {
+                let name = callee_text(prefix, &suffixes[..suffixes.len() - 1]);
+                (name.map(|t| last_segment(&t).to_string()), args_of(a))
+            }
+            Some(Suffix::Call(Call::MethodCall(m))) => (Some(ident(m.name())), args_of(m.args())),
+            _ => return false,
+        };
+        let Some(remote) = method.and_then(|m| self.registrars.get(&m).cloned()) else {
+            return false;
+        };
+        let [name, cb, ..] = args.as_slice() else {
+            return false;
+        };
+        let Some(action) = string_literal(name) else {
+            return false;
+        };
+        self.pending.push(Pending {
+            line,
+            cb: callback_of(cb),
+            layout: ParamLayout::PlayerFirst,
+            surface: None,
+            action: Some(format!("{remote}:{action}")),
+        });
+        true
+    }
+}
+
+/// A function value: a literal or a name (`fn`, `Module.fn`).
+fn function_value(e: &Expression) -> Option<PendingCallback<'_>> {
+    match strip(e) {
+        Expression::Function(f) => Some(PendingCallback::Body(f.body())),
+        other => path_of(other).map(PendingCallback::Named),
+    }
+}
+
+/// `Net.remote("Intent")`, `Remotes.get("Buy")`: a lookup by one literal name.
+fn named_lookup(e: &Expression) -> Option<String> {
+    let Expression::FunctionCall(call) = strip(e) else {
+        return None;
+    };
+    let suffixes: Vec<&Suffix> = call.suffixes().collect();
+    let (text, args) = split_call(call.prefix(), &suffixes)?;
+    if text == "require" {
+        return None;
+    }
+    match args.as_slice() {
+        [arg] => string_literal(arg),
+        _ => None,
+    }
+}
+
+/// The table a handler dispatches on: `T[action](player, payload)`, or
+/// `local fn = T[action]` then `fn(...)`, `task.spawn(fn, ...)` or `pcall(fn, ...)`,
+/// where `action` is one of the handler's client parameters.
+fn dispatch_table(block: &Block, client: &[String]) -> Option<String> {
+    fn keyed(e: &Expression, client: &[String]) -> Option<String> {
+        let Expression::Var(Var::Expression(ve)) = strip(e) else {
+            return None;
+        };
+        let suffixes: Vec<&Suffix> = ve.suffixes().collect();
+        let (last, rest) = suffixes.split_last()?;
+        let Suffix::Index(Index::Brackets { expression, .. }) = last else {
+            return None;
+        };
+        let Expression::Var(Var::Name(k)) = strip(expression) else {
+            return None;
+        };
+        if !client.contains(&ident(k)) {
+            return None;
+        }
+        callee_text(ve.prefix(), rest)
+    }
+    fn calls_in(
+        block: &Block,
+        client: &[String],
+        bound: &mut HashMap<String, String>,
+    ) -> Option<String> {
+        for stmt in block.stmts() {
+            match stmt {
+                Stmt::LocalAssignment(la) => {
+                    for (name, e) in la.names().iter().zip(la.expressions().iter()) {
+                        if let Some(t) = keyed(e, client) {
+                            bound.insert(ident(name), t);
+                        }
+                    }
+                }
+                Stmt::FunctionCall(call) => {
+                    if let Some(t) = dispatch_call(call, client, bound) {
+                        return Some(t);
+                    }
+                }
+                Stmt::If(i) => {
+                    let blocks = std::iter::once(i.block())
+                        .chain(i.else_if().into_iter().flatten().map(|e| e.block()))
+                        .chain(i.else_block());
+                    for b in blocks {
+                        if let Some(t) = calls_in(b, client, bound) {
+                            return Some(t);
+                        }
+                    }
+                }
+                Stmt::Do(d) => {
+                    if let Some(t) = calls_in(d.block(), client, bound) {
+                        return Some(t);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    fn dispatch_call(
+        call: &ast::FunctionCall,
+        client: &[String],
+        bound: &HashMap<String, String>,
+    ) -> Option<String> {
+        let suffixes: Vec<&Suffix> = call.suffixes().collect();
+        let Some(Suffix::Call(Call::AnonymousCall(a))) = suffixes.last() else {
+            return None;
+        };
+        let head = &suffixes[..suffixes.len() - 1];
+        // `fn(...)`
+        if let (Prefix::Name(n), []) = (call.prefix(), head) {
+            if let Some(t) = bound.get(&ident(n)) {
+                return Some(t.clone());
+            }
+        }
+        // `T[action](...)`
+        if let Some((Suffix::Index(Index::Brackets { expression, .. }), rest)) = head.split_last() {
+            if let Expression::Var(Var::Name(k)) = strip(expression) {
+                if client.contains(&ident(k)) {
+                    return callee_text(call.prefix(), rest);
+                }
+            }
+        }
+        // `task.spawn(fn, ...)`, `pcall(fn, ...)`
+        args_of(a).first().and_then(|first| match strip(first) {
+            Expression::Var(Var::Name(n)) => bound.get(&ident(n)).cloned(),
+            other => keyed(other, client),
+        })
+    }
+    calls_in(block, client, &mut HashMap::new())
+}
+
+/// Whether `f` stores one parameter into `table` keyed by another:
+/// `function M.onIntent(action, fn) handlers[action] = fn end`.
+fn stores_param_into(f: &FunctionBody, table: &str) -> bool {
+    let params: Vec<String> = f
+        .parameters()
+        .iter()
+        .filter_map(|p| match p {
+            Parameter::Name(n) => Some(ident(n)),
+            _ => None,
+        })
+        .collect();
+    f.block().stmts().any(|stmt| {
+        let Stmt::Assignment(a) = stmt else {
+            return false;
+        };
+        a.variables().iter().zip(a.expressions().iter()).any(|(v, e)| {
+            let Var::Expression(ve) = v else {
+                return false;
+            };
+            let suffixes: Vec<&Suffix> = ve.suffixes().collect();
+            let Some((Suffix::Index(Index::Brackets { expression, .. }), rest)) =
+                suffixes.split_last()
+            else {
+                return false;
+            };
+            let is_param = |e: &Expression| {
+                matches!(strip(e), Expression::Var(Var::Name(n)) if params.contains(&ident(n)))
+            };
+            callee_text(ve.prefix(), rest).as_deref() == Some(table)
+                && is_param(expression)
+                && is_param(e)
+        })
+    })
 }
 
 impl<'a> ScriptIndex<'a> {
@@ -3252,9 +3677,14 @@ end)
                 .find(|(p, _)| *p == path)
                 .map(|(_, s)| s.to_string())
         };
-        analyze_in_project(src, "ServerScriptService/Shop", &[], &lookup, &|_| {
-            Vec::new()
-        })
+        analyze_in_project(
+            src,
+            "ServerScriptService/Shop",
+            &[],
+            &lookup,
+            &|_| Vec::new(),
+            &[],
+        )
         .expect("parses")
         .findings
         .into_iter()

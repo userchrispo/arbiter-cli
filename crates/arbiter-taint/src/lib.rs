@@ -1,4 +1,4 @@
-use arbiter_adapters::{discover_remotes, DiscoveredRemote, SurfaceOrigin};
+use arbiter_adapters::{discover_remotes, AdapterKind, DiscoveredRemote, SurfaceOrigin};
 use arbiter_dom::{ExecContext, ProjectGraph, ScriptUnit};
 mod ast_taint;
 use ast_rules::{Receipt, StructRule};
@@ -9,7 +9,7 @@ mod parse_guard;
 use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub use parse_guard::{estimate_nesting_depth, luau_parses, MAX_PARSE_NESTING};
 
@@ -131,6 +131,10 @@ pub enum SurfaceStatus {
     /// handler for it was found in the scanned sources, so nothing was verified. Either
     /// it is unused, or it is handled by code Arbiter cannot see.
     NoHandlerFound,
+    /// The handler forwards client input to a function looked up by a client-chosen
+    /// key (`handlers[action](player, payload)`), and none of the functions in that
+    /// table were found, so what the client can reach was not verified.
+    DispatcherUnresolved,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,12 +162,16 @@ pub struct CoverageLedger {
     /// Surfaces with status [`SurfaceStatus::NoHandlerFound`].
     #[serde(default)]
     pub no_handler: usize,
+    /// Surfaces with status [`SurfaceStatus::DispatcherUnresolved`].
+    #[serde(default)]
+    pub dispatcher_unresolved: usize,
     /// Findings in scripts that host handlers but outside every handler's code (for
     /// example in module-level code). They cannot be pinned to one surface.
     #[serde(default)]
     pub unattributed_findings: usize,
-    /// `true` when no surface is vulnerable and no finding is unattributed. Surfaces
-    /// without a handler do not count against it; see `no_handler`.
+    /// `true` when no surface is vulnerable or an unresolved dispatcher and no finding
+    /// is unattributed. Surfaces without a handler do not count against it; see
+    /// `no_handler`.
     pub all_resolved: bool,
     pub entries: Vec<SurfaceLedgerEntry>,
 }
@@ -409,17 +417,31 @@ pub fn scan_project_with_diff(
     diff_base: Option<String>,
     changed_files: Option<&[String]>,
 ) -> ScanReport {
-    let remotes = discover_remotes(graph);
+    let mut remotes = discover_remotes(graph);
     let mut raw_findings = Vec::new();
+
+    // Action-dispatch tables first, so every script knows which calls register actions.
+    let mut registrars: Vec<ast_taint::Registrar> = Vec::new();
+    for script in &graph.scripts {
+        if script.disabled || script.exec_context == ExecContext::Client {
+            continue;
+        }
+        for r in ast_taint::find_registrars(&script.source, &script.roblox_path) {
+            if !registrars.contains(&r) {
+                registrars.push(r);
+            }
+        }
+    }
 
     let mut handler_spans: HashMap<String, Vec<HandlerSpan>> = HashMap::new();
     for script in &graph.scripts {
         if script.disabled {
             continue;
         }
-        let spans = analyze_script(script, graph, &mut raw_findings);
+        let spans = analyze_script(script, graph, &registrars, &mut raw_findings);
         handler_spans.insert(script.id.clone(), spans);
     }
+    let unresolved_dispatchers = add_action_surfaces(graph, &handler_spans, &mut remotes);
 
     // Apply auditable inline waivers (`-- arbiter-ignore ARB-XXX: reason expires=YYYY-MM-DD`)
     let today = today_utc_iso();
@@ -480,8 +502,13 @@ pub fn scan_project_with_diff(
             .then_with(|| a.line.cmp(&b.line))
     });
 
-    let coverage_ledger =
-        build_coverage_ledger(&remotes, &findings, &waived_findings, &handler_spans);
+    let coverage_ledger = build_coverage_ledger(
+        &remotes,
+        &findings,
+        &waived_findings,
+        &handler_spans,
+        &unresolved_dispatchers,
+    );
 
     ScanReport {
         target_name: graph.target_name.clone(),
@@ -495,6 +522,59 @@ pub fn scan_project_with_diff(
         waived_findings,
         coverage_ledger,
     }
+}
+
+/// Adds one surface per dispatcher action (`Intent:BuyHook`) at its registration, and
+/// returns the dispatchers (script id, line) none of whose actions were found: their
+/// handler forwards client input to code Arbiter did not see.
+fn add_action_surfaces(
+    graph: &ProjectGraph,
+    handler_spans: &HashMap<String, Vec<HandlerSpan>>,
+    remotes: &mut Vec<DiscoveredRemote>,
+) -> HashSet<(String, usize)> {
+    let mut labels: Vec<&str> = Vec::new();
+    for script in &graph.scripts {
+        let Some(spans) = handler_spans.get(&script.id) else {
+            continue;
+        };
+        for span in spans {
+            let Some(action) = &span.action else {
+                continue;
+            };
+            labels.push(action);
+            if remotes.iter().any(|r| {
+                r.script_id == script.id && r.line == span.anchor_line && r.name == *action
+            }) {
+                continue;
+            }
+            remotes.push(DiscoveredRemote {
+                name: action.clone(),
+                adapter: AdapterKind::RawRemoteEvent,
+                source_path: script.roblox_path.clone(),
+                line: span.anchor_line,
+                params: Vec::new(),
+                uses_binary_buffer: false,
+                schema_fields: Vec::new(),
+                origin: SurfaceOrigin::Handler,
+                script_id: script.id.clone(),
+            });
+        }
+    }
+    let mut unresolved = HashSet::new();
+    for (script_id, spans) in handler_spans {
+        for span in spans {
+            let Some(d) = &span.dispatch else {
+                continue;
+            };
+            let prefix = format!("{}:", d.remote);
+            let resolved =
+                d.local_actions > 0 || labels.iter().any(|l| l.starts_with(prefix.as_str()));
+            if !resolved {
+                unresolved.insert((script_id.clone(), span.anchor_line));
+            }
+        }
+    }
+    unresolved
 }
 
 struct InlineWaiver {
@@ -567,10 +647,12 @@ fn build_coverage_ledger(
     findings: &[Finding],
     waived: &[WaivedFinding],
     handler_spans: &HashMap<String, Vec<HandlerSpan>>,
+    unresolved_dispatchers: &HashSet<(String, usize)>,
 ) -> CoverageLedger {
     fn rank(s: SurfaceStatus) -> u8 {
         match s {
-            SurfaceStatus::Vulnerable => 3,
+            SurfaceStatus::Vulnerable => 4,
+            SurfaceStatus::DispatcherUnresolved => 3,
             SurfaceStatus::Waived => 2,
             SurfaceStatus::VerifiedSafe => 1,
             SurfaceStatus::NoHandlerFound => 0,
@@ -632,6 +714,8 @@ fn build_coverage_ledger(
                     .any(|w| covers(span, w.line));
                 let status = if !ids.is_empty() {
                     SurfaceStatus::Vulnerable
+                } else if unresolved_dispatchers.contains(&(r.script_id.clone(), r.line)) {
+                    SurfaceStatus::DispatcherUnresolved
                 } else if any_waived {
                     SurfaceStatus::Waived
                 } else {
@@ -700,14 +784,16 @@ fn build_coverage_ledger(
 
     let count = |s: SurfaceStatus| entries.iter().filter(|e| e.status == s).count();
     let vulnerable = count(SurfaceStatus::Vulnerable);
+    let dispatcher_unresolved = count(SurfaceStatus::DispatcherUnresolved);
     CoverageLedger {
         total_surfaces: entries.len(),
         verified_safe: count(SurfaceStatus::VerifiedSafe),
         vulnerable,
         waived: count(SurfaceStatus::Waived),
         no_handler: count(SurfaceStatus::NoHandlerFound),
+        dispatcher_unresolved,
         unattributed_findings,
-        all_resolved: vulnerable == 0 && unattributed_findings == 0,
+        all_resolved: vulnerable == 0 && dispatcher_unresolved == 0 && unattributed_findings == 0,
         entries,
     }
 }
@@ -1108,6 +1194,7 @@ fn module_name(path: &str) -> &str {
 fn analyze_script(
     script: &ScriptUnit,
     graph: &ProjectGraph,
+    registrars: &[ast_taint::Registrar],
     findings: &mut Vec<Finding>,
 ) -> Vec<HandlerSpan> {
     let clean_source = strip_comments_preserving_lines(&script.source);
@@ -1123,6 +1210,7 @@ fn analyze_script(
         &graph.config.sanitizers,
         &modules,
         &peers,
+        registrars,
     );
     // `ast_verified` marks findings computed by the AST engine. The line heuristics
     // below report with `false` even when the script parses.
@@ -1268,6 +1356,7 @@ fn analyze_script(
                     .get(k + 1)
                     .map(|next| next - 1)
                     .unwrap_or(lines.len().max(line)),
+                ..HandlerSpan::default()
             })
             .collect(),
     }
@@ -3028,5 +3117,112 @@ end)
             .find(|f| f.rule_id == "ARB-015")
             .unwrap();
         assert!(!f.ast_verified);
+    }
+
+    fn ledger_rows(report: &ScanReport) -> Vec<(String, SurfaceStatus)> {
+        report
+            .coverage_ledger
+            .entries
+            .iter()
+            .map(|e| (e.name.clone(), e.status))
+            .collect()
+    }
+
+    fn intent_dispatcher() -> ScriptUnit {
+        let mut m = server_script(
+            "ps",
+            "ServerScriptService/Server/PlayerService",
+            "local Net = require(script.Parent.Net)\n\
+             local PlayerService = {}\n\
+             local intentHandlers = {}\n\
+             function PlayerService.onIntent(action, fn)\n\
+             \x20   intentHandlers[action] = fn\n\
+             end\n\
+             function PlayerService.init()\n\
+             \x20   local intent = Net.remote(\"Intent\")\n\
+             \x20   intent.OnServerEvent:Connect(function(player, action, payload)\n\
+             \x20       if type(action) ~= \"string\" or not table.find(Allowed, action) then return end\n\
+             \x20       local fn = intentHandlers[action]\n\
+             \x20       if fn then fn(player, payload) end\n\
+             \x20   end)\n\
+             end\n\
+             return PlayerService\n",
+        );
+        m.exec_context = ExecContext::Module;
+        m
+    }
+
+    #[test]
+    fn scan_follows_action_registries_into_each_action_handler() {
+        let mut shop = server_script(
+            "shop",
+            "ServerScriptService/Server/ShopService",
+            "local PlayerService = require(script.Parent.PlayerService)\n\
+             local Shop = {}\n\
+             function Shop.init()\n\
+             \x20   PlayerService.onIntent(\"Buy\", function(player, qty)\n\
+             \x20       local cost = 500 * qty\n\
+             \x20       player:SetAttribute(\"Cash\", player:GetAttribute(\"Cash\") - cost)\n\
+             \x20   end)\n\
+             \x20   PlayerService.onIntent(\"Equip\", function(player, id)\n\
+             \x20       if typeof(id) ~= \"string\" then return end\n\
+             \x20   end)\n\
+             end\n\
+             return Shop\n",
+        );
+        shop.exec_context = ExecContext::Module;
+        let report = scan_project(&graph_of(vec![intent_dispatcher(), shop]));
+        let arb001: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "ARB-001")
+            .map(|f| (f.roblox_path.as_str(), f.target_param.as_deref()))
+            .collect();
+        assert_eq!(
+            arb001,
+            vec![("ServerScriptService/Server/ShopService", Some("qty"))]
+        );
+        let rows = ledger_rows(&report);
+        // The dispatcher is named by the remote's instance name, not the local `intent`.
+        assert!(rows.contains(&("Intent".into(), SurfaceStatus::VerifiedSafe)));
+        assert!(rows.contains(&("Intent:Buy".into(), SurfaceStatus::Vulnerable)));
+        assert!(rows.contains(&("Intent:Equip".into(), SurfaceStatus::VerifiedSafe)));
+        assert_eq!(report.coverage_ledger.dispatcher_unresolved, 0);
+    }
+
+    #[test]
+    fn a_dispatcher_with_no_registered_actions_is_unresolved_not_safe() {
+        let report = scan_project(&graph_of(vec![intent_dispatcher()]));
+        assert_eq!(
+            ledger_rows(&report),
+            vec![("Intent".into(), SurfaceStatus::DispatcherUnresolved)]
+        );
+        assert_eq!(report.coverage_ledger.dispatcher_unresolved, 1);
+        assert!(!report.coverage_ledger.all_resolved);
+    }
+
+    #[test]
+    fn scan_follows_a_handler_table_filled_in_the_same_script() {
+        let script = server_script(
+            "h",
+            "ServerScriptService/Actions",
+            "local handlers = {}\n\
+             handlers.Buy = function(player, qty)\n\
+             \x20   player.leaderstats.Coins.Value -= 10 * qty\n\
+             end\n\
+             local Remote = game.ReplicatedStorage.Action\n\
+             Remote.OnServerEvent:Connect(function(player, action, payload)\n\
+             \x20   local h = handlers[action]\n\
+             \x20   if h then h(player, payload) end\n\
+             end)\n",
+        );
+        let report = scan_project(&graph_of(vec![script]));
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "ARB-001" && f.target_param.as_deref() == Some("qty")));
+        let rows = ledger_rows(&report);
+        assert!(rows.contains(&("Action:Buy".into(), SurfaceStatus::Vulnerable)));
+        assert_eq!(report.coverage_ledger.dispatcher_unresolved, 0);
     }
 }

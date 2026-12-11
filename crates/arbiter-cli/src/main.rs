@@ -324,13 +324,21 @@ fn main() -> ExitCode {
                             println!("  fix:  {}", f.remediation);
                         }
                         println!(
-                            "\nTotal: {} finding(s) | Coverage Ledger: {}/{} safe, {} vulnerable, {} waived, {} without handler. Run `arbiter patch {}` to preview fixes.",
+                            "\nTotal: {} finding(s) | Coverage Ledger: {}/{} safe, {} vulnerable, {} waived, {} without handler{}. Run `arbiter patch {}` to preview fixes.",
                             report.findings.len(),
                             report.coverage_ledger.verified_safe,
                             report.coverage_ledger.total_surfaces,
                             report.coverage_ledger.vulnerable,
                             report.coverage_ledger.waived,
                             report.coverage_ledger.no_handler,
+                            if report.coverage_ledger.dispatcher_unresolved > 0 {
+                                format!(
+                                    ", {} unfollowed dispatcher(s)",
+                                    report.coverage_ledger.dispatcher_unresolved
+                                )
+                            } else {
+                                String::new()
+                            },
                             path.display()
                         );
                     }
@@ -363,17 +371,29 @@ fn main() -> ExitCode {
                 println!("{}", serde_json::to_string_pretty(ledger).unwrap());
             } else {
                 println!(
-                    "Arbiter Coverage Ledger for {} ({} surfaces: {} safe, {} vulnerable, {} waived, {} without handler)",
+                    "Arbiter Coverage Ledger for {} ({} surfaces: {} safe, {} vulnerable, {} waived, {} without handler{})",
                     report.target_name,
                     ledger.total_surfaces,
                     ledger.verified_safe,
                     ledger.vulnerable,
                     ledger.waived,
-                    ledger.no_handler
+                    ledger.no_handler,
+                    if ledger.dispatcher_unresolved > 0 {
+                        format!(", {} unfollowed dispatcher(s)", ledger.dispatcher_unresolved)
+                    } else {
+                        String::new()
+                    }
                 );
+                let name_width = ledger
+                    .entries
+                    .iter()
+                    .map(|e| e.name.len())
+                    .max()
+                    .unwrap_or(0)
+                    .clamp(20, 40);
                 for entry in &ledger.entries {
                     println!(
-                        "  [{:<14}] {:<20} {:<20} {}:{} {:?}",
+                        "  [{:<20}] {:<name_width$} {:<21} {}:{} {:?}",
                         format!("{:?}", entry.status),
                         entry.name,
                         entry.adapter,
@@ -386,6 +406,11 @@ fn main() -> ExitCode {
                     println!(
                         "  note: {} finding(s) sit in handler scripts outside any handler and are not attributed to a surface; see `arbiter scan`.",
                         ledger.unattributed_findings
+                    );
+                }
+                if ledger.dispatcher_unresolved > 0 {
+                    println!(
+                        "  note: DispatcherUnresolved surfaces pass client input on through a handler table that Arbiter could not fill in, so the handlers behind them were not checked. `--strict` fails on them."
                     );
                 }
                 if ledger.no_handler > 0 {
