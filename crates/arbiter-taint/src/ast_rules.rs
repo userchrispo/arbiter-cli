@@ -25,8 +25,8 @@
 //! by a helper), so the Coverage Ledger attributes them to their surface.
 
 use crate::ast_taint::{
-    args_of, callee_text, ident, index_key, index_view, last_segment, line_of, string_literal,
-    strip, var_path, words, IndexView,
+    args_of, callee_text, ident, index_key, index_view, is_economy_call, last_segment, line_of,
+    string_literal, strip, var_path, words, IndexView,
 };
 use crate::parse_guard::with_parsed_ast;
 use full_moon::ast::{
@@ -48,6 +48,11 @@ pub(crate) enum StructRule {
     Distance,
     /// ARB-015
     DataStorePcall,
+    /// ARB-004, economy variant: a sell/buy/claim handler tied to a world location
+    /// that never checks the player is there.
+    EconomyDistance,
+    /// ARB-019
+    ClientOutcome,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +62,8 @@ pub(crate) struct StructFinding {
     pub line: usize,
     /// The DataStore method for ARB-015 (`SetAsync`).
     pub method: Option<String>,
+    /// The client value for ARB-019 (`cursor01`, `payload.hits`).
+    pub target: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +126,16 @@ fn analyze_ast(ast: &Ast, src: &str, script_path: &str) -> StructAnalysis {
             findings.extend(distance(&w.events, anchor_text, anchor));
         }
         findings.extend(datastore_writes(&w.events, &facts));
+        match crate::ast_outcome::client_outcome(&view, h) {
+            Ok(Some((line, target))) => findings.push(StructFinding {
+                rule: StructRule::ClientOutcome,
+                line,
+                method: None,
+                target: Some(target),
+            }),
+            Ok(None) => {}
+            Err(()) => handlers_complete = false,
+        }
     }
     findings.sort_by_key(|f| (f.line, f.rule));
     findings.dedup();
@@ -235,6 +252,7 @@ fn race(events: &[Event], anchor_text: &str) -> Option<StructFinding> {
                         rule: StructRule::Race,
                         line: e.line,
                         method: None,
+                        target: None,
                     });
                 }
             }
@@ -245,12 +263,24 @@ fn race(events: &[Event], anchor_text: &str) -> Option<StructFinding> {
 }
 
 const PICKUP_ACTIONS: [&str; 4] = ["chest", "pickup", "collect", "harvest"];
+const ECONOMY_ACTIONS: [&str; 5] = ["sell", "buy", "purchase", "claim", "redeem"];
+/// Words that tie a handler to a place in the world (a stall, an NPC, a pad).
+const LOCATION_WORDS: [&str; 11] = [
+    "anchor",
+    "stall",
+    "counter",
+    "booth",
+    "npc",
+    "kiosk",
+    "vendor",
+    "merchant",
+    "shopkeeper",
+    "pad",
+    "station",
+];
 
-fn distance(events: &[Event], anchor_text: &str, anchor: usize) -> Option<StructFinding> {
-    if !action_text(events, anchor_text).any(|t| mentions_any(t, &PICKUP_ACTIONS)) {
-        return None;
-    }
-    let checks = events.iter().any(|e| match &e.kind {
+fn has_distance_check(events: &[Event]) -> bool {
+    events.iter().any(|e| match &e.kind {
         Kind::Index(k) => k == "Magnitude",
         Kind::Call { name, .. } => {
             let last = last_segment(name);
@@ -263,11 +293,44 @@ fn distance(events: &[Event], anchor_text: &str, anchor: usize) -> Option<Struct
                 })
         }
         _ => false,
-    });
-    (!checks).then_some(StructFinding {
-        rule: StructRule::Distance,
+    })
+}
+
+/// ARB-004: a pickup handler with no distance check, or (as a lower-severity
+/// variant) a sell/buy/claim handler that moves currency, names a world location and
+/// never checks the player is near it.
+fn distance(events: &[Event], anchor_text: &str, anchor: usize) -> Option<StructFinding> {
+    if has_distance_check(events) {
+        return None;
+    }
+    let rule = if action_text(events, anchor_text).any(|t| mentions_any(t, &PICKUP_ACTIONS)) {
+        StructRule::Distance
+    } else {
+        let economy_action =
+            action_text(events, anchor_text).any(|t| mentions_any(t, &ECONOMY_ACTIONS));
+        let moves_currency = events.iter().any(
+            |e| matches!(&e.kind, Kind::Call { name, .. } if is_economy_call(last_segment(name))),
+        );
+        let located = events.iter().any(|e| {
+            let name = match &e.kind {
+                Kind::Call { name, .. } => last_segment(name),
+                Kind::Index(k) => k.as_str(),
+                _ => return false,
+            };
+            words(name)
+                .iter()
+                .any(|w| LOCATION_WORDS.contains(&w.as_str()))
+        });
+        if !(economy_action && moves_currency && located) {
+            return None;
+        }
+        StructRule::EconomyDistance
+    };
+    Some(StructFinding {
+        rule,
         line: anchor,
         method: None,
+        target: None,
     })
 }
 
@@ -287,6 +350,7 @@ fn datastore_writes(events: &[Event], facts: &ScriptFacts) -> Vec<StructFinding>
                     rule: StructRule::DataStorePcall,
                     line: e.line,
                     method: Some(name.clone()),
+                    target: None,
                 })
             }
             _ => None,
@@ -1000,6 +1064,25 @@ mod tests {
 
         let prompt = "chest.ProximityPrompt.Triggered:Connect(function(player)\n    Inventory.Grant(player, 'Gold')\nend)\n";
         assert!(hits(prompt, StructRule::Distance).is_empty());
+    }
+
+    #[test]
+    fn economy_handlers_at_a_location_need_a_distance_check() {
+        // Tow That Car's YardService.sell, written as a plain handler.
+        let sell = "SellCar.OnServerEvent:Connect(function(player, uid)\n    local car = Yard.take(player, uid)\n    if not car then return end\n    PlayerService.addCash(player, car.value)\n    WorldSetup.anchor(\"EastWing\", \"Anchor_SellFuse\")\nend)\n";
+        assert_eq!(hits(sell, StructRule::EconomyDistance), vec![1]);
+        assert!(hits(sell, StructRule::Distance).is_empty());
+
+        let near = "SellCar.OnServerEvent:Connect(function(player, uid)\n    local stall = workspace.SellStall\n    if player:DistanceFromCharacter(stall.Position) > 12 then return end\n    PlayerService.addCash(player, 10)\nend)\n";
+        assert!(hits(near, StructRule::EconomyDistance).is_empty());
+
+        // A menu purchase that names no place in the world is left alone.
+        let menu = "BuyItem.OnServerEvent:Connect(function(player, id)\n    PlayerService.addCash(player, -Prices[id])\nend)\n";
+        assert!(hits(menu, StructRule::EconomyDistance).is_empty());
+
+        // A sell that touches a stall but moves no currency is out of scope too.
+        let noop = "SellCar.OnServerEvent:Connect(function(player)\n    print(workspace.SellStall.Name)\nend)\n";
+        assert!(hits(noop, StructRule::EconomyDistance).is_empty());
     }
 
     #[test]

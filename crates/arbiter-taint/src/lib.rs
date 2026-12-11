@@ -3,6 +3,7 @@ use arbiter_dom::{ExecContext, ProjectGraph, ScriptUnit};
 mod ast_taint;
 use ast_rules::{Receipt, StructRule};
 use ast_taint::{AstRule, HandlerSpan};
+mod ast_outcome;
 mod ast_rules;
 mod parse_guard;
 
@@ -221,7 +222,7 @@ pub fn all_rules() -> Vec<RuleMetadata> {
             name: "Missing server-side distance validation",
             category: "Authorization",
             severity: Severity::High,
-            summary: "World interaction remote trusts client pickup/chest/hit trigger without checking HumanoidRootPart Magnitude on the server.",
+            summary: "World interaction remote trusts client pickup/chest/hit trigger without checking HumanoidRootPart Magnitude on the server. Sell/buy/claim remotes tied to a stall, NPC or pad get a Medium advisory variant.",
         },
         RuleMetadata {
             id: "ARB-005",
@@ -320,6 +321,13 @@ pub fn all_rules() -> Vec<RuleMetadata> {
             category: "Concurrency",
             severity: Severity::Critical,
             summary: "Server remote mutates state across a yielding call (GetAsync/SetAsync/UpdateAsync/TeleportAsync/task.wait) without a per-player lock and post-yield Profile:IsActive()/player.Parent re-check.",
+        },
+        RuleMetadata {
+            id: "ARB-019",
+            name: "Client-authoritative outcome",
+            category: "Economy",
+            severity: Severity::Medium,
+            summary: "A client-reported result (timing cursor, hits, score, accuracy) picks a reward tier, multiplier or luck roll, even when clamped, with no server-side recompute.",
         },
     ]
 }
@@ -1295,19 +1303,23 @@ fn analyze_script(
         {
             Some(s) => {
                 for f in &s.findings {
-                    let rule_id = match f.rule {
+                    let key = match f.rule {
                         StructRule::Race => "ARB-003",
                         StructRule::Distance => "ARB-004",
+                        StructRule::EconomyDistance => "ARB-004/economy",
                         StructRule::DataStorePcall => "ARB-015",
+                        StructRule::ClientOutcome => "ARB-019",
                     };
-                    findings.push(structural_rule_finding(
-                        rule_id,
+                    let mut finding = structural_rule_finding(
+                        key,
                         &clean_script,
                         &lines,
                         f.line,
                         f.method.as_deref(),
                         true,
-                    ));
+                    );
+                    finding.target_param = f.target.clone();
+                    findings.push(finding);
                 }
             }
             None => {
@@ -2161,7 +2173,7 @@ fn check_datastore_pcall(
 /// both report identical titles, messages and remediation. `method` names the
 /// DataStore method for ARB-015 (defaults to `SetAsync`).
 fn structural_rule_finding(
-    rule_id: &str,
+    key: &str,
     script: &ScriptUnit,
     lines: &[&str],
     line: usize,
@@ -2169,6 +2181,11 @@ fn structural_rule_finding(
     ast_verified: bool,
 ) -> Finding {
     let method = method.unwrap_or("SetAsync");
+    let rule = key.split('/').next().unwrap_or(key);
+    let confidence = match key {
+        "ARB-004/economy" => Confidence::Advisory,
+        _ => Confidence::HighStatic,
+    };
     let (title, category, severity, message, remediation, taint): (
         String,
         &str,
@@ -2176,7 +2193,7 @@ fn structural_rule_finding(
         String,
         &str,
         Vec<String>,
-    ) = match rule_id {
+    ) = match key {
         "ARB-003" => (
             "Concurrent trade or reward race condition".into(),
             "Trading",
@@ -2191,6 +2208,14 @@ fn structural_rule_finding(
             Severity::High,
             "World pickup/chest remote grants rewards without verifying server-side HumanoidRootPart distance.".into(),
             "Compute (root.Position - target.Position).Magnitude <= MAX_INTERACT_STUDS on the server before granting rewards.",
+            mask_to_labels(TaintMask::UNVERIFIED_DIST),
+        ),
+        "ARB-004/economy" => (
+            "Economy action without a location check".into(),
+            "Authorization",
+            Severity::Medium,
+            "Sell/buy/claim remote moves currency at a world location (stall, NPC, pad) but never checks on the server that the player is near it, so it can be fired from anywhere.".into(),
+            "Check (root.Position - stall.Position).Magnitude <= MAX_INTERACT_STUDS before the transaction, or waive this line if the action is meant to work from a menu anywhere.",
             mask_to_labels(TaintMask::UNVERIFIED_DIST),
         ),
         "ARB-006" => (
@@ -2209,14 +2234,22 @@ fn structural_rule_finding(
             "Wrap DataStore writes in pcall() with retry/backoff or use ProfileStore/UpdateAsync.",
             vec!["UNHANDLED_DATASTORE_ERROR".into()],
         ),
+        "ARB-019" => (
+            "Client-authoritative outcome".into(),
+            "Economy",
+            Severity::Medium,
+            "A client-reported result (timing, hits, score, accuracy) decides a reward tier, multiplier or roll. Clamping keeps it in range, but the client can always send the best value.".into(),
+            "Recompute the result on the server (from server timestamps, server-side hit detection or a server-seeded roll), or treat the client's value only as a hint checked against the server's own.",
+            vec!["CLIENT_REPORTED_OUTCOME".into()],
+        ),
         other => unreachable!("not a structural rule: {other}"),
     };
     Finding {
-        rule_id: rule_id.into(),
+        rule_id: rule.into(),
         title,
         category: category.into(),
         severity,
-        confidence: Confidence::HighStatic,
+        confidence,
         script_id: script.id.clone(),
         roblox_path: script.roblox_path.clone(),
         disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
@@ -3075,6 +3108,40 @@ end)
             .find(|f| f.rule_id == "ARB-005")
             .unwrap();
         assert!(!f.ast_verified, "ARB-005 is a line heuristic");
+    }
+
+    #[test]
+    fn client_outcomes_and_economy_distance_are_reported() {
+        // Tow That Car's two real issues and its sell handler, written as plain handlers.
+        let src = "Commit.OnServerEvent:Connect(function(player, cursor01)\n\
+                   \x20   if typeof(cursor01) ~= \"number\" then return end\n\
+                   \x20   local timing = TowMath.timingFromCursor(math.clamp(cursor01, 0, 1))\n\
+                   \x20   PlayerService.addCash(player, 50 * cashMult(timing))\n\
+                   end)\n\
+                   SellCar.OnServerEvent:Connect(function(player, uid)\n\
+                   \x20   PlayerService.addCash(player, Yard.value(player, uid))\n\
+                   \x20   WorldSetup.anchor(\"EastWing\", \"Anchor_SellFuse\")\n\
+                   end)\n";
+        let report = scan_project(&graph_of(vec![server_script("t", "SSS/T", src)]));
+        let outcome = report
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "ARB-019")
+            .expect("ARB-019");
+        assert_eq!(outcome.line, 4);
+        assert_eq!(outcome.target_param.as_deref(), Some("cursor01"));
+        assert_eq!(outcome.severity, Severity::Medium);
+        assert!(outcome.ast_verified);
+
+        let sell = report
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "ARB-004")
+            .expect("ARB-004");
+        assert_eq!(sell.line, 6);
+        assert_eq!(sell.title, "Economy action without a location check");
+        assert_eq!(sell.confidence, Confidence::Advisory);
+        assert!(all_rules().iter().any(|r| r.id == "ARB-019"));
     }
 
     #[test]
