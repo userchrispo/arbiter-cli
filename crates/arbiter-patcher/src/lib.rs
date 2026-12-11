@@ -1,5 +1,5 @@
 use arbiter_dom::{ArbiterConfig, ProjectGraph, ScriptUnit};
-use arbiter_taint::{luau_parses, Finding, ScanReport};
+use arbiter_taint::{luau_parses, Finding, ScanReport, Severity};
 use serde::{Deserialize, Serialize};
 use similar::TextDiff;
 use std::collections::BTreeMap;
@@ -18,6 +18,12 @@ pub enum PatchError {
         "refusing to patch `{0}`: the file changed on disk since it was scanned (re-run the scan)"
     )]
     Stale(String),
+    #[error("refusing to auto-apply the {rule_id} patch to `{path}`: {reason}")]
+    NeedsReview {
+        rule_id: String,
+        path: String,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,6 +41,10 @@ pub struct PatchProposal {
     /// heuristic).
     #[serde(default)]
     pub findings_ast_verified: bool,
+    /// Set when the patch could break working code, so it is only shown for a person
+    /// to review and is never written by `--apply`. The text says why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_required: Option<String>,
 }
 
 impl PatchProposal {
@@ -49,15 +59,125 @@ impl PatchProposal {
                 "heuristic"
             },
             if self.ast_verified { "yes" } else { "no" }
-        )
+        ) + if self.review_required.is_some() {
+            ", review only: not applied by --apply"
+        } else {
+            ""
+        }
     }
 }
 
-fn unified_diff(roblox_path: &str, original: &str, patched: &str) -> String {
+/// Findings worth patching: `Info` findings are notes, not vulnerabilities.
+fn patchable(finding: &Finding) -> bool {
+    finding.severity != Severity::Info
+}
+
+fn code_of(line: &str) -> &str {
+    line.split("--").next().unwrap_or("")
+}
+
+/// Names assigned by a `local a, b = ...` or `a.b, c = ...` line (root names for
+/// field targets). Empty when the line is not an assignment.
+fn assigned_names(code: &str) -> Vec<String> {
+    let code = code.trim();
+    let lhs = match code.strip_prefix("local ") {
+        Some(rest) => match rest.find('=') {
+            Some(eq) => &rest[..eq],
+            None => return Vec::new(),
+        },
+        None => {
+            // A plain `=`, not `==`, `~=`, `<=`, `>=`, before any call or string.
+            let bytes = code.as_bytes();
+            let stop = code.find(['(', '"', '\'', '{']).unwrap_or(code.len());
+            let eq = (0..stop).find(|&i| {
+                bytes[i] == b'='
+                    && bytes.get(i + 1) != Some(&b'=')
+                    && (i == 0 || !matches!(bytes[i - 1], b'=' | b'~' | b'<' | b'>'))
+            });
+            match eq {
+                Some(eq) => &code[..eq],
+                None => return Vec::new(),
+            }
+        }
+    };
+    lhs.split(',')
+        .filter_map(|target| {
+            let target = target.split(':').next().unwrap_or("").trim();
+            let root: String = target
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            (is_valid_luau_ident(&root) && root != "_").then_some(root)
+        })
+        .collect()
+}
+
+/// Why commenting out line `idx` (an ARB-005 quarantine) could break the game's own
+/// code, so the patch has to be reviewed by a person instead of auto-applied.
+/// Quarantining a free model under Workspace is meant to stop it, so it needs no review.
+fn quarantine_review_reason(script: &ScriptUnit, line: usize) -> Option<String> {
+    if script.is_in_workspace {
+        return None;
+    }
+    let lines: Vec<&str> = script.source.lines().collect();
+    let idx = line.checked_sub(1)?;
+    let code = code_of(lines.get(idx)?).trim();
+    let first_word: String = code
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if first_word == "return" {
+        return Some(
+            "it comments out a `return`, so the function would return nothing and everything that loads through it would stop working"
+                .into(),
+        );
+    }
+    for name in assigned_names(code) {
+        if lines[idx + 1..]
+            .iter()
+            .any(|l| contains_word(code_of(l), &name))
+        {
+            return Some(format!(
+                "it removes the value assigned to `{name}`, which later code uses"
+            ));
+        }
+    }
+    None
+}
+
+/// Review reason for the patch that fixes `finding` in `script`, if any.
+fn review_reason(script: &ScriptUnit, finding: &Finding) -> Option<String> {
+    match finding.rule_id.as_str() {
+        "ARB-005" => quarantine_review_reason(script, finding.line),
+        _ => None,
+    }
+}
+
+/// The path a patch's `---`/`+++` headers name. A script loaded from a file gets
+/// that file's path, relative to the working directory when it lies under it, so
+/// the diff works with `git apply` even when the script's game path (for a Rojo
+/// project, `ServerScriptService/...`) differs from where it lives on disk. A script
+/// with no file falls back to its game path.
+fn diff_header_path(script: &ScriptUnit) -> String {
+    let Some(disk) = &script.disk_path else {
+        return script.roblox_path.clone();
+    };
+    let disk = std::fs::canonicalize(disk).unwrap_or_else(|_| disk.clone());
+    let shown = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| std::fs::canonicalize(cwd).ok())
+        .and_then(|cwd| disk.strip_prefix(cwd).ok().map(Path::to_path_buf))
+        .unwrap_or(disk);
+    shown.to_string_lossy().replace('\\', "/")
+}
+
+fn unified_diff(script: &ScriptUnit, original: &str, patched: &str) -> String {
+    let path = diff_header_path(script);
+    let path = path.trim_start_matches('/');
     TextDiff::from_lines(original, patched)
         .unified_diff()
         .context_radius(2)
-        .header(&format!("a/{roblox_path}"), &format!("b/{roblox_path}"))
+        .header(&format!("a/{path}"), &format!("b/{path}"))
         .to_string()
 }
 
@@ -78,7 +198,7 @@ fn script_for<'g>(graph: &'g ProjectGraph, finding: &Finding) -> Option<&'g Scri
 pub fn generate_patches(graph: &ProjectGraph, report: &ScanReport) -> Vec<PatchProposal> {
     let mut proposals = Vec::new();
 
-    for finding in &report.findings {
+    for finding in report.findings.iter().filter(|f| patchable(f)) {
         let Some(script) = script_for(graph, finding) else {
             continue;
         };
@@ -88,7 +208,7 @@ pub fn generate_patches(graph: &ProjectGraph, report: &ScanReport) -> Vec<PatchP
                 continue;
             }
             let ast_verified = luau_parses(&patched);
-            let diff = unified_diff(&script.roblox_path, &script.source, &patched);
+            let diff = unified_diff(script, &script.source, &patched);
 
             proposals.push(PatchProposal {
                 rule_id: finding.rule_id.clone(),
@@ -100,6 +220,7 @@ pub fn generate_patches(graph: &ProjectGraph, report: &ScanReport) -> Vec<PatchP
                 unified_diff: diff,
                 ast_verified,
                 findings_ast_verified: finding.ast_verified,
+                review_required: review_reason(script, finding),
             });
         }
     }
@@ -107,16 +228,30 @@ pub fn generate_patches(graph: &ProjectGraph, report: &ScanReport) -> Vec<PatchP
     proposals
 }
 
+/// Patches that [`generate_merged_patches`] leaves out because they could break
+/// working code (see [`PatchProposal::review_required`]), one per finding, for a
+/// person to look at.
+pub fn generate_review_patches(graph: &ProjectGraph, report: &ScanReport) -> Vec<PatchProposal> {
+    generate_patches(graph, report)
+        .into_iter()
+        .filter(|p| p.review_required.is_some())
+        .collect()
+}
+
 /// Generate merged per-script patches that apply ALL patchable findings in a file
 /// cumulatively (bottom-up by line number, with in-place transforms before inserts
-/// on the same line) so no fix ever clobbers another.
+/// on the same line) so no fix ever clobbers another. Fixes that need a person's
+/// review are left out; [`generate_review_patches`] lists them.
 pub fn generate_merged_patches(graph: &ProjectGraph, report: &ScanReport) -> Vec<PatchProposal> {
     let mut by_script: BTreeMap<String, (&ScriptUnit, Vec<&Finding>)> = BTreeMap::new();
 
-    for finding in &report.findings {
+    for finding in report.findings.iter().filter(|f| patchable(f)) {
         let Some(script) = script_for(graph, finding) else {
             continue;
         };
+        if review_reason(script, finding).is_some() {
+            continue;
+        }
         by_script
             .entry(script.id.clone())
             .or_insert_with(|| (script, Vec::new()))
@@ -156,7 +291,7 @@ pub fn generate_merged_patches(graph: &ProjectGraph, report: &ScanReport) -> Vec
 
         if current != script.source {
             let ast_verified = luau_parses(&current);
-            let diff = unified_diff(&script.roblox_path, &script.source, &current);
+            let diff = unified_diff(script, &script.source, &current);
             applied_rules.sort();
             applied_rules.dedup();
             merged.push(PatchProposal {
@@ -173,6 +308,7 @@ pub fn generate_merged_patches(graph: &ProjectGraph, report: &ScanReport) -> Vec
                 unified_diff: diff,
                 ast_verified,
                 findings_ast_verified: all_ast,
+                review_required: None,
             });
         }
     }
@@ -232,6 +368,13 @@ pub fn apply_patch(proposal: &PatchProposal) -> Result<bool, PatchError> {
     if !proposal.ast_verified {
         return Err(PatchError::InvalidLuau(proposal.roblox_path.clone()));
     }
+    if let Some(reason) = &proposal.review_required {
+        return Err(PatchError::NeedsReview {
+            rule_id: proposal.rule_id.clone(),
+            path: proposal.roblox_path.clone(),
+            reason: reason.clone(),
+        });
+    }
     let Some(path) = &proposal.disk_path else {
         return Ok(false);
     };
@@ -251,6 +394,13 @@ pub fn apply_all_patches(
     for proposal in &merged {
         if !proposal.ast_verified {
             return Err(PatchError::InvalidLuau(proposal.roblox_path.clone()));
+        }
+        if let Some(reason) = &proposal.review_required {
+            return Err(PatchError::NeedsReview {
+                rule_id: proposal.rule_id.clone(),
+                path: proposal.roblox_path.clone(),
+                reason: reason.clone(),
+            });
         }
         if let Some(path) = &proposal.disk_path {
             verify_unchanged_on_disk(path, &proposal.original_source)?;
@@ -653,6 +803,35 @@ end)
     }
 
     #[test]
+    fn diff_headers_name_the_file_not_the_game_path() {
+        let dir = std::env::temp_dir().join(format!("arbiter_patch_hdr_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src/server")).unwrap();
+        let path = dir.join("src/server/Shop.server.luau");
+        fs::write(&path, SHOP).unwrap();
+
+        // A Rojo project names the script by where it sits in the game.
+        let mut s = script("1", "ServerScriptService/Server/Shop", SHOP);
+        s.disk_path = Some(path.clone());
+        let graph = graph_with(vec![s]);
+        let patches = generate_patches(&graph, &scan_project(&graph));
+        assert!(!patches.is_empty());
+        let header = patches[0].unified_diff.lines().next().unwrap().to_string();
+        assert!(header.starts_with("--- a/"), "{header}");
+        assert!(header.ends_with("src/server/Shop.server.luau"), "{header}");
+        assert!(!header.contains("ServerScriptService"), "{header}");
+        assert_eq!(patches[0].roblox_path, "ServerScriptService/Server/Shop");
+
+        // With no file, the game path is all there is.
+        let graph = graph_with(vec![script("1", "ServerScriptService/Server/Shop", SHOP)]);
+        let patches = generate_patches(&graph, &scan_project(&graph));
+        assert!(patches[0]
+            .unified_diff
+            .starts_with("--- a/ServerScriptService/Server/Shop"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn apply_refuses_stale_files_and_writes_atomically() {
         let dir = std::env::temp_dir().join(format!("arbiter_patch_apply_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -687,5 +866,108 @@ end)
             .collect();
         assert!(leftovers.is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Tow That Car: quarantining `return InsertService:LoadAsset(id)` would make every
+    /// car load return nil. Such a patch is shown for review and never written.
+    #[test]
+    fn quarantine_that_removes_a_return_value_is_never_auto_applied() {
+        const LOADER: &str = r#"local InsertService = game:GetService("InsertService")
+local function build(assetId)
+    local ok, loaded = pcall(function()
+        return InsertService:LoadAsset(assetId)
+    end)
+    return loaded
+end
+Signal.Event:Connect(build)
+"#;
+        let dir = std::env::temp_dir().join(format!("arbiter_patch_review_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("CarPack.luau");
+        fs::write(&path, LOADER).unwrap();
+        let mut s = script("1", "ServerScriptService/CarPack", LOADER);
+        s.disk_path = Some(path.clone());
+        let graph = graph_with(vec![s]);
+        let report = scan_project(&graph);
+        let f = report
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "ARB-005")
+            .unwrap();
+        assert_eq!(f.severity, Severity::Critical, "id is untraced: {f:?}");
+
+        let review = generate_review_patches(&graph, &report);
+        assert_eq!(review.len(), 1);
+        assert!(review[0]
+            .review_required
+            .as_deref()
+            .unwrap()
+            .contains("`return`"));
+        assert!(review[0].label().contains("review only"));
+        assert!(generate_merged_patches(&graph, &report).is_empty());
+        assert!(matches!(
+            apply_patch(&review[0]),
+            Err(PatchError::NeedsReview { .. })
+        ));
+        assert!(apply_all_patches(&graph, &report).unwrap().is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), LOADER);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quarantine_review_depends_on_later_use_and_location() {
+        // The loaded model is used on the next line: review.
+        let used = "local IS = game:GetService(\"InsertService\")\nlocal m = IS:LoadAsset(workspace:GetAttribute(\"Car\"))\nm.Parent = workspace\n";
+        // A bare call statement: nothing depends on it, so it can be applied.
+        let bare = "local IS = game:GetService(\"InsertService\")\nIS:LoadAsset(workspace:GetAttribute(\"Car\"))\n";
+        for (src, needs_review) in [(used, true), (bare, false)] {
+            let graph = graph_with(vec![script("1", "ServerScriptService/L", src)]);
+            let report = scan_project(&graph);
+            assert_eq!(
+                generate_review_patches(&graph, &report).len(),
+                usize::from(needs_review),
+                "{src}"
+            );
+            assert_eq!(
+                generate_merged_patches(&graph, &report).len(),
+                usize::from(!needs_review),
+                "{src}"
+            );
+        }
+
+        // A free-model backdoor under Workspace is quarantined even though it breaks
+        // the script: stopping it is the point.
+        let backdoor = "local m = require(1482910421)\nm.start()\n";
+        let mut s = script("1", "Workspace/Tree/Weld", backdoor);
+        s.is_in_workspace = true;
+        s.top_service = "Workspace".into();
+        let graph = graph_with(vec![s]);
+        let report = scan_project(&graph);
+        assert!(generate_review_patches(&graph, &report).is_empty());
+        let merged = generate_merged_patches(&graph, &report);
+        assert_eq!(merged.len(), 1);
+        assert!(merged[0]
+            .patched_source
+            .contains("-- [Arbiter ARB-005] Quarantined"));
+    }
+
+    #[test]
+    fn info_findings_get_no_patch() {
+        let src = "local IS = game:GetService(\"InsertService\")\nlocal IDS = table.freeze({ Car = 123456 })\nreturn IS:LoadAsset(IDS.Car)\n";
+        let graph = graph_with(vec![script("1", "ServerScriptService/L", src)]);
+        let report = scan_project(&graph);
+        assert_eq!(report.findings[0].severity, Severity::Info);
+        assert!(generate_patches(&graph, &report).is_empty());
+        assert!(generate_merged_patches(&graph, &report).is_empty());
+    }
+
+    #[test]
+    fn assigned_names_reads_assignment_targets_only() {
+        assert_eq!(assigned_names("local a, b: Model = f()"), ["a", "b"]);
+        assert_eq!(assigned_names("x.Parent = workspace"), ["x"]);
+        assert!(assigned_names("local _ = getfenv()").is_empty());
+        assert!(assigned_names("if a == b then return end").is_empty());
+        assert!(assigned_names("print(\"a = b\")").is_empty());
     }
 }
