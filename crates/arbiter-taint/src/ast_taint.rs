@@ -52,6 +52,8 @@ bitflags::bitflags! {
         const TYPE_VEC = 1 << 10;
         /// Pattern magic characters escaped (`s:gsub("%p", "%%%0")`).
         const ESCAPED  = 1 << 11;
+        /// `typeof(x) == "boolean"`, or `x == true` / `x == false`.
+        const TYPE_BOOL = 1 << 12;
     }
 }
 
@@ -79,6 +81,8 @@ pub(crate) enum AstRule {
     Pattern,
     /// ARB-021
     Allocation,
+    /// ARB-023: a client value or key stored in saved data without a type check.
+    SaveValue,
 }
 
 #[derive(Debug, Clone)]
@@ -1998,6 +2002,7 @@ fn type_bits(type_name: &str) -> G {
         "number" => G::TYPE_NUM,
         "string" => G::TYPE_STR,
         "Vector3" | "Vector2" | "CFrame" | "vector" => G::TYPE_VEC,
+        "boolean" => G::TYPE_BOOL,
         _ => G::empty(),
     }
 }
@@ -2016,6 +2021,8 @@ enum SinkKind {
     Pattern,
     /// Size of `string.rep`, `table.create`, `buffer.create`, or a numeric `for` limit.
     Allocation,
+    /// A table key inside saved data (`profile.Data.Inventory[key] = ...`).
+    SaveKey,
 }
 
 struct SinkEvent {
@@ -2174,7 +2181,16 @@ impl<'a, 's> Analyzer<'a, 's> {
                 AstRule::Transform,
                 AstRule::Pattern,
                 AstRule::Allocation,
+                AstRule::SaveValue,
             ] {
+                // A saved currency value is ARB-001's, and a saved string ARB-002's.
+                if rule == AstRule::SaveValue
+                    && out
+                        .iter()
+                        .any(|f| &f.target == root && f.rule == AstRule::Economy)
+                {
+                    continue;
+                }
                 let mut first: Option<&SinkEvent> = None;
                 let mut labels: Vec<&'static str> = Vec::new();
                 for ev in &self.events {
@@ -2226,6 +2242,38 @@ impl<'a, 's> Analyzer<'a, 's> {
                                 m.push("UNBOUNDED_LEN");
                             }
                             m
+                        }
+                        // Save poisoning: a value DataStores refuse (an Instance, a table
+                        // with NaN or nil keys, an over-deep table) makes the next save
+                        // fail, and the older save wins: trade an item away, then rejoin
+                        // with it. NaN or inf in a saved number stays in the data for good.
+                        (AstRule::SaveValue, SinkKind::DataStore)
+                            if hint & STRING == 0
+                                && !g.intersects(G::TYPE_STR | G::TYPE_VEC | G::TYPE_BOOL) =>
+                        {
+                            if !g.contains(G::TYPE_NUM) {
+                                vec!["UNTRUSTED_TYPE"]
+                            } else {
+                                let mut m = Vec::new();
+                                if !g.contains(G::NAN) {
+                                    m.push("MAY_BE_NAN");
+                                }
+                                if !g.intersects(G::INF | G::UPPER) {
+                                    m.push("MAY_BE_INF");
+                                }
+                                if m.is_empty() {
+                                    continue;
+                                }
+                                m
+                            }
+                        }
+                        // A NaN key, or a key that is not valid UTF-8, cannot be saved.
+                        (AstRule::SaveValue, SinkKind::SaveKey) => {
+                            if g.contains(G::TYPE_STR | G::UTF8) || g.contains(G::TYPE_NUM | G::NAN)
+                            {
+                                continue;
+                            }
+                            vec!["UNTRUSTED_KEY"]
                         }
                         (AstRule::BufferRead, SinkKind::Buffer) => {
                             if g.contains(G::BUFLEN) {
@@ -2285,7 +2333,7 @@ impl<'a, 's> Analyzer<'a, 's> {
                         .unwrap_or(ev.top_line),
                     _ => ev.stmt_line,
                 };
-                const ORDER: [&str; 10] = [
+                const ORDER: [&str; 11] = [
                     "UNTRUSTED_TYPE",
                     "MAY_BE_NAN",
                     "MAY_BE_INF",
@@ -2296,6 +2344,7 @@ impl<'a, 's> Analyzer<'a, 's> {
                     "UNBOUNDED_BUFFER",
                     "UNESCAPED_PATTERN",
                     "UNBOUNDED_SIZE",
+                    "UNTRUSTED_KEY",
                 ];
                 labels.sort_by_key(|l| ORDER.iter().position(|o| o == l));
                 out.push(AstFinding {
@@ -2546,15 +2595,27 @@ impl<'a, 's> Analyzer<'a, 's> {
         }
     }
 
-    /// Evaluates bracket keys and call arguments inside an assignment target.
+    /// Evaluates bracket keys and call arguments inside an assignment target. Keys
+    /// written below a `.Data` field (`profile.Data.Inventory[itemId]`) are saved, so
+    /// they are sinks.
     fn eval_var_prefix(&mut self, v: &'a Var, st: &mut State) {
         if let Var::Expression(ve) = v {
             if let Prefix::Expression(e) = ve.prefix() {
                 self.eval(e, st);
             }
+            let mut saved = false;
             for s in ve.suffixes() {
-                if let Suffix::Index(Index::Brackets { expression, .. }) = s {
-                    self.eval(expression, st);
+                match s {
+                    Suffix::Index(Index::Brackets { expression, .. }) => {
+                        let key = self.eval(expression, st);
+                        if saved {
+                            self.sink(SinkKind::SaveKey, key);
+                        }
+                    }
+                    Suffix::Index(Index::Dot { name, .. }) if ident(name) == "Data" => {
+                        saved = true;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -3433,6 +3494,18 @@ fn compare_facts(
 
     // `math.floor(x) == x` and `x % 1 == 0` hold (or their `~=` forms fail).
     let equal_holds = matches!((cmp, positive), (Cmp::Eq, true) | (Cmp::Ne, false));
+    // `x == true` / `x == false`: x is a boolean.
+    for (a, b) in [(lhs, rhs), (rhs, lhs)] {
+        if equal_holds && (is_symbol(b, "true") || is_symbol(b, "false")) {
+            if let Some(s) = subject(a) {
+                out.push(Fact {
+                    path: s.path,
+                    comp: None,
+                    bits: G::TYPE_BOOL,
+                });
+            }
+        }
+    }
     // Shape checks.
     for (a, b) in [(lhs, rhs), (rhs, lhs)] {
         if let Some((f, arg)) = unary_call(a) {

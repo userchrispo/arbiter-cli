@@ -358,6 +358,13 @@ pub fn all_rules() -> Vec<RuleMetadata> {
             severity: Severity::Critical,
             summary: "A PromptProductPurchaseFinished or PromptPurchaseFinished handler grants rewards (Critical; the client can fake these events), or a PromptGamePassPurchaseFinished handler grants without UserOwnsGamePassAsync (High).",
         },
+        RuleMetadata {
+            id: "ARB-023",
+            name: "Client value can break the player's save",
+            category: "DataStore",
+            severity: Severity::High,
+            summary: "A client value or table key goes into saved data without a type check (or a client number without NaN and infinity checks), so an Instance, a table with NaN or nil keys, or a non-finite number can make the save fail or corrupt the data.",
+        },
     ]
 }
 
@@ -1366,6 +1373,7 @@ fn analyze_script(
                         AstRule::Transform => "ARB-012",
                         AstRule::Pattern => "ARB-020",
                         AstRule::Allocation => "ARB-021",
+                        AstRule::SaveValue => "ARB-023",
                     };
                     findings.push(taint_rule_finding(
                         rule_id,
@@ -1495,7 +1503,7 @@ fn analyze_script(
     }
 }
 
-/// Builds an ARB-001/002/011/012/020/021 finding; shared by the AST engine and the heuristics
+/// Builds an ARB-001/002/011/012/020/021/023 finding; shared by the AST engine and the heuristics
 /// so both report identical titles, messages and remediation.
 fn taint_rule_finding(
     rule_id: &str,
@@ -1548,6 +1556,13 @@ fn taint_rule_finding(
             Severity::Medium,
             "Client-controlled number sets the size of string.rep / table.create / buffer.create or the limit of a numeric for loop with no upper bound; one request can allocate hundreds of megabytes or loop for minutes.",
             "Cap the size before using it: if typeof(n) ~= \"number\" or n ~= n or n < 0 or n > MAX then return end",
+        ),
+        "ARB-023" => (
+            "Client value can break the player's save",
+            "DataStore",
+            Severity::High,
+            "A client value or table key goes into saved data without a type check. An Instance, a table with NaN or nil keys, or an over-deep table makes the next save fail so the older save wins (trade an item away, then rejoin with it), and a NaN or infinite number stays in the data for good.",
+            "Check the type before storing: numbers with typeof(v) == \"number\" and v == v and v > -math.huge and v < math.huge (or a cap), strings with utf8.len and a length cap, booleans with typeof; build saved tables from checked fields instead of storing a client table, and use string keys checked with utf8.len.",
         ),
         other => unreachable!("not a taint rule: {other}"),
     };

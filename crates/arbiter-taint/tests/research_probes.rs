@@ -296,3 +296,42 @@ fn grants_on_purchase_finished_signals_are_flagged() {
     );
     assert!(purchase("gamepass_checked.server.luau").is_empty());
 }
+
+// -- ARB-023: save poisoning ---------------------------------------------------------
+
+fn save(name: &str) -> Vec<(String, Vec<String>)> {
+    let report = scan(name);
+    rule(&report, "ARB-023")
+        .into_iter()
+        .map(|f| {
+            assert!(f.ast_verified);
+            (
+                f.target_param.clone().unwrap_or_default(),
+                f.remaining_taint.clone(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn client_values_and_keys_stored_unchecked_can_break_the_save() {
+    // settings = an Instance or { [0/0] = 1 }: the next save fails and the old one wins.
+    assert_eq!(
+        save("save_table.server.luau"),
+        vec![("settings".to_string(), vec!["UNTRUSTED_TYPE".to_string()])]
+    );
+    // itemId = 0/0 becomes a NaN key in the saved table.
+    assert_eq!(
+        save("save_key.server.luau"),
+        vec![("itemId".to_string(), vec!["UNTRUSTED_KEY".to_string()])]
+    );
+    // volume = 0/0 or math.huge passes the type check and stays in the data.
+    assert_eq!(
+        save("save_number.server.luau"),
+        vec![(
+            "volume".to_string(),
+            vec!["MAY_BE_NAN".to_string(), "MAY_BE_INF".to_string()]
+        )]
+    );
+    assert!(save("save_checked.server.luau").is_empty());
+}
