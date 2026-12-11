@@ -90,19 +90,35 @@ local traceInitialEconomy: { [string]: number } = {}
 local traceEvents: { any } = {}
 local traceConns: { RBXScriptConnection } = {}
 
-local function findScriptByPath(robloxPath: string): LuaSourceContainer?
-	local current: Instance = game
+-- Roblox allows sibling instances with the same name, so a path can resolve to
+-- several scripts. Return every match and let the caller disambiguate.
+local function findScriptsByPath(robloxPath: string): { LuaSourceContainer }
+	local frontier: { Instance } = { game }
 	for segment in string.gmatch(robloxPath, "[^/]+") do
-		local nextInst = current:FindFirstChild(segment)
-		if not nextInst then
-			return nil
+		local nextFrontier: { Instance } = {}
+		for _, inst in ipairs(frontier) do
+			for _, child in ipairs(inst:GetChildren()) do
+				if child.Name == segment then
+					table.insert(nextFrontier, child)
+				end
+			end
 		end
-		current = nextInst
+		if #nextFrontier == 0 then
+			return {}
+		end
+		frontier = nextFrontier
 	end
-	if current:IsA("LuaSourceContainer") then
-		return current
+	local matches: { LuaSourceContainer } = {}
+	for _, inst in ipairs(frontier) do
+		if inst:IsA("LuaSourceContainer") then
+			table.insert(matches, inst :: LuaSourceContainer)
+		end
 	end
-	return nil
+	return matches
+end
+
+local function normalizeNewlines(source: string): string
+	return (string.gsub(source, "\r\n", "\n"))
 end
 
 local function snapshotEconomy(): { [string]: number }
@@ -256,29 +272,60 @@ local function stopAndUploadTrace()
 end
 
 --- Applies a full_moon-verified patch inside Studio wrapped in ChangeHistoryService
---- so Ctrl+Z cleanly reverts the edit.
-local function applyVerifiedPatch(robloxPath: string, patchedSource: string): (boolean, string)
-	local target = findScriptByPath(robloxPath)
-	if not target then
+--- so Ctrl+Z cleanly reverts the edit. When the command carries the source Arbiter
+--- scanned (`expectedSource`), the patch only lands on a script whose current source
+--- still matches it: never on an edited script or a same-named sibling.
+local function applyVerifiedPatch(robloxPath: string, patchedSource: string, expectedSource: string?): (boolean, string)
+	local candidates = findScriptsByPath(robloxPath)
+	if #candidates == 0 then
 		return false, "Script not found in DataModel: " .. robloxPath
 	end
 
+	local expected = if expectedSource then normalizeNewlines(expectedSource) else nil
+	local target: LuaSourceContainer? = nil
+	if expected then
+		for _, candidate in ipairs(candidates) do
+			if normalizeNewlines(ScriptEditorService:GetEditorSource(candidate)) == expected then
+				target = candidate
+				break
+			end
+		end
+		if not target then
+			return false, "Script changed since the scan: " .. robloxPath .. " (re-scan before patching)"
+		end
+	elseif #candidates > 1 then
+		return false,
+			"Ambiguous path: " .. tostring(#candidates) .. " scripts at " .. robloxPath .. " (re-scan with a newer Arbiter)"
+	else
+		target = candidates[1]
+	end
+	local targetScript = target :: LuaSourceContainer
+
+	local stale = false
 	local recording = ChangeHistoryService:TryBeginRecording("ArbiterPatch", "Arbiter lossless security patch")
 	local ok, err = pcall(function()
-		ScriptEditorService:UpdateSourceAsync(target, function(_oldSource: string)
+		ScriptEditorService:UpdateSourceAsync(targetScript, function(oldSource: string): string?
+			-- Re-check inside the update so an edit racing this command is never clobbered.
+			if expected and normalizeNewlines(oldSource) ~= expected then
+				stale = true
+				return nil
+			end
 			return patchedSource
 		end)
 	end)
+	local applied = ok and not stale
 
 	if recording then
 		ChangeHistoryService:FinishRecording(
 			recording,
-			if ok then Enum.FinishRecordingOperation.Commit else Enum.FinishRecordingOperation.Cancel
+			if applied then Enum.FinishRecordingOperation.Commit else Enum.FinishRecordingOperation.Cancel
 		)
 	end
 
-	if ok then
+	if applied then
 		return true, "Patched " .. robloxPath .. " (Ctrl+Z undoable)"
+	elseif stale then
+		return false, "Script changed while patching: " .. robloxPath .. " (re-scan before patching)"
 	end
 	return false, tostring(err)
 end
@@ -391,7 +438,8 @@ local function pollOnce(sessionToken: string)
 		return
 	end
 	if cmd.action == "apply_patch" and type(cmd.roblox_path) == "string" and type(cmd.patched_source) == "string" then
-		local applied, msg = applyVerifiedPatch(cmd.roblox_path, cmd.patched_source)
+		local expectedSource = if type(cmd.original_source) == "string" then cmd.original_source else nil
+		local applied, msg = applyVerifiedPatch(cmd.roblox_path, cmd.patched_source, expectedSource)
 		statusLabel.Text = (if applied then " [OK] " else " [ERR] ") .. msg
 		ackCommand(sessionToken, cmd.id, applied, msg)
 	elseif cmd.action == "run_redteam_harness" and type(cmd.harness_luau) == "string" then
@@ -409,17 +457,26 @@ local function pollOnce(sessionToken: string)
 	end
 end
 
+-- Each loop owns a generation number. Re-opening the widget while an old loop is
+-- still sleeping starts a new generation, and the old loop exits when it wakes
+-- instead of polling alongside the new one.
+local pollGeneration = 0
+
 local function ensurePollLoop()
 	if polling then
 		return
 	end
 	polling = true
+	pollGeneration += 1
+	local generation = pollGeneration
 	task.spawn(function()
-		while polling and widget.Enabled do
+		while polling and widget.Enabled and generation == pollGeneration do
 			pollOnce(activeToken)
 			task.wait(POLL_INTERVAL_SEC)
 		end
-		polling = false
+		if generation == pollGeneration then
+			polling = false
+		end
 	end)
 end
 
