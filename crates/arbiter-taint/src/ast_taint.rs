@@ -54,6 +54,9 @@ bitflags::bitflags! {
         const ESCAPED  = 1 << 11;
         /// `typeof(x) == "boolean"`, or `x == true` / `x == false`.
         const TYPE_BOOL = 1 << 12;
+        /// Found in a server table (`Catalog[x]` or `table.find(list, x)` is truthy),
+        /// so it is one of a fixed set of keys.
+        const KNOWN = 1 << 13;
     }
 }
 
@@ -1595,6 +1598,8 @@ impl VarState {
 #[derive(Debug, Clone, Default)]
 struct State {
     vars: HashMap<String, VarState>,
+    /// `local item = Catalog[key]`: `item` is truthy only when `key` is in `Catalog`.
+    lookups: HashMap<String, String>,
 }
 
 impl State {
@@ -1720,6 +1725,7 @@ impl State {
             return State::default();
         };
         for s in iter {
+            acc.lookups.retain(|k, v| s.lookups.get(k) == Some(v));
             for (k, v) in s.vars {
                 match acc.vars.get_mut(&k) {
                     Some(a) => {
@@ -2032,6 +2038,19 @@ fn recursive_without_limit(name: &str, body: &FunctionBody) -> bool {
     !limited
 }
 
+/// The key of a lookup `Table[key]` whose key is a plain path (`Catalog[itemName]`).
+fn lookup_key(e: &Expression) -> Option<String> {
+    let Expression::Var(Var::Expression(ve)) = strip(e) else {
+        return None;
+    };
+    match ve.suffixes().last()? {
+        Suffix::Index(Index::Brackets { expression, .. }) => string_literal(expression)
+            .is_none()
+            .then(|| path_of(expression))?,
+        _ => None,
+    }
+}
+
 fn type_bits(type_name: &str) -> G {
     match type_name {
         "number" => G::TYPE_NUM,
@@ -2309,13 +2328,22 @@ impl<'a, 's> Analyzer<'a, 's> {
                                 m
                             }
                         }
-                        // A NaN key, or a key that is not valid UTF-8, cannot be saved.
+                        // A NaN key, or a key that is not valid UTF-8, cannot be saved
+                        // ("Table indices cannot be NaN or nil"), and a client that can
+                        // pick any key can grow the data past the DataStore size limit.
+                        // A key found in a server table is one of a fixed set.
                         (AstRule::SaveValue, SinkKind::SaveKey) => {
-                            if g.contains(G::TYPE_STR | G::UTF8) || g.contains(G::TYPE_NUM | G::NAN)
-                            {
+                            if g.contains(G::KNOWN) {
                                 continue;
                             }
-                            vec!["UNTRUSTED_KEY"]
+                            let mut m = Vec::new();
+                            if !(g.contains(G::TYPE_STR | G::UTF8)
+                                || g.contains(G::TYPE_NUM | G::NAN))
+                            {
+                                m.push("UNTRUSTED_KEY");
+                            }
+                            m.push("UNBOUNDED_KEYS");
+                            m
                         }
                         (AstRule::BufferRead, SinkKind::Buffer) => {
                             if g.contains(G::BUFLEN) {
@@ -2385,7 +2413,7 @@ impl<'a, 's> Analyzer<'a, 's> {
                         .unwrap_or(ev.top_line),
                     _ => ev.stmt_line,
                 };
-                const ORDER: [&str; 12] = [
+                const ORDER: [&str; 13] = [
                     "UNTRUSTED_TYPE",
                     "MAY_BE_NAN",
                     "MAY_BE_INF",
@@ -2398,6 +2426,7 @@ impl<'a, 's> Analyzer<'a, 's> {
                     "UNBOUNDED_SIZE",
                     "UNBOUNDED_DEPTH",
                     "UNTRUSTED_KEY",
+                    "UNBOUNDED_KEYS",
                 ];
                 labels.sort_by_key(|l| ORDER.iter().position(|o| o == l));
                 out.push(AstFinding {
@@ -2480,7 +2509,12 @@ impl<'a, 's> Analyzer<'a, 's> {
                 let values: Vec<Roots> = exprs.iter().map(|e| self.eval(e, st)).collect();
                 for (i, name) in la.names().iter().enumerate() {
                     let roots = values.get(i).cloned().unwrap_or_default();
-                    st.assign(&ident(name), roots);
+                    let name = ident(name);
+                    match exprs.get(i).and_then(|e| lookup_key(e)) {
+                        Some(key) => st.lookups.insert(name.clone(), key),
+                        None => st.lookups.remove(&name),
+                    };
+                    st.assign(&name, roots);
                 }
                 false
             }
@@ -2488,7 +2522,13 @@ impl<'a, 's> Analyzer<'a, 's> {
                 let values: Vec<Roots> = a.expressions().iter().map(|e| self.eval(e, st)).collect();
                 for (i, v) in a.variables().iter().enumerate() {
                     let roots = values.get(i).cloned().unwrap_or_default();
-                    self.eval_var_prefix(v, st);
+                    // Removing a key (`= nil`) adds nothing to the saved data.
+                    let removes = a
+                        .expressions()
+                        .iter()
+                        .nth(i)
+                        .is_some_and(|e| is_symbol(e, "nil"));
+                    self.eval_var_prefix(v, st, !removes);
                     self.assignment_sink(v, &roots);
                     if let Some(p) = var_path(v) {
                         st.assign(&p, roots);
@@ -2500,7 +2540,7 @@ impl<'a, 's> Analyzer<'a, 's> {
                 let rhs = self.eval(c.rhs(), st);
                 let is_concat = matches!(c.compound_operator(), ast::CompoundOp::TwoDotsEqual(_));
                 self.hint(&rhs, if is_concat { STRING } else { NUMERIC });
-                self.eval_var_prefix(c.lhs(), st);
+                self.eval_var_prefix(c.lhs(), st, true);
                 self.assignment_sink(c.lhs(), &rhs);
                 if let Some(p) = var_path(c.lhs()) {
                     let mut roots = st.lookup(&p);
@@ -2651,7 +2691,7 @@ impl<'a, 's> Analyzer<'a, 's> {
     /// Evaluates bracket keys and call arguments inside an assignment target. Keys
     /// written below a `.Data` field (`profile.Data.Inventory[itemId]`) are saved, so
     /// they are sinks.
-    fn eval_var_prefix(&mut self, v: &'a Var, st: &mut State) {
+    fn eval_var_prefix(&mut self, v: &'a Var, st: &mut State, adds_key: bool) {
         if let Var::Expression(ve) = v {
             if let Prefix::Expression(e) = ve.prefix() {
                 self.eval(e, st);
@@ -2661,7 +2701,7 @@ impl<'a, 's> Analyzer<'a, 's> {
                 match s {
                     Suffix::Index(Index::Brackets { expression, .. }) => {
                         let key = self.eval(expression, st);
-                        if saved {
+                        if saved && adds_key {
                             self.sink(SinkKind::SaveKey, key);
                         }
                     }
@@ -3289,6 +3329,18 @@ impl<'a, 's> Analyzer<'a, 's> {
     fn apply_facts(&self, cond: &Expression, positive: bool, st: &mut State) {
         let mut facts = Vec::new();
         self.facts(cond, positive, &mut facts, 0, self.unit);
+        // `if item then` after `local item = Catalog[key]` proves `key` is known.
+        let known: Vec<Fact> = facts
+            .iter()
+            .filter(|f| f.bits.contains(G::KNOWN))
+            .filter_map(|f| st.lookups.get(&f.path))
+            .map(|key| Fact {
+                path: key.clone(),
+                comp: None,
+                bits: G::KNOWN,
+            })
+            .collect();
+        facts.extend(known);
         for f in &facts {
             st.apply(f);
         }
@@ -3329,6 +3381,23 @@ impl<'a, 's> Analyzer<'a, 's> {
                     }
                 }
             },
+            // A truthy `Catalog[key]` proves `key` is one of the catalog's keys; a truthy
+            // name may be a lookup result (see `apply_facts`).
+            Expression::Var(v) if positive => {
+                if let Some(key) = lookup_key(e) {
+                    out.push(Fact {
+                        path: key,
+                        comp: None,
+                        bits: G::KNOWN,
+                    });
+                } else if let Some(p) = var_path(v) {
+                    out.push(Fact {
+                        path: p,
+                        comp: None,
+                        bits: G::KNOWN,
+                    });
+                }
+            }
             Expression::FunctionCall(call) => {
                 let suffixes: Vec<&Suffix> = call.suffixes().collect();
                 // A validation library's check proves only what its source checks,
@@ -3361,6 +3430,15 @@ impl<'a, 's> Analyzer<'a, 's> {
                         comp: s.comp,
                         bits: G::NAN | G::INF,
                     }),
+                    ("table.find", _) if positive => {
+                        if let Some(s) = args.get(1).and_then(|a| subject(a)) {
+                            out.push(Fact {
+                                path: s.path,
+                                comp: None,
+                                bits: G::KNOWN,
+                            });
+                        }
+                    }
                     ("tonumber", Some(s)) if positive => out.push(Fact {
                         path: s.path,
                         comp: None,

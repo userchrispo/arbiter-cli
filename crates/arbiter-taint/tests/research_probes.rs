@@ -323,7 +323,10 @@ fn client_values_and_keys_stored_unchecked_can_break_the_save() {
     // itemId = 0/0 becomes a NaN key in the saved table.
     assert_eq!(
         save("save_key.server.luau"),
-        vec![("itemId".to_string(), vec!["UNTRUSTED_KEY".to_string()])]
+        vec![(
+            "itemId".to_string(),
+            vec!["UNTRUSTED_KEY".to_string(), "UNBOUNDED_KEYS".to_string()]
+        )]
     );
     // volume = 0/0 or math.huge passes the type check and stays in the data.
     assert_eq!(
@@ -334,6 +337,19 @@ fn client_values_and_keys_stored_unchecked_can_break_the_save() {
         )]
     );
     assert!(save("save_checked.server.luau").is_empty());
+}
+
+#[test]
+fn clients_cannot_add_arbitrary_keys_to_saved_data() {
+    // A valid, short name still lets a client add a new key on every call until the
+    // player's data is over the DataStore size limit and stops saving.
+    assert_eq!(
+        save("save_any_key.server.luau"),
+        vec![("name".to_string(), vec!["UNBOUNDED_KEYS".to_string()])]
+    );
+    // Keys looked up in a server table (directly, through a local, or table.find)
+    // are a fixed set, and removing a key adds nothing.
+    assert!(save("save_catalog_key.server.luau").is_empty());
 }
 
 // -- Knit RemoteSignals ---------------------------------------------------------------

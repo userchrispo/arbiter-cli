@@ -363,7 +363,7 @@ pub fn all_rules() -> Vec<RuleMetadata> {
             name: "Client value can break the player's save",
             category: "DataStore",
             severity: Severity::High,
-            summary: "A client value or table key goes into saved data without a type check (or a client number without NaN and infinity checks), so an Instance, a table with NaN or nil keys, or a non-finite number can make the save fail or corrupt the data.",
+            summary: "A client value or table key goes into saved data without a type check (or a client number without NaN and infinity checks), so an Instance, a table with NaN or nil keys, or a non-finite number can make the save fail or corrupt the data; or a client picks any key to add to saved data, so it can grow past the DataStore size limit.",
         },
     ]
 }
@@ -1571,8 +1571,8 @@ fn taint_rule_finding(
             "Client value can break the player's save",
             "DataStore",
             Severity::High,
-            "A client value or table key goes into saved data without a type check. An Instance, a table with NaN or nil keys, or an over-deep table makes the next save fail so the older save wins (trade an item away, then rejoin with it), and a NaN or infinite number stays in the data for good.",
-            "Check the type before storing: numbers with typeof(v) == \"number\" and v == v and v > -math.huge and v < math.huge (or a cap), strings with utf8.len and a length cap, booleans with typeof; build saved tables from checked fields instead of storing a client table, and use string keys checked with utf8.len.",
+            "A client value or table key goes into saved data without a type check. An Instance, a table with NaN or nil keys, or an over-deep table makes the next save fail so the older save wins (trade an item away, then rejoin with it), and a NaN or infinite number stays in the data for good. A client that can add any key it likes can also grow the data until it no longer fits in the DataStore.",
+            "Check the type before storing: numbers with typeof(v) == \"number\" and v == v and v > -math.huge and v < math.huge (or a cap), strings with utf8.len and a length cap, booleans with typeof; build saved tables from checked fields instead of storing a client table, and only use keys found in a server table (if not Catalog[itemId] then return end) so a client cannot add keys of its own.",
         ),
         other => unreachable!("not a taint rule: {other}"),
     };

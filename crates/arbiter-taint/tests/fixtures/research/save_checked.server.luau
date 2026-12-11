@@ -1,5 +1,6 @@
 local Remote = game:GetService("ReplicatedStorage"):WaitForChild("SaveSettings")
 local profiles = {}
+local SLOT_NAMES = { A = true, B = true, C = true }
 
 Remote.OnServerEvent:Connect(function(player, volume, music, slot)
 	if typeof(volume) ~= "number" or volume ~= volume or volume < 0 or volume > 1 then
@@ -8,7 +9,7 @@ Remote.OnServerEvent:Connect(function(player, volume, music, slot)
 	if typeof(music) ~= "boolean" then
 		return
 	end
-	if typeof(slot) ~= "string" or not utf8.len(slot) or #slot > 20 then
+	if not SLOT_NAMES[slot] then
 		return
 	end
 	local profile = profiles[player]
