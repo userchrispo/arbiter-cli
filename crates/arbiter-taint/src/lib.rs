@@ -1,8 +1,13 @@
 use arbiter_adapters::{discover_remotes, DiscoveredRemote};
 use arbiter_dom::{ExecContext, ProjectGraph, ScriptUnit};
+mod parse_guard;
+
 use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
+
+pub use parse_guard::{estimate_nesting_depth, luau_parses, MAX_PARSE_NESTING};
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +79,10 @@ impl Confidence {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Finding {
     pub rule_id: String,
+    /// Stable id of the [`ScriptUnit`] this finding belongs to. Unlike `roblox_path`,
+    /// it stays unique when sibling instances share a name.
+    #[serde(default)]
+    pub script_id: String,
     pub title: String,
     pub category: String,
     pub severity: Severity,
@@ -280,12 +289,94 @@ pub fn all_rules() -> Vec<RuleMetadata> {
     ]
 }
 
-const TODAY_ISO: &str = "2026-11-27";
+/// Today's date as `YYYY-MM-DD` (UTC), used to expire inline waivers.
+///
+/// `ARBITER_TODAY=YYYY-MM-DD` overrides the clock for reproducible CI runs.
+pub fn today_utc_iso() -> String {
+    if let Ok(v) = std::env::var("ARBITER_TODAY") {
+        if is_iso_date(v.trim()) {
+            return v.trim().to_string();
+        }
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (y, m, d) = civil_from_days((secs / 86_400) as i64);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Converts days since 1970-01-01 to a proleptic Gregorian (year, month, day).
+/// Howard Hinnant's `civil_from_days` algorithm.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, d)
+}
+
+/// Strict `YYYY-MM-DD` check, so lexicographic comparison of dates is valid.
+fn is_iso_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    if !b
+        .iter()
+        .enumerate()
+        .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+    {
+        return false;
+    }
+    let month: u32 = s[5..7].parse().unwrap_or(0);
+    let day: u32 = s[8..10].parse().unwrap_or(0);
+    (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+/// Normalizes a path for comparison: forward slashes, no leading `./`, no trailing `/`.
+fn normalize_path(p: &str) -> String {
+    let s = p.replace('\\', "/");
+    let mut s = s.as_str();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s.trim_end_matches('/').to_string()
+}
+
+/// True when `suffix` names `full` exactly or is a whole-segment suffix of it
+/// (`src/a.luau` matches `/repo/src/a.luau` but not `/repo/src/data.luau`).
+fn path_has_suffix(full: &str, suffix: &str) -> bool {
+    !suffix.is_empty()
+        && (full == suffix
+            || (full.len() > suffix.len()
+                && full.ends_with(suffix)
+                && full.as_bytes()[full.len() - suffix.len() - 1] == b'/'))
+}
+
+fn paths_refer_to_same_file(a: &str, b: &str) -> bool {
+    path_has_suffix(a, b) || path_has_suffix(b, a)
+}
+
+/// Best-effort canonical, normalized form of an on-disk path.
+fn canonical_or_normalized(p: &str) -> String {
+    std::fs::canonicalize(p)
+        .map(|c| normalize_path(&c.to_string_lossy()))
+        .unwrap_or_else(|_| normalize_path(p))
+}
 
 pub fn scan_project(graph: &ProjectGraph) -> ScanReport {
     scan_project_with_diff(graph, None, None)
 }
 
+/// Scans `graph`. When `changed_files` is given, only findings in those files are
+/// reported. Entries may be absolute or relative paths; they are matched against
+/// each finding's disk path (or Roblox path for place files) on whole path segments.
 pub fn scan_project_with_diff(
     graph: &ProjectGraph,
     diff_base: Option<String>,
@@ -302,34 +393,32 @@ pub fn scan_project_with_diff(
     }
 
     // Apply auditable inline waivers (`-- arbiter-ignore ARB-XXX: reason expires=YYYY-MM-DD`)
+    let today = today_utc_iso();
+    let scripts_by_id: HashMap<&str, &ScriptUnit> =
+        graph.scripts.iter().map(|s| (s.id.as_str(), s)).collect();
     let mut findings = Vec::new();
     let mut waived_findings = Vec::new();
     for mut f in raw_findings {
-        if let Some(script) = graph
-            .scripts
-            .iter()
-            .find(|s| s.roblox_path == f.roblox_path)
+        let script = scripts_by_id.get(f.script_id.as_str()).copied();
+        if let Some(waiver) = script.and_then(|s| find_inline_waiver(&s.source, f.line, &f.rule_id))
         {
-            if let Some((reason, expires)) = find_inline_waiver(&script.source, f.line, &f.rule_id)
-            {
-                let is_expired = expires
-                    .as_deref()
-                    .map(|exp| exp < TODAY_ISO)
-                    .unwrap_or(false);
-                if !is_expired {
+            match waiver.expires.as_deref() {
+                Some(exp) if !is_iso_date(exp) => f.message.push_str(&format!(
+                    " [INVALID WAIVER IGNORED: expires={exp} is not YYYY-MM-DD]"
+                )),
+                Some(exp) if exp < today.as_str() => {
+                    f.message
+                        .push_str(&format!(" [EXPIRED WAIVER: expired {exp}]"));
+                }
+                _ => {
                     waived_findings.push(WaivedFinding {
                         rule_id: f.rule_id,
                         roblox_path: f.roblox_path,
                         line: f.line,
-                        reason,
-                        expires,
+                        reason: waiver.reason,
+                        expires: waiver.expires,
                     });
                     continue;
-                } else {
-                    f.message.push_str(&format!(
-                        " [EXPIRED WAIVER: expired {}]",
-                        expires.unwrap_or_default()
-                    ));
                 }
             }
         }
@@ -338,13 +427,15 @@ pub fn scan_project_with_diff(
 
     // Optional differential filter (--diff <base-ref>)
     if let Some(changed) = changed_files {
+        let changed: Vec<String> = changed.iter().map(|c| canonical_or_normalized(c)).collect();
         findings.retain(|f| {
-            let candidate = f.disk_path.as_deref().unwrap_or(&f.roblox_path);
-            let norm = candidate.replace('\\', "/");
-            changed.iter().any(|c| {
-                let c_norm = c.replace('\\', "/");
-                norm.ends_with(&c_norm) || c_norm.ends_with(&norm)
-            })
+            let candidate = match f.disk_path.as_deref() {
+                Some(p) => canonical_or_normalized(p),
+                None => normalize_path(&f.roblox_path),
+            };
+            changed
+                .iter()
+                .any(|c| paths_refer_to_same_file(&candidate, c))
         });
     }
 
@@ -373,46 +464,61 @@ pub fn scan_project_with_diff(
     }
 }
 
-fn find_inline_waiver(
-    source: &str,
-    line: usize,
-    rule_id: &str,
-) -> Option<(String, Option<String>)> {
-    let lines: Vec<&str> = source.lines().collect();
-    let idx = line.saturating_sub(1);
-    let check_indices = if idx > 0 {
-        vec![idx, idx - 1]
-    } else {
-        vec![idx]
-    };
-    for i in check_indices {
-        let Some(l) = lines.get(i) else { continue };
+struct InlineWaiver {
+    reason: String,
+    expires: Option<String>,
+}
+
+/// Looks for `arbiter-ignore <RULE>[, <RULE>...][:] [reason] [expires=YYYY-MM-DD]`
+/// on the finding's line or the line directly above it.
+fn find_inline_waiver(source: &str, line: usize, rule_id: &str) -> Option<InlineWaiver> {
+    let idx = line.checked_sub(1)?;
+    let start = idx.saturating_sub(1);
+    let window: Vec<&str> = source.lines().skip(start).take(idx - start + 1).collect();
+    for l in window.iter().rev() {
         let Some(pos) = l.find("arbiter-ignore") else {
             continue;
         };
-        let rest = l[pos + "arbiter-ignore".len()..].trim();
-        if !rest.starts_with(rule_id) {
+        let mut rest = l[pos + "arbiter-ignore".len()..].trim_start();
+        let mut matched = false;
+        // Consume a comma/space separated list of rule ids.
+        loop {
+            let token_len = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                .unwrap_or(rest.len());
+            let token = &rest[..token_len];
+            if !token.starts_with("ARB-") {
+                break;
+            }
+            matched |= token == rule_id;
+            rest = rest[token_len..].trim_start();
+            match rest.strip_prefix(',') {
+                Some(r) => rest = r.trim_start(),
+                None => break,
+            }
+        }
+        if !matched {
             continue;
         }
-        let after_id = rest[rule_id.len()..].trim().trim_start_matches(':').trim();
-        let (reason, expires) = if let Some(exp_pos) = after_id.find("expires=") {
-            let r = after_id[..exp_pos].trim().to_string();
-            let e = after_id[exp_pos + "expires=".len()..]
-                .split_whitespace()
-                .next()
-                .map(|s| s.to_string());
-            (r, e)
-        } else {
-            (after_id.to_string(), None)
+        let after_ids = rest.trim_start_matches(':').trim();
+        let (reason, expires) = match after_ids.find("expires=") {
+            Some(exp_pos) => (
+                after_ids[..exp_pos].trim().to_string(),
+                after_ids[exp_pos + "expires=".len()..]
+                    .split_whitespace()
+                    .next()
+                    .map(str::to_string),
+            ),
+            None => (after_ids.to_string(), None),
         };
-        return Some((
-            if reason.is_empty() {
+        return Some(InlineWaiver {
+            reason: if reason.is_empty() {
                 "Inline waiver".to_string()
             } else {
                 reason
             },
             expires,
-        ));
+        });
     }
     None
 }
@@ -428,14 +534,15 @@ fn build_coverage_ledger(
     let mut waived_count = 0;
 
     for r in remotes {
+        let source = normalize_path(&r.source_path);
         let matching_findings: Vec<String> = findings
             .iter()
-            .filter(|f| f.roblox_path == r.source_path || f.roblox_path.ends_with(&r.source_path))
+            .filter(|f| path_has_suffix(&normalize_path(&f.roblox_path), &source))
             .map(|f| f.rule_id.clone())
             .collect();
         let matching_waived = waived
             .iter()
-            .any(|w| w.roblox_path == r.source_path || w.roblox_path.ends_with(&r.source_path));
+            .any(|w| path_has_suffix(&normalize_path(&w.roblox_path), &source));
 
         let status = if !matching_findings.is_empty() {
             vulnerable += 1;
@@ -512,7 +619,7 @@ fn strip_comments_preserving_lines(source: &str) -> String {
     }
 
     while i < len {
-        if bytes[i] == b'"' || bytes[i] == b'\'' {
+        if bytes[i] == b'"' || bytes[i] == b'\'' || bytes[i] == b'`' {
             let quote = bytes[i];
             let start = i;
             i += 1;
@@ -562,25 +669,72 @@ fn strip_comments_preserving_lines(source: &str) -> String {
     out
 }
 
-fn extract_first_handler_client_params(src: &str) -> Vec<String> {
-    if let Some(pos) = src.find("function(") {
-        let rest = &src[pos + "function(".len()..];
-        if let Some(end) = rest.find(')') {
-            return rest[..end]
-                .split(',')
-                .skip(1) // skip `player`
-                .filter_map(|p| {
-                    let name = p.split(':').next()?.trim();
-                    if !name.is_empty()
-                        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    {
-                        Some(name.to_string())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+/// Line markers that open a client-triggerable server handler.
+const HANDLER_MARKERS: [&str; 7] = [
+    ".OnServerEvent",
+    ".OnServerInvoke",
+    ".Triggered",
+    ".MouseClick",
+    ".listen(",
+    ".SetCallback(",
+    ".Client:",
+];
+
+/// Handler signatures may wrap; read at most this many lines past the marker line.
+const HANDLER_SIGNATURE_LINES: usize = 8;
+
+fn is_handler_line(line: &str) -> bool {
+    HANDLER_MARKERS.iter().any(|m| line.contains(m))
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Extracts the client-controlled parameters of the first function signature in `src`
+/// (`function(player, a, b)` or `function Svc.Client:Method(player, a, b)`).
+///
+/// The player parameter is dropped: it is first for remotes/Knit/Zap, but last for
+/// ByteNet's `packet.listen(function(data, player))` (`player_last`).
+fn extract_first_handler_client_params(src: &str, player_last: bool) -> Vec<String> {
+    let bytes = src.as_bytes();
+    let mut search = 0;
+    while let Some(rel) = src[search..].find("function") {
+        let fpos = search + rel;
+        let fend = fpos + "function".len();
+        search = fend;
+        let bounded = (fpos == 0 || !is_ident_byte(bytes[fpos - 1]))
+            && bytes.get(fend).is_none_or(|b| !is_ident_byte(*b));
+        if !bounded {
+            continue;
         }
+        let after = &src[fend..];
+        let Some(open) = after.find('(') else {
+            return Vec::new();
+        };
+        // Only a (possibly qualified) function name may sit between `function` and `(`.
+        if !after[..open]
+            .bytes()
+            .all(|b| is_ident_byte(b) || b == b'.' || b == b':' || b.is_ascii_whitespace())
+        {
+            continue;
+        }
+        let Some(close) = after[open + 1..].find(')') else {
+            return Vec::new();
+        };
+        let mut params: Vec<String> = after[open + 1..open + 1 + close]
+            .split(',')
+            .map(|p| p.split(':').next().unwrap_or("").trim().to_string())
+            .collect();
+        if player_last {
+            params.pop();
+        } else if !params.is_empty() {
+            params.remove(0);
+        }
+        return params
+            .into_iter()
+            .filter(|name| !name.is_empty() && name.bytes().all(is_ident_byte))
+            .collect();
     }
     Vec::new()
 }
@@ -603,41 +757,33 @@ fn extract_first_call_arg(line: &str, call_prefix: &str) -> Option<String> {
 }
 
 fn find_enclosing_handler_start(lines: &[&str], target_idx: usize) -> usize {
-    let start = target_idx.min(lines.len().saturating_sub(1));
-    for i in (0..=start).rev() {
-        let line = lines[i];
-        if line.contains(".OnServerEvent")
-            || line.contains(".OnServerInvoke")
-            || line.contains(".Triggered")
-            || line.contains(".MouseClick")
-            || line.contains(".listen(")
-            || line.contains(".SetCallback(")
-        {
-            return i;
-        }
+    if lines.is_empty() {
+        return 0;
     }
-    0
+    let start = target_idx.min(lines.len() - 1);
+    (0..=start)
+        .rev()
+        .find(|&i| is_handler_line(lines[i]))
+        .unwrap_or(0)
 }
 
+/// Client-controlled parameters of the handler that most closely encloses `target_idx`.
+///
+/// Only the nearest handler is consulted: borrowing parameter names from an unrelated
+/// earlier handler would point findings (and generated guards) at unbound variables.
 fn extract_enclosing_handler_client_params(lines: &[&str], target_idx: usize) -> Vec<String> {
-    let start = target_idx.min(lines.len().saturating_sub(1));
-    for i in (0..=start).rev() {
-        let line = lines[i];
-        let is_handler = line.contains(".OnServerEvent")
-            || line.contains(".OnServerInvoke")
-            || line.contains(".Triggered")
-            || line.contains(".MouseClick")
-            || line.contains(".listen(")
-            || line.contains(".SetCallback(");
-        if is_handler {
-            let slice = lines[i..=start].join("\n");
-            let params = extract_first_handler_client_params(&slice);
-            if !params.is_empty() {
-                return params;
-            }
-        }
+    if lines.is_empty() {
+        return Vec::new();
     }
-    extract_first_handler_client_params(&lines.join("\n"))
+    let start = target_idx.min(lines.len() - 1);
+    match (0..=start).rev().find(|&i| is_handler_line(lines[i])) {
+        Some(i) => {
+            let end = (i + HANDLER_SIGNATURE_LINES).min(start).max(i);
+            let player_last = lines[i].contains(".listen(");
+            extract_first_handler_client_params(&lines[i..=end].join("\n"), player_last)
+        }
+        None => extract_first_handler_client_params(&lines.join("\n"), false),
+    }
 }
 
 fn strip_string_literals_for_code_scan(line: &str) -> String {
@@ -695,7 +841,7 @@ fn contains_ident(code: &str, ident: &str) -> bool {
 }
 
 fn analyze_script(script: &ScriptUnit, graph: &ProjectGraph, findings: &mut Vec<Finding>) {
-    let ast_verified = full_moon::parse(&script.source).is_ok();
+    let ast_verified = luau_parses(&script.source);
     let clean_source = strip_comments_preserving_lines(&script.source);
     let mut clean_script = script.clone();
     clean_script.source = clean_source;
@@ -902,6 +1048,7 @@ fn check_economy_nan(
             category: "Economy".into(),
             severity: Severity::Critical,
             confidence: Confidence::HighStatic,
+            script_id: script.id.clone(),
             roblox_path: script.roblox_path.clone(),
             disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
             line: report_idx + 1,
@@ -964,11 +1111,11 @@ fn check_utf8_datastore(
         .find(|p| contains_ident(lines[idx], p) && is_likely_string_param(p))
         .cloned();
 
-    let handles_string = target_param.is_some()
-        || src.contains("\"string\"")
-        || src.to_ascii_lowercase().contains("name")
-        || src.to_ascii_lowercase().contains("bio")
-        || src.to_ascii_lowercase().contains("title");
+    // Require an actual client parameter on the persistence line: string-ish *file*
+    // contents alone (e.g. any `player.Name`) say nothing about taint reaching the sink.
+    let client_param_on_sink = cparams.iter().any(|p| contains_ident(lines[idx], p));
+    let declares_string = src.contains("\"string\"") || src.contains(": string");
+    let handles_string = target_param.is_some() || (client_param_on_sink && declares_string);
 
     if handles_string && !src.contains("utf8.len(") {
         findings.push(Finding {
@@ -977,6 +1124,7 @@ fn check_utf8_datastore(
             category: "DataStore".into(),
             severity: Severity::Critical,
             confidence: Confidence::HighStatic,
+            script_id: script.id.clone(),
             roblox_path: script.roblox_path.clone(),
             disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
             line: idx + 1,
@@ -1021,6 +1169,7 @@ fn check_race_condition(
                 category: "Trading".into(),
                 severity: Severity::Critical,
             confidence: Confidence::HighStatic,
+            script_id: script.id.clone(),
             roblox_path: script.roblox_path.clone(),
                 disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
                 line: idx + 1,
@@ -1064,6 +1213,7 @@ fn check_missing_distance(
             category: "Authorization".into(),
             severity: Severity::High,
             confidence: Confidence::HighStatic,
+            script_id: script.id.clone(),
             roblox_path: script.roblox_path.clone(),
             disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
             line: idx + 1,
@@ -1125,6 +1275,7 @@ fn check_backdoors(
                 category: "Supply Chain".into(),
                 severity: Severity::Critical,
                 confidence: Confidence::HighStatic,
+                script_id: script.id.clone(),
                 roblox_path: script.roblox_path.clone(),
                 disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
                 line: idx + 1,
@@ -1174,6 +1325,7 @@ fn check_process_receipt(
             category: "Economy".into(),
             severity: Severity::Critical,
             confidence: Confidence::HighStatic,
+            script_id: script.id.clone(),
             roblox_path: script.roblox_path.clone(),
             disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
             line: idx + 1,
@@ -1203,6 +1355,7 @@ fn check_invoke_client(
             category: "Availability".into(),
             severity: Severity::High,
             confidence: Confidence::HighStatic,
+            script_id: script.id.clone(),
             roblox_path: script.roblox_path.clone(),
             disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
             line: idx + 1,
@@ -1228,16 +1381,21 @@ fn check_teleport_data(
     {
         return;
     }
-    if let Some(idx) = lines
-        .iter()
-        .position(|l| !l.trim().starts_with("--") && l.contains("TeleportData"))
-    {
+    // Only the receiving side is spoofable: the server reads it via `player:GetJoinData()`.
+    // `TeleportOptions:SetTeleportData()` is the sending side and is not a trust issue.
+    if !src.contains("GetJoinData") {
+        return;
+    }
+    if let Some(idx) = lines.iter().position(|l| {
+        !l.trim().starts_with("--") && l.replace("SetTeleportData", "").contains("TeleportData")
+    }) {
         findings.push(Finding {
             rule_id: "ARB-008".into(),
             title: "Client-spoofable TeleportData trust".into(),
             category: "Authorization".into(),
             severity: Severity::High,
             confidence: Confidence::HighStatic,
+            script_id: script.id.clone(),
             roblox_path: script.roblox_path.clone(),
             disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
             line: idx + 1,
@@ -1282,6 +1440,7 @@ fn check_network_owner(
                 category: "Physics".into(),
                 severity: Severity::High,
             confidence: Confidence::HighStatic,
+            script_id: script.id.clone(),
             roblox_path: script.roblox_path.clone(),
                 disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
                 line: idx + 1,
@@ -1319,6 +1478,7 @@ fn check_replicated_secrets(
                 category: "Secrets".into(),
                 severity: Severity::Critical,
             confidence: Confidence::HighStatic,
+            script_id: script.id.clone(),
             roblox_path: script.roblox_path.clone(),
                 disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
                 line: idx + 1,
@@ -1356,6 +1516,7 @@ fn check_buffer_bounds(
                 category: "Networking".into(),
                 severity: Severity::High,
                 confidence: Confidence::HighStatic,
+                script_id: script.id.clone(),
                 roblox_path: script.roblox_path.clone(),
                 disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
                 line: idx + 1,
@@ -1394,6 +1555,7 @@ fn check_cframe_nan(
                 category: "Physics".into(),
                 severity: Severity::High,
             confidence: Confidence::HighStatic,
+            script_id: script.id.clone(),
             roblox_path: script.roblox_path.clone(),
                 disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
                 line: idx + 1,
@@ -1432,6 +1594,7 @@ fn check_shared_table_race(
             category: "Concurrency".into(),
             severity: Severity::High,
             confidence: Confidence::HighStatic,
+            script_id: script.id.clone(),
             roblox_path: script.roblox_path.clone(),
             disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
             line: idx + 1,
@@ -1468,6 +1631,7 @@ fn check_memory_store_race(
             category: "Concurrency".into(),
             severity: Severity::Critical,
             confidence: Confidence::HighStatic,
+            script_id: script.id.clone(),
             roblox_path: script.roblox_path.clone(),
             disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
             line: idx + 1,
@@ -1509,6 +1673,7 @@ fn check_datastore_pcall(
                 category: "DataStore".into(),
                 severity: Severity::High,
             confidence: Confidence::HighStatic,
+            script_id: script.id.clone(),
             roblox_path: script.roblox_path.clone(),
                 disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
                 line: idx + 1,
@@ -1536,6 +1701,7 @@ fn check_workspace_server_script(
             category: "Supply Chain".into(),
             severity: Severity::High,
             confidence: Confidence::HighStatic,
+            script_id: script.id.clone(),
             roblox_path: script.roblox_path.clone(),
             disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
             line: 1,
@@ -1570,6 +1736,7 @@ fn check_humanoid_trust(
             category: "Trust Boundary".into(),
             severity: Severity::Medium,
             confidence: Confidence::Advisory,
+            script_id: script.id.clone(),
             roblox_path: script.roblox_path.clone(),
             disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
             line: idx + 1,
@@ -1637,6 +1804,7 @@ fn check_yield_hazard_toctou(
             category: "Concurrency".into(),
             severity: Severity::Critical,
             confidence: Confidence::HighStatic,
+            script_id: script.id.clone(),
             roblox_path: script.roblox_path.clone(),
             disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
             line: y_idx + 1,
@@ -1650,15 +1818,53 @@ fn check_yield_hazard_toctou(
     }
 }
 
+/// GitHub code scanning maps this 0.0-10.0 score onto Critical/High/Medium alerts.
+fn security_severity(sev: Severity) -> &'static str {
+    match sev {
+        Severity::Critical => "9.5",
+        Severity::High => "8.0",
+        Severity::Medium => "5.0",
+    }
+}
+
+/// Renders a finding location as a SARIF artifact URI: relative to the working
+/// directory when possible, forward slashes, percent-encoded.
+fn sarif_uri(path: &str) -> String {
+    let mut rel = path.to_string();
+    if std::path::Path::new(path).is_absolute() {
+        if let Ok(cwd) = std::env::current_dir() {
+            if let Ok(stripped) = std::path::Path::new(path).strip_prefix(&cwd) {
+                rel = stripped.to_string_lossy().into_owned();
+            }
+        }
+    }
+    let rel = normalize_path(&rel);
+    let mut out = String::with_capacity(rel.len());
+    for b in rel.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/' | b':') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 pub fn to_sarif_json(report: &ScanReport) -> serde_json::Value {
-    let rules: Vec<_> = all_rules()
-        .into_iter()
+    let rule_meta = all_rules();
+    let rules: Vec<_> = rule_meta
+        .iter()
         .map(|r| {
             json!({
                 "id": r.id,
                 "name": r.name,
                 "shortDescription": { "text": r.name },
                 "fullDescription": { "text": r.summary },
+                "defaultConfiguration": { "level": r.severity.sarif_level() },
+                "properties": {
+                    "tags": ["security", r.category],
+                    "security-severity": security_severity(r.severity),
+                },
             })
         })
         .collect();
@@ -1667,19 +1873,31 @@ pub fn to_sarif_json(report: &ScanReport) -> serde_json::Value {
         .findings
         .iter()
         .map(|f| {
-            json!({
+            let mut result = json!({
                 "ruleId": f.rule_id,
                 "level": f.severity.sarif_level(),
-                "message": { "text": f.message },
+                "message": { "text": format!("{} Fix: {}", f.message, f.remediation) },
                 "locations": [{
                     "physicalLocation": {
                         "artifactLocation": {
-                            "uri": f.disk_path.as_deref().unwrap_or(&f.roblox_path)
+                            "uri": sarif_uri(f.disk_path.as_deref().unwrap_or(&f.roblox_path))
                         },
-                        "region": { "startLine": f.line }
-                    }
-                }]
-            })
+                        "region": {
+                            "startLine": f.line.max(1),
+                            "snippet": { "text": f.code_excerpt },
+                        }
+                    },
+                    "logicalLocations": [{ "fullyQualifiedName": f.roblox_path }],
+                }],
+                "partialFingerprints": {
+                    "arbiterFinding/v1": format!("{}:{}:{}", f.rule_id, f.roblox_path, f.code_excerpt.trim()),
+                },
+                "properties": { "confidence": f.confidence.as_str() },
+            });
+            if let Some(idx) = rule_meta.iter().position(|r| r.id == f.rule_id) {
+                result["ruleIndex"] = json!(idx);
+            }
+            result
         })
         .collect();
 
@@ -1690,7 +1908,8 @@ pub fn to_sarif_json(report: &ScanReport) -> serde_json::Value {
             "tool": {
                 "driver": {
                     "name": "Arbiter",
-                    "version": "0.1.0",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "informationUri": "https://github.com/userchrispo/arbiter-cli",
                     "rules": rules
                 }
             },
@@ -1788,5 +2007,210 @@ end)
             .any(|w| w.rule_id == "ARB-007"));
         assert!(!report.findings.iter().any(|f| f.rule_id == "ARB-007"));
         assert!(report.findings.iter().any(|f| f.rule_id == "ARB-018"));
+    }
+
+    fn server_script(id: &str, path: &str, source: &str) -> ScriptUnit {
+        ScriptUnit {
+            id: id.into(),
+            name: path.rsplit('/').next().unwrap_or(path).into(),
+            roblox_path: path.into(),
+            disk_path: None,
+            exec_context: ExecContext::Server,
+            source: source.into(),
+            top_service: "ServerScriptService".into(),
+            disabled: false,
+            is_in_workspace: false,
+        }
+    }
+
+    fn graph_of(scripts: Vec<ScriptUnit>) -> ProjectGraph {
+        ProjectGraph {
+            target_name: "t".into(),
+            source_format: "test".into(),
+            scripts,
+            remotes: Vec::new(),
+            blink_files: Vec::new(),
+            zap_files: Vec::new(),
+            server_authority: false,
+            config: Default::default(),
+        }
+    }
+
+    #[test]
+    fn civil_date_conversion_matches_known_days() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(19_723), (2024, 1, 1));
+        assert_eq!(civil_from_days(20_513), (2026, 3, 1));
+        assert!(is_iso_date(&today_utc_iso()));
+        assert!(!is_iso_date("2026-13-01") && !is_iso_date("26-1-1") && !is_iso_date("soon"));
+    }
+
+    #[test]
+    fn waivers_expire_against_the_real_clock_and_reject_bad_dates() {
+        let src = "local a = R:InvokeClient(p) -- arbiter-ignore ARB-007: old expires=2001-01-01\n\
+                   local b = R:InvokeClient(p) -- arbiter-ignore ARB-007: typo expires=tomorrow\n\
+                   local c = R:InvokeClient(p) -- arbiter-ignore ARB-005, ARB-007: ok expires=2999-01-01\n";
+        // ARB-007 only reports the first InvokeClient per script, so split into three scripts.
+        let scripts = src
+            .lines()
+            .enumerate()
+            .map(|(i, l)| server_script(&format!("s{i}"), &format!("SSS/S{i}"), l))
+            .collect();
+        let report = scan_project(&graph_of(scripts));
+        let expired = report
+            .findings
+            .iter()
+            .find(|f| f.roblox_path == "SSS/S0")
+            .unwrap();
+        assert!(expired.message.contains("EXPIRED WAIVER"));
+        let invalid = report
+            .findings
+            .iter()
+            .find(|f| f.roblox_path == "SSS/S1")
+            .unwrap();
+        assert!(invalid.message.contains("INVALID WAIVER"));
+        assert!(report
+            .waived_findings
+            .iter()
+            .any(|w| w.roblox_path == "SSS/S2" && w.rule_id == "ARB-007"));
+    }
+
+    #[test]
+    fn waivers_use_script_identity_not_ambiguous_paths() {
+        // Two sibling Scripts with the same name share a Roblox path.
+        let waived = server_script(
+            "dom-1",
+            "SSS/Handler",
+            "-- arbiter-ignore ARB-007: reviewed\nlocal a = R:InvokeClient(p)\n",
+        );
+        let unwaived = server_script("dom-2", "SSS/Handler", "\nlocal a = R:InvokeClient(p)\n");
+        let report = scan_project(&graph_of(vec![waived, unwaived]));
+        assert_eq!(report.waived_findings.len(), 1);
+        let live: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "ARB-007")
+            .collect();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].script_id, "dom-2");
+    }
+
+    #[test]
+    fn set_teleport_data_is_not_flagged_but_join_data_is() {
+        let sender = server_script(
+            "a",
+            "SSS/Send",
+            "local o = Instance.new(\"TeleportOptions\")\no:SetTeleportData({ lobby = true })\n",
+        );
+        let receiver = server_script(
+            "b",
+            "SSS/Recv",
+            "local jd = player:GetJoinData()\nlocal coins = jd.TeleportData.coins\n",
+        );
+        let report = scan_project(&graph_of(vec![sender, receiver]));
+        let hits: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "ARB-008")
+            .collect();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].roblox_path, "SSS/Recv");
+        assert_eq!(hits[0].line, 2);
+    }
+
+    #[test]
+    fn handler_params_come_only_from_the_nearest_handler() {
+        let lines = [
+            "Buy.OnServerEvent:Connect(function(player, qty) end)",
+            "Chest.Triggered:Connect(function(player)",
+            "    profile.Data.Coins += 5",
+            "end)",
+        ];
+        assert!(extract_enclosing_handler_client_params(&lines, 2).is_empty());
+        assert_eq!(
+            extract_enclosing_handler_client_params(&lines, 0),
+            vec!["qty".to_string()]
+        );
+
+        let knit = [
+            "function Trade.Client:Confirm(player, tradeId: number)",
+            "  x = tradeId",
+            "end",
+        ];
+        assert_eq!(
+            extract_enclosing_handler_client_params(&knit, 1),
+            vec!["tradeId"]
+        );
+
+        let bytenet = ["Move.listen(function(data, player)", "  x = data", "end)"];
+        assert_eq!(
+            extract_enclosing_handler_client_params(&bytenet, 1),
+            vec!["data"]
+        );
+
+        // `function` embedded in an identifier is not a signature.
+        assert!(extract_first_handler_client_params("myfunction(a, b)", false).is_empty());
+    }
+
+    #[test]
+    fn utf8_rule_requires_a_client_param_on_the_sink() {
+        let src = "Settings.OnServerEvent:Connect(function(player, volume)\n\
+                   \tprint(player.Name)\n\
+                   \tStore:SetAsync(player.UserId, 5)\n\
+                   end)\n";
+        let report = scan_project(&graph_of(vec![server_script("a", "SSS/Settings", src)]));
+        assert!(!report.findings.iter().any(|f| f.rule_id == "ARB-002"));
+    }
+
+    #[test]
+    fn diff_filter_matches_whole_path_segments_only() {
+        assert!(path_has_suffix("/repo/src/a.luau", "src/a.luau"));
+        assert!(path_has_suffix("src/a.luau", "src/a.luau"));
+        assert!(!path_has_suffix("/repo/src/data.luau", "a.luau"));
+        assert!(!path_has_suffix("/repo/src/a.luau", ""));
+        assert_eq!(normalize_path(".\\src\\a.luau"), "src/a.luau");
+
+        let mut a = server_script("a", "src/a.server.luau", "local r = R:InvokeClient(p)\n");
+        a.disk_path = Some("/repo/src/a.server.luau".into());
+        let mut b = server_script("b", "src/data.server.luau", "local r = R:InvokeClient(p)\n");
+        b.disk_path = Some("/repo/src/data.server.luau".into());
+        // `a.server.luau` must not match `data.server.luau` (old `ends_with` did).
+        let changed = vec!["a.server.luau".to_string()];
+        let report = scan_project_with_diff(&graph_of(vec![a, b]), None, Some(&changed));
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].script_id, "a");
+    }
+
+    #[test]
+    fn sarif_has_code_scanning_metadata_and_relative_uris() {
+        let report = scan_project(&graph_of(vec![server_script(
+            "a",
+            "ServerScriptService/My Script",
+            "local r = R:InvokeClient(p)\n",
+        )]));
+        let sarif = to_sarif_json(&report);
+        let run = &sarif["runs"][0];
+        assert_eq!(run["tool"]["driver"]["version"], env!("CARGO_PKG_VERSION"));
+        let rule = &run["tool"]["driver"]["rules"][6];
+        assert_eq!(rule["id"], "ARB-007");
+        assert_eq!(rule["properties"]["security-severity"], "8.0");
+        let result = &run["results"][0];
+        assert_eq!(result["ruleIndex"], 6);
+        assert_eq!(
+            result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+            "ServerScriptService/My%20Script"
+        );
+        let cwd = std::env::current_dir().unwrap();
+        let abs = cwd.join("src").join("x.luau");
+        assert_eq!(sarif_uri(&abs.to_string_lossy()), "src/x.luau");
+    }
+
+    #[test]
+    fn interpolated_strings_do_not_start_comments() {
+        let src = "local s = `a -- b {x}`\nlocal t = 1 -- real comment\n";
+        let stripped = strip_comments_preserving_lines(src);
+        assert!(stripped.contains("`a -- b {x}`"));
+        assert!(!stripped.contains("real comment"));
+        assert_eq!(stripped.lines().count(), 2);
     }
 }
