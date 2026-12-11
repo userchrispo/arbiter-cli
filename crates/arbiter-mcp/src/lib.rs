@@ -256,7 +256,19 @@ fn validate_target_path(raw: &str) -> Result<PathBuf, String> {
         .canonicalize()
         .map_err(|e| format!("Invalid target path `{}`: {}", trimmed, e))?;
 
-    for prefix in ["/etc", "/proc", "/sys", "/dev", "/root", "/boot"] {
+    // macOS keeps /etc and root's home under /private, and canonicalize resolves the
+    // /etc -> /private/etc link, so both spellings are listed.
+    for prefix in [
+        "/etc",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/root",
+        "/boot",
+        "/private/etc",
+        "/private/var/root",
+        "/var/root",
+    ] {
         let p = Path::new(prefix);
         if canonical.starts_with(p) || p.starts_with(&canonical) {
             return Err(format!(

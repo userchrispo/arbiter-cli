@@ -56,6 +56,9 @@ enum CliRedTeamMode {
     Collusion,
 }
 
+// Parsed once per run, so a large variant costs nothing; boxing its fields would only
+// hide them from clap. (PathBuf is bigger on Windows, where clippy flags this.)
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Commands {
     /// Scan a .rbxl, .rbxlx, Rojo directory, or .luau script for exploits and backdoors
