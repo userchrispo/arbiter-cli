@@ -43,9 +43,20 @@ back in the ack) and an `action`. Unknown actions are ignored without an ack.
 }
 ```
 
-`roblox_path`, `patched_source` and `original_source` correspond to the fields
-of the same name in each entry of `arbiter patch --json`. A host should forward
-`original_source` unchanged.
+`patched_source` and `original_source` correspond to the fields of the same
+name in each entry of `arbiter patch --json`, and the command's `roblox_path` is
+that entry's `studio_path`. A host should forward `original_source` unchanged.
+
+`studio_path` equals the entry's `roblox_path` when the scan read a place file
+or a Rojo project. A plain folder or a single `.luau` file has no instance tree,
+so its `roblox_path` is a file path; `studio_path` then maps it the way
+`rojo init`'s default project syncs it (`src/server/Shop.server.luau` ->
+`ServerScriptService/Server/Shop`, `src/client` -> `StarterPlayer/StarterPlayerScripts/Client`,
+`src/shared` -> `ReplicatedStorage/Shared`), or from a folder named after a
+service. That mapping is a best guess: if no script there has `original_source`,
+the plugin refuses the patch rather than writing elsewhere. Entries written by
+older versions have no `studio_path`; send their `roblox_path` and expect file
+paths to be refused.
 
 - **With `original_source` (verified).** The plugin looks at every script at
   `roblox_path` and picks the one whose current editor source equals

@@ -30,6 +30,14 @@ pub enum PatchError {
 pub struct PatchProposal {
     pub rule_id: String,
     pub roblox_path: String,
+    /// Where the script sits in Studio's DataModel, for hosts that send the patch to
+    /// the Studio plugin. Equal to `roblox_path` for place files and Rojo projects. A
+    /// plain folder or a single file has no instance tree, so its file path is mapped
+    /// the way `rojo init`'s default project would sync it (`src/server/Shop.server.luau`
+    /// -> `ServerScriptService/Server/Shop`); that mapping is a best guess, and the
+    /// plugin refuses the patch if no script there has the scanned source.
+    #[serde(default)]
+    pub studio_path: String,
     pub disk_path: Option<PathBuf>,
     pub line: usize,
     pub original_source: String,
@@ -171,6 +179,117 @@ fn diff_header_path(script: &ScriptUnit) -> String {
     shown.to_string_lossy().replace('\\', "/")
 }
 
+/// Services a file path may name, spelled as Studio names them.
+const STUDIO_SERVICES: &[&str] = &[
+    "Workspace",
+    "Lighting",
+    "ReplicatedFirst",
+    "ReplicatedStorage",
+    "ServerScriptService",
+    "ServerStorage",
+    "StarterGui",
+    "StarterPack",
+    "StarterPlayer",
+    "SoundService",
+    "Chat",
+    "TextChatService",
+];
+
+/// The script's path in Studio. A script from a place file or a Rojo project already
+/// has one; a script read straight from a file (a plain folder or a single `.luau`)
+/// carries its file path, which is mapped here. See [`PatchProposal::studio_path`].
+fn studio_path(script: &ScriptUnit) -> String {
+    let path = &script.roblox_path;
+    let last = path.rsplit('/').next().unwrap_or(path);
+    let lower = last.to_ascii_lowercase();
+    if script.disk_path.is_none() || !(lower.ends_with(".luau") || lower.ends_with(".lua")) {
+        return path.clone();
+    }
+
+    let mut segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let file = segs.pop().unwrap_or("");
+    let stem = ["server", "client"]
+        .iter()
+        .find_map(|kind| strip_script_suffix(file, kind))
+        .or_else(|| strip_script_suffix(file, ""))
+        .unwrap_or(file);
+    // `init.*` makes its folder the script.
+    if !stem.eq_ignore_ascii_case("init") || segs.is_empty() {
+        segs.push(stem);
+    }
+
+    // `rojo init`'s project: src/server -> ServerScriptService/Server,
+    // src/client -> StarterPlayer/StarterPlayerScripts/Client, src/shared ->
+    // ReplicatedStorage/Shared.
+    let rest: &[&str] = match segs.first() {
+        Some(first) if first.eq_ignore_ascii_case("src") => &segs[1..],
+        _ => &segs[..],
+    };
+    let template = rest
+        .first()
+        .and_then(|root| match root.to_ascii_lowercase().as_str() {
+            "server" => Some("ServerScriptService/Server"),
+            "client" => Some("StarterPlayer/StarterPlayerScripts/Client"),
+            "shared" => Some("ReplicatedStorage/Shared"),
+            _ => None,
+        });
+    if let Some(head) = template {
+        return std::iter::once(head)
+            .chain(rest[1..].iter().copied())
+            .collect::<Vec<_>>()
+            .join("/");
+    }
+
+    // Otherwise a folder named after a service anchors the path there.
+    let service_at = segs.iter().position(|seg| {
+        STUDIO_SERVICES.iter().any(|s| s.eq_ignore_ascii_case(seg))
+            || seg.eq_ignore_ascii_case("StarterPlayerScripts")
+            || seg.eq_ignore_ascii_case("StarterCharacterScripts")
+    });
+    if let Some(i) = service_at {
+        let seg = segs[i];
+        let head = if seg.eq_ignore_ascii_case("StarterPlayerScripts") {
+            "StarterPlayer/StarterPlayerScripts".to_string()
+        } else if seg.eq_ignore_ascii_case("StarterCharacterScripts") {
+            "StarterPlayer/StarterCharacterScripts".to_string()
+        } else {
+            STUDIO_SERVICES
+                .iter()
+                .find(|s| s.eq_ignore_ascii_case(seg))
+                .map(|s| (*s).to_string())
+                .unwrap_or_else(|| seg.to_string())
+        };
+        return std::iter::once(head.as_str())
+            .chain(segs[i + 1..].iter().copied())
+            .collect::<Vec<_>>()
+            .join("/");
+    }
+
+    let service = match script.top_service.as_str() {
+        "StarterPlayerScripts" => "StarterPlayer/StarterPlayerScripts",
+        other => other,
+    };
+    std::iter::once(service)
+        .chain(rest.iter().copied())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// `Shop.server.luau` with kind `server` -> `Shop`; kind `""` strips `.luau`/`.lua`.
+fn strip_script_suffix<'a>(file: &'a str, kind: &str) -> Option<&'a str> {
+    [".luau", ".lua"].iter().find_map(|ext| {
+        let suffix = if kind.is_empty() {
+            ext.to_string()
+        } else {
+            format!(".{kind}{ext}")
+        };
+        let lower = file.to_ascii_lowercase();
+        lower
+            .ends_with(&suffix)
+            .then(|| &file[..file.len() - suffix.len()])
+    })
+}
+
 fn unified_diff(script: &ScriptUnit, original: &str, patched: &str) -> String {
     let path = diff_header_path(script);
     let path = path.trim_start_matches('/');
@@ -213,6 +332,7 @@ pub fn generate_patches(graph: &ProjectGraph, report: &ScanReport) -> Vec<PatchP
             proposals.push(PatchProposal {
                 rule_id: finding.rule_id.clone(),
                 roblox_path: script.roblox_path.clone(),
+                studio_path: studio_path(script),
                 disk_path: script.disk_path.clone(),
                 line: finding.line,
                 original_source: script.source.clone(),
@@ -297,6 +417,7 @@ pub fn generate_merged_patches(graph: &ProjectGraph, report: &ScanReport) -> Vec
             merged.push(PatchProposal {
                 rule_id: applied_rules.join("+"),
                 roblox_path: script.roblox_path.clone(),
+                studio_path: studio_path(script),
                 disk_path: script.disk_path.clone(),
                 line: if first_line == usize::MAX {
                     1
@@ -803,6 +924,76 @@ end)
     }
 
     #[test]
+    fn studio_paths_for_scripts_read_from_files() {
+        let from_file = |path: &str, top: &str| {
+            let mut s = script("1", path, SHOP);
+            s.disk_path = Some(PathBuf::from("/x").join(path));
+            s.top_service = top.into();
+            studio_path(&s)
+        };
+        // `rojo init` layout.
+        assert_eq!(
+            from_file("src/server/Economy/Shop.server.luau", "ServerScriptService"),
+            "ServerScriptService/Server/Economy/Shop"
+        );
+        assert_eq!(
+            from_file("src/server/init.server.luau", "ServerScriptService"),
+            "ServerScriptService/Server"
+        );
+        assert_eq!(
+            from_file("src/client/Ui.client.lua", "StarterPlayerScripts"),
+            "StarterPlayer/StarterPlayerScripts/Client/Ui"
+        );
+        assert_eq!(
+            from_file("src/shared/Util/init.luau", "ReplicatedStorage"),
+            "ReplicatedStorage/Shared/Util"
+        );
+        // The template wins over a nested folder that happens to share a service name.
+        assert_eq!(
+            from_file("src/server/Chat/Filter.server.luau", "ServerScriptService"),
+            "ServerScriptService/Server/Chat/Filter"
+        );
+        // Folders named after services.
+        assert_eq!(
+            from_file(
+                "game/serverscriptservice/Shop.server.luau",
+                "ServerScriptService"
+            ),
+            "ServerScriptService/Shop"
+        );
+        assert_eq!(
+            from_file(
+                "StarterPlayerScripts/Input.client.luau",
+                "StarterPlayerScripts"
+            ),
+            "StarterPlayer/StarterPlayerScripts/Input"
+        );
+        // A single file: the loader already put the inferred service in front.
+        assert_eq!(
+            from_file(
+                "ServerScriptService/Shop.server.luau",
+                "ServerScriptService"
+            ),
+            "ServerScriptService/Shop"
+        );
+        // Anything else goes under the service the file name implies.
+        assert_eq!(
+            from_file("scripts/Shop.server.luau", "ServerScriptService"),
+            "ServerScriptService/scripts/Shop"
+        );
+
+        // Place files and Rojo projects already carry the game path.
+        let place = script("1", "ServerScriptService/Economy/Shop.server.luau", SHOP);
+        assert_eq!(
+            studio_path(&place),
+            "ServerScriptService/Economy/Shop.server.luau"
+        );
+        let mut rojo = script("1", "ServerScriptService/Server/Shop", SHOP);
+        rojo.disk_path = Some(PathBuf::from("/x/src/server/Shop.server.luau"));
+        assert_eq!(studio_path(&rojo), "ServerScriptService/Server/Shop");
+    }
+
+    #[test]
     fn diff_headers_name_the_file_not_the_game_path() {
         let dir = std::env::temp_dir().join(format!("arbiter_patch_hdr_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -821,6 +1012,7 @@ end)
         assert!(header.ends_with("src/server/Shop.server.luau"), "{header}");
         assert!(!header.contains("ServerScriptService"), "{header}");
         assert_eq!(patches[0].roblox_path, "ServerScriptService/Server/Shop");
+        assert_eq!(patches[0].studio_path, "ServerScriptService/Server/Shop");
 
         // With no file, the game path is all there is.
         let graph = graph_with(vec![script("1", "ServerScriptService/Server/Shop", SHOP)]);
