@@ -274,11 +274,33 @@ fn escape_luau(s: &str) -> String {
     out
 }
 
+/// Formats an f64 as a valid Luau number expression (Rust prints `NaN` / `inf`).
+fn f64_to_luau(v: f64) -> String {
+    if v.is_nan() {
+        "(0/0)".into()
+    } else if v == f64::INFINITY {
+        "math.huge".into()
+    } else if v == f64::NEG_INFINITY {
+        "-math.huge".into()
+    } else {
+        format!("{v}")
+    }
+}
+
+/// Escapes a value for a Markdown table cell (pipes and newlines end the cell/row).
+fn md_cell(s: &str) -> String {
+    s.replace('|', "\\|").replace(['\n', '\r'], " ")
+}
+
 fn json_val_to_luau(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::Null => "nil".into(),
         serde_json::Value::Bool(b) => b.to_string(),
-        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Number(n) => n
+            .as_f64()
+            .filter(|f| !f.is_finite())
+            .map(f64_to_luau)
+            .unwrap_or_else(|| n.to_string()),
         serde_json::Value::String(s) => format!("\"{}\"", escape_luau(s)),
         serde_json::Value::Array(arr) => {
             let items: Vec<String> = arr.iter().map(json_val_to_luau).collect();
@@ -310,7 +332,11 @@ fn format_mutated_args(args: &[serde_json::Value], mutate_idx: usize, luau_expr:
 }
 
 fn find_linked_rules(report: &ScanReport, remote_name: &str, rule_filter: &[&str]) -> Vec<String> {
-    let low = remote_name.to_ascii_lowercase();
+    let low = remote_name.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        // `contains("")` is always true and would link every finding to this surface.
+        return Vec::new();
+    }
     let mut ids = BTreeSet::new();
     for f in &report.findings {
         let rule_ok = rule_filter.is_empty() || rule_filter.iter().any(|r| *r == f.rule_id);
@@ -924,7 +950,7 @@ fn build_studio_attack_harness(
             Some(map) if !map.is_empty() => {
                 let entries: Vec<String> = map
                     .iter()
-                    .map(|(k, v)| format!("[\"{}\"] = {}", escape_luau(k), v))
+                    .map(|(k, v)| format!("[\"{}\"] = {}", escape_luau(k), f64_to_luau(*v)))
                     .collect();
                 format!("{{ {} }}", entries.join(", "))
             }
@@ -1417,9 +1443,9 @@ pub fn render_redteam_markdown(report: &RedTeamReport) -> String {
             sc.id,
             sc.goal.as_str(),
             sc.status,
-            sc.entry_surface,
-            sc.technique,
-            rules
+            md_cell(&sc.entry_surface),
+            md_cell(&sc.technique),
+            md_cell(&rules)
         ));
     }
 
@@ -1500,5 +1526,89 @@ pub fn sample_trace_session() -> TraceSession {
                 economy_after: after_buy,
             },
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arbiter_dom::{ArbiterConfig, ProjectGraph};
+    use arbiter_taint::scan_project;
+
+    fn empty_report() -> ScanReport {
+        scan_project(&ProjectGraph {
+            target_name: "t".into(),
+            source_format: "test".into(),
+            scripts: Vec::new(),
+            remotes: Vec::new(),
+            blink_files: Vec::new(),
+            zap_files: Vec::new(),
+            server_authority: false,
+            config: ArbiterConfig::default(),
+        })
+    }
+
+    #[test]
+    fn non_finite_numbers_render_as_valid_luau() {
+        assert_eq!(f64_to_luau(f64::NAN), "(0/0)");
+        assert_eq!(f64_to_luau(f64::INFINITY), "math.huge");
+        assert_eq!(f64_to_luau(f64::NEG_INFINITY), "-math.huge");
+        assert_eq!(f64_to_luau(-150.0), "-150");
+
+        // A delta that overflows to +inf must still yield a parseable harness.
+        let mut trace = sample_trace_session();
+        trace.events[0]
+            .economy_before
+            .insert("Coins".into(), -1.0e308);
+        trace.events[0]
+            .economy_after
+            .insert("Coins".into(), 1.0e308);
+        let rt = generate_redteam_report(&empty_report(), Some(&trace), &[RedTeamGoal::Dupe]);
+        assert!(rt
+            .studio_attack_harness_luau
+            .contains("{ [\"Coins\"] = math.huge }"));
+        assert!(arbiter_taint::luau_parses(&rt.studio_attack_harness_luau));
+    }
+
+    #[test]
+    fn empty_remote_names_link_no_rules() {
+        let mut report = empty_report();
+        report.findings.push(arbiter_taint::Finding {
+            rule_id: "ARB-001".into(),
+            script_id: "1".into(),
+            title: String::new(),
+            category: String::new(),
+            severity: arbiter_taint::Severity::Critical,
+            confidence: arbiter_taint::Confidence::HighStatic,
+            roblox_path: "SSS/Shop".into(),
+            disk_path: None,
+            line: 1,
+            target_param: None,
+            code_excerpt: String::new(),
+            message: String::new(),
+            remediation: String::new(),
+            remaining_taint: Vec::new(),
+            ast_verified: true,
+        });
+        assert!(find_linked_rules(&report, "", &[]).is_empty());
+        assert!(find_linked_rules(&report, "  ", &[]).is_empty());
+        assert_eq!(find_linked_rules(&report, "Shop", &[]), vec!["ARB-001"]);
+    }
+
+    #[test]
+    fn markdown_table_cells_escape_pipes() {
+        let mut trace = sample_trace_session();
+        trace.events[0].target_path = "ReplicatedStorage/Remotes/Buy|Pet".into();
+        let rt = generate_redteam_report(&empty_report(), Some(&trace), &[RedTeamGoal::Currency]);
+        let md = render_redteam_markdown(&rt);
+        let row = md
+            .lines()
+            .find(|l| l.contains("Buy\\|Pet"))
+            .expect("escaped row");
+        assert_eq!(
+            row.matches(" | ").count(),
+            5,
+            "row must keep 6 columns: {row}"
+        );
     }
 }
