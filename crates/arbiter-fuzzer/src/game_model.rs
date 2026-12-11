@@ -674,8 +674,8 @@ impl<'a> Analyzer<'a> {
         if let Some(hit) = find_exact(from) {
             return Some(hit);
         }
-        for si in 0..self.srcs.len() {
-            if si != from && !self.srcs[si].client {
+        for (si, src) in self.srcs.iter().enumerate() {
+            if si != from && !src.client {
                 if let Some(hit) = find_exact(si) {
                     return Some(hit);
                 }
