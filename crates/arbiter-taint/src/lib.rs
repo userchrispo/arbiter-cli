@@ -144,6 +144,9 @@ pub enum SurfaceStatus {
     /// key (`handlers[action](player, payload)`), and none of the functions in that
     /// table were found, so what the client can reach was not verified.
     DispatcherUnresolved,
+    /// The runtime (`arbiter confirm`) ran the game and reproduced an exploit through
+    /// this surface; the entry's `replay` names the file that shows it again.
+    Confirmed,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,6 +163,9 @@ pub struct SurfaceLedgerEntry {
     /// Lines of the handler code the status was derived from, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handler_lines: Option<(usize, usize)>,
+    /// For [`SurfaceStatus::Confirmed`]: the replay file of the exploit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,6 +180,9 @@ pub struct CoverageLedger {
     /// Surfaces with status [`SurfaceStatus::DispatcherUnresolved`].
     #[serde(default)]
     pub dispatcher_unresolved: usize,
+    /// Surfaces with status [`SurfaceStatus::Confirmed`].
+    #[serde(default)]
+    pub confirmed: usize,
     /// Findings in scripts that host handlers but outside every handler's code (for
     /// example in module-level code). They cannot be pinned to one surface.
     #[serde(default)]
@@ -667,6 +676,7 @@ fn build_coverage_ledger(
 ) -> CoverageLedger {
     fn rank(s: SurfaceStatus) -> u8 {
         match s {
+            SurfaceStatus::Confirmed => 5,
             SurfaceStatus::Vulnerable => 4,
             SurfaceStatus::DispatcherUnresolved => 3,
             SurfaceStatus::Waived => 2,
@@ -754,6 +764,7 @@ fn build_coverage_ledger(
                 finding_ids,
                 origin: r.origin,
                 handler_lines,
+                replay: None,
             }
         })
         .collect();
@@ -814,9 +825,59 @@ fn build_coverage_ledger(
         waived: count(SurfaceStatus::Waived),
         no_handler: count(SurfaceStatus::NoHandlerFound),
         dispatcher_unresolved,
+        confirmed: 0,
         unattributed_findings,
         all_resolved: vulnerable == 0 && dispatcher_unresolved == 0 && unattributed_findings == 0,
         entries,
+    }
+}
+
+impl CoverageLedger {
+    /// Marks `surface` as [`SurfaceStatus::Confirmed`] by the runtime, with the replay
+    /// file that reproduces the exploit and the runtime finding's id. A surface the
+    /// static ledger does not list (a purchase callback, say) gets a new entry.
+    pub fn mark_confirmed(&mut self, surface: &str, finding_id: &str, replay: &str, adapter: &str) {
+        let mut hit = false;
+        for e in self.entries.iter_mut().filter(|e| e.name == surface) {
+            hit = true;
+            e.status = SurfaceStatus::Confirmed;
+            if !e.finding_ids.iter().any(|f| f == finding_id) {
+                e.finding_ids.push(finding_id.to_string());
+            }
+            if e.replay.is_none() {
+                e.replay = Some(replay.to_string());
+            }
+        }
+        if !hit {
+            self.entries.push(SurfaceLedgerEntry {
+                name: surface.to_string(),
+                adapter: adapter.to_string(),
+                source_path: String::new(),
+                line: 0,
+                uses_binary_buffer: false,
+                status: SurfaceStatus::Confirmed,
+                finding_ids: vec![finding_id.to_string()],
+                origin: SurfaceOrigin::Handler,
+                handler_lines: None,
+                replay: Some(replay.to_string()),
+            });
+        }
+        self.recount();
+    }
+
+    fn recount(&mut self) {
+        let count = |s: SurfaceStatus| self.entries.iter().filter(|e| e.status == s).count();
+        self.total_surfaces = self.entries.len();
+        self.verified_safe = count(SurfaceStatus::VerifiedSafe);
+        self.vulnerable = count(SurfaceStatus::Vulnerable);
+        self.waived = count(SurfaceStatus::Waived);
+        self.no_handler = count(SurfaceStatus::NoHandlerFound);
+        self.dispatcher_unresolved = count(SurfaceStatus::DispatcherUnresolved);
+        self.confirmed = count(SurfaceStatus::Confirmed);
+        self.all_resolved = self.vulnerable == 0
+            && self.dispatcher_unresolved == 0
+            && self.confirmed == 0
+            && self.unattributed_findings == 0;
     }
 }
 
@@ -3700,5 +3761,29 @@ IS:LoadAsset(IDS.Car)
         assert!(report.coverage_ledger.all_resolved);
         let sarif = to_sarif_json(&report);
         assert!(sarif.to_string().contains("\"level\":\"note\""));
+    }
+
+    #[test]
+    fn runtime_confirmation_marks_the_surface_and_old_ledgers_still_load() {
+        // A ledger written before Confirmed existed has no `confirmed` count.
+        let mut ledger: CoverageLedger = serde_json::from_str(
+            r#"{"total_surfaces":0,"verified_safe":0,"vulnerable":0,"waived":0,
+                "all_resolved":true,"entries":[]}"#,
+        )
+        .unwrap();
+        ledger.mark_confirmed(
+            "Intent:GrabResult",
+            "RT-002",
+            "arbiter-replays/RT-002.json",
+            "Runtime",
+        );
+        ledger.mark_confirmed("Intent:GrabResult", "RT-002", "other.json", "Runtime");
+        assert_eq!(ledger.confirmed, 1);
+        assert_eq!(ledger.total_surfaces, 1);
+        assert!(!ledger.all_resolved);
+        let e = &ledger.entries[0];
+        assert_eq!(e.status, SurfaceStatus::Confirmed);
+        assert_eq!(e.finding_ids, vec!["RT-002".to_string()]);
+        assert_eq!(e.replay.as_deref(), Some("arbiter-replays/RT-002.json"));
     }
 }
