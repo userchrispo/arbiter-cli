@@ -214,7 +214,7 @@ pub fn all_rules() -> Vec<RuleMetadata> {
             name: "Missing server-side distance validation",
             category: "Authorization",
             severity: Severity::High,
-            summary: "World interaction remote trusts client pickup/chest/hit trigger without checking HumanoidRootPart Magnitude on the server.",
+            summary: "World interaction remote trusts client pickup/chest/hit trigger without checking HumanoidRootPart Magnitude on the server. Sell/buy/claim remotes tied to a stall, NPC or pad get a Medium advisory variant.",
         },
         RuleMetadata {
             id: "ARB-005",
@@ -1218,6 +1218,7 @@ fn analyze_script(
                     let key = match f.rule {
                         StructRule::Race => "ARB-003",
                         StructRule::Distance => "ARB-004",
+                        StructRule::EconomyDistance => "ARB-004/economy",
                         StructRule::DataStorePcall => "ARB-015",
                         StructRule::ClientOutcome => "ARB-019",
                     };
@@ -2092,7 +2093,10 @@ fn structural_rule_finding(
 ) -> Finding {
     let method = method.unwrap_or("SetAsync");
     let rule = key.split('/').next().unwrap_or(key);
-    let confidence = Confidence::HighStatic;
+    let confidence = match key {
+        "ARB-004/economy" => Confidence::Advisory,
+        _ => Confidence::HighStatic,
+    };
     let (title, category, severity, message, remediation, taint): (
         String,
         &str,
@@ -2115,6 +2119,14 @@ fn structural_rule_finding(
             Severity::High,
             "World pickup/chest remote grants rewards without verifying server-side HumanoidRootPart distance.".into(),
             "Compute (root.Position - target.Position).Magnitude <= MAX_INTERACT_STUDS on the server before granting rewards.",
+            mask_to_labels(TaintMask::UNVERIFIED_DIST),
+        ),
+        "ARB-004/economy" => (
+            "Economy action without a location check".into(),
+            "Authorization",
+            Severity::Medium,
+            "Sell/buy/claim remote moves currency at a world location (stall, NPC, pad) but never checks on the server that the player is near it, so it can be fired from anywhere.".into(),
+            "Check (root.Position - stall.Position).Magnitude <= MAX_INTERACT_STUDS before the transaction, or waive this line if the action is meant to work from a menu anywhere.",
             mask_to_labels(TaintMask::UNVERIFIED_DIST),
         ),
         "ARB-006" => (
@@ -3016,6 +3028,10 @@ end)
                    \x20   if typeof(cursor01) ~= \"number\" then return end\n\
                    \x20   local timing = TowMath.timingFromCursor(math.clamp(cursor01, 0, 1))\n\
                    \x20   PlayerService.addCash(player, 50 * cashMult(timing))\n\
+                   end)\n\
+                   SellCar.OnServerEvent:Connect(function(player, uid)\n\
+                   \x20   PlayerService.addCash(player, Yard.value(player, uid))\n\
+                   \x20   WorldSetup.anchor(\"EastWing\", \"Anchor_SellFuse\")\n\
                    end)\n";
         let report = scan_project(&graph_of(vec![server_script("t", "SSS/T", src)]));
         let outcome = report
@@ -3027,6 +3043,15 @@ end)
         assert_eq!(outcome.target_param.as_deref(), Some("cursor01"));
         assert_eq!(outcome.severity, Severity::Medium);
         assert!(outcome.ast_verified);
+
+        let sell = report
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "ARB-004")
+            .expect("ARB-004");
+        assert_eq!(sell.line, 6);
+        assert_eq!(sell.title, "Economy action without a location check");
+        assert_eq!(sell.confidence, Confidence::Advisory);
         assert!(all_rules().iter().any(|r| r.id == "ARB-019"));
     }
 
