@@ -128,6 +128,9 @@ pub enum SurfaceStatus {
     Vulnerable,
     /// Every finding inside the handler is covered by a valid waiver.
     Waived,
+    /// Only Advisory findings fall inside the handler: worth a look, but not a
+    /// confirmed hole. Counted in `needs_review`; does not affect `all_resolved`.
+    NeedsReview,
     /// The surface exists (place instance, IDL event, packet definition) but no server
     /// handler for it was found in the scanned sources, so nothing was verified. Either
     /// it is unused, or it is handled by code Arbiter cannot see.
@@ -159,6 +162,9 @@ pub struct CoverageLedger {
     /// Surfaces with status [`SurfaceStatus::NoHandlerFound`].
     #[serde(default)]
     pub no_handler: usize,
+    /// Surfaces with status [`SurfaceStatus::NeedsReview`].
+    #[serde(default)]
+    pub needs_review: usize,
     /// Findings in scripts that host handlers but outside every handler's code (for
     /// example in module-level code). They cannot be pinned to one surface.
     #[serde(default)]
@@ -578,7 +584,8 @@ fn build_coverage_ledger(
 ) -> CoverageLedger {
     fn rank(s: SurfaceStatus) -> u8 {
         match s {
-            SurfaceStatus::Vulnerable => 3,
+            SurfaceStatus::Vulnerable => 4,
+            SurfaceStatus::NeedsReview => 3,
             SurfaceStatus::Waived => 2,
             SurfaceStatus::VerifiedSafe => 1,
             SurfaceStatus::NoHandlerFound => 0,
@@ -626,20 +633,24 @@ fn build_coverage_ledger(
         .zip(&spans)
         .map(|(r, &span)| {
             let (status, finding_ids, handler_lines) = if r.origin == SurfaceOrigin::Handler {
-                let ids: Vec<String> = findings_by_script
+                let inside: Vec<&Finding> = findings_by_script
                     .get(r.script_id.as_str())
                     .into_iter()
                     .flatten()
+                    .copied()
                     .filter(|f| covers(span, f.line))
-                    .map(|f| f.rule_id.clone())
                     .collect();
+                let ids: Vec<String> = inside.iter().map(|f| f.rule_id.clone()).collect();
+                let advisory_only = inside.iter().all(|f| f.confidence == Confidence::Advisory);
                 let any_waived = waived_by_script
                     .get(r.script_id.as_str())
                     .into_iter()
                     .flatten()
                     .any(|w| covers(span, w.line));
-                let status = if !ids.is_empty() {
+                let status = if !ids.is_empty() && !advisory_only {
                     SurfaceStatus::Vulnerable
+                } else if !ids.is_empty() {
+                    SurfaceStatus::NeedsReview
                 } else if any_waived {
                     SurfaceStatus::Waived
                 } else {
@@ -714,6 +725,7 @@ fn build_coverage_ledger(
         vulnerable,
         waived: count(SurfaceStatus::Waived),
         no_handler: count(SurfaceStatus::NoHandlerFound),
+        needs_review: count(SurfaceStatus::NeedsReview),
         unattributed_findings,
         all_resolved: vulnerable == 0 && unattributed_findings == 0,
         entries,

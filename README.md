@@ -86,12 +86,13 @@ When a script does not parse, a handler's callback cannot be resolved, or a hand
 
 | Status | Meaning |
 | :--- | :--- |
-| `Vulnerable` | An unwaived finding lies inside this surface's handler code |
+| `Vulnerable` | An unwaived High-Static or Confirmed finding lies inside this surface's handler code |
+| `NeedsReview` | Only Advisory findings (ARB-017, the economy variant of ARB-004) lie inside the handler: worth a look, not a confirmed hole |
 | `Waived` | Every finding inside the handler is waived |
 | `VerifiedSafe` | A handler was found and analyzed, and nothing was reported inside it |
 | `NoHandlerFound` | The remote, prompt, IDL event or packet definition exists, but no server handler for it was found in the scanned sources, so nothing about it was verified |
 
-Findings are attributed to the handler whose lines contain them, not to every surface in the same file. Packet and IDL definitions and place instances take the status of the handler with the same name. `unattributed_findings` counts findings in handler scripts that sit outside every handler (module-level code, for example). `all_resolved` requires zero vulnerable surfaces and zero unattributed findings. `--strict` fails when `all_resolved` is false, and `--require-handlers` fails on any `NoHandlerFound` surface.
+Findings are attributed to the handler whose lines contain them, not to every surface in the same file. Packet and IDL definitions and place instances take the status of the handler with the same name. `unattributed_findings` counts findings in handler scripts that sit outside every handler (module-level code, for example). `all_resolved` requires zero vulnerable surfaces and zero unattributed findings; `NeedsReview` surfaces are counted in `needs_review` and do not affect it. `--strict` fails when `all_resolved` is false, and `--require-handlers` fails on any `NoHandlerFound` surface.
 
 ## CI usage
 

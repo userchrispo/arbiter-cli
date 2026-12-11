@@ -68,7 +68,9 @@ fn check(report: &ScanReport, surface: impl Fn(&str) -> String) {
     };
     assert_eq!(status("CommitTiming"), SurfaceStatus::Vulnerable);
     assert_eq!(status("GrabResult"), SurfaceStatus::Vulnerable);
-    assert_eq!(status("SellCar"), SurfaceStatus::Vulnerable);
+    // The sell finding is Advisory, so its surface is flagged for review, not vulnerable.
+    assert_eq!(status("SellCar"), SurfaceStatus::NeedsReview);
+    assert_eq!(report.coverage_ledger.needs_review, 1);
     assert_eq!(status("ClaimTip"), SurfaceStatus::VerifiedSafe);
 }
 

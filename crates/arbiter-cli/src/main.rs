@@ -324,11 +324,12 @@ fn main() -> ExitCode {
                             println!("  fix:  {}", f.remediation);
                         }
                         println!(
-                            "\nTotal: {} finding(s) | Coverage Ledger: {}/{} safe, {} vulnerable, {} waived, {} without handler. Run `arbiter patch {}` to preview fixes.",
+                            "\nTotal: {} finding(s) | Coverage Ledger: {}/{} safe, {} vulnerable{}, {} waived, {} without handler. Run `arbiter patch {}` to preview fixes.",
                             report.findings.len(),
                             report.coverage_ledger.verified_safe,
                             report.coverage_ledger.total_surfaces,
                             report.coverage_ledger.vulnerable,
+                            review_count(&report.coverage_ledger),
                             report.coverage_ledger.waived,
                             report.coverage_ledger.no_handler,
                             path.display()
@@ -363,11 +364,12 @@ fn main() -> ExitCode {
                 println!("{}", serde_json::to_string_pretty(ledger).unwrap());
             } else {
                 println!(
-                    "Arbiter Coverage Ledger for {} ({} surfaces: {} safe, {} vulnerable, {} waived, {} without handler)",
+                    "Arbiter Coverage Ledger for {} ({} surfaces: {} safe, {} vulnerable{}, {} waived, {} without handler)",
                     report.target_name,
                     ledger.total_surfaces,
                     ledger.verified_safe,
                     ledger.vulnerable,
+                    review_count(ledger),
                     ledger.waived,
                     ledger.no_handler
                 );
@@ -386,6 +388,11 @@ fn main() -> ExitCode {
                     println!(
                         "  note: {} finding(s) sit in handler scripts outside any handler and are not attributed to a surface; see `arbiter scan`.",
                         ledger.unattributed_findings
+                    );
+                }
+                if ledger.needs_review > 0 {
+                    println!(
+                        "  note: NeedsReview surfaces have only Advisory findings: check them, or waive the line if the behaviour is intended."
                     );
                 }
                 if ledger.no_handler > 0 {
@@ -692,5 +699,15 @@ fn main() -> ExitCode {
             println!("Created demo vulnerable place file: {}", out.display());
             ExitCode::SUCCESS
         }
+    }
+}
+
+/// `", 2 to review"` when any surface has only Advisory findings, else nothing, so the
+/// usual summary line is unchanged.
+fn review_count(ledger: &arbiter_taint::CoverageLedger) -> String {
+    if ledger.needs_review > 0 {
+        format!(", {} to review", ledger.needs_review)
+    } else {
+        String::new()
     }
 }
