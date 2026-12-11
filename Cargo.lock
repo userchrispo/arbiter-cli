@@ -133,7 +133,6 @@ version = "0.1.0"
 dependencies = [
  "arbiter-dom",
  "arbiter-taint",
- "full_moon",
  "serde",
  "similar",
  "thiserror 2.0.21",
