@@ -259,7 +259,7 @@ fn analyze_program(program: &Program<'_>, sanitizers: &[String]) -> AstAnalysis 
 // Small AST helpers
 // ---------------------------------------------------------------------------
 
-fn line_of(node: &impl Node) -> usize {
+pub(crate) fn line_of(node: &impl Node) -> usize {
     node.start_position().map(|p| p.line()).unwrap_or(0)
 }
 
@@ -273,14 +273,14 @@ fn body_span(body: &FunctionBody) -> (usize, usize) {
     (start, end)
 }
 
-fn ident(tok: &TokenReference) -> String {
+pub(crate) fn ident(tok: &TokenReference) -> String {
     match tok.token_type() {
         TokenType::Identifier { identifier } => identifier.to_string(),
         _ => tok.token().to_string(),
     }
 }
 
-fn string_literal(e: &Expression) -> Option<String> {
+pub(crate) fn string_literal(e: &Expression) -> Option<String> {
     match strip(e) {
         Expression::String(tok) => match tok.token_type() {
             TokenType::StringLiteral { literal, .. } => Some(literal.to_string()),
@@ -309,7 +309,7 @@ fn is_symbol(e: &Expression, sym: &str) -> bool {
 }
 
 /// Removes parentheses and type assertions.
-fn strip(mut e: &Expression) -> &Expression {
+pub(crate) fn strip(mut e: &Expression) -> &Expression {
     loop {
         match e {
             Expression::Parentheses { expression, .. } => e = expression,
@@ -319,7 +319,7 @@ fn strip(mut e: &Expression) -> &Expression {
     }
 }
 
-fn args_of(args: &FunctionArgs) -> Vec<&Expression> {
+pub(crate) fn args_of(args: &FunctionArgs) -> Vec<&Expression> {
     match args {
         FunctionArgs::Parentheses { arguments, .. } => arguments.iter().collect(),
         _ => Vec::new(),
@@ -334,7 +334,7 @@ fn path_of(e: &Expression) -> Option<String> {
     }
 }
 
-fn var_path(v: &Var) -> Option<String> {
+pub(crate) fn var_path(v: &Var) -> Option<String> {
     match v {
         Var::Name(n) => Some(ident(n)),
         Var::Expression(ve) => {
@@ -352,7 +352,7 @@ fn var_path(v: &Var) -> Option<String> {
     }
 }
 
-fn index_key(s: &Suffix) -> Option<String> {
+pub(crate) fn index_key(s: &Suffix) -> Option<String> {
     match s {
         Suffix::Index(Index::Dot { name, .. }) => Some(ident(name)),
         Suffix::Index(Index::Brackets { expression, .. }) => string_literal(expression),
@@ -361,7 +361,7 @@ fn index_key(s: &Suffix) -> Option<String> {
 }
 
 /// Textual name of a callee: `Inventory.Grant`, `math.floor`, `buffer.readu8`.
-fn callee_text(prefix: &Prefix, suffixes: &[&Suffix]) -> Option<String> {
+pub(crate) fn callee_text(prefix: &Prefix, suffixes: &[&Suffix]) -> Option<String> {
     let Prefix::Name(n) = prefix else {
         return None;
     };
@@ -373,12 +373,12 @@ fn callee_text(prefix: &Prefix, suffixes: &[&Suffix]) -> Option<String> {
     Some(text)
 }
 
-fn last_segment(text: &str) -> &str {
+pub(crate) fn last_segment(text: &str) -> &str {
     text.rsplit(['.', ':']).next().unwrap_or(text)
 }
 
 /// Splits `addCoins`, `Add_Coins`, `IncrementAsync` into lowercase words.
-fn words(name: &str) -> Vec<String> {
+pub(crate) fn words(name: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut prev_lower = false;
@@ -2804,6 +2804,48 @@ fn is_math_huge(e: &Expression) -> bool {
             expression,
         } => is_math_huge(expression),
         other => path_of(other).as_deref() == Some("math.huge"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Read-only index for other AST rule modules
+// ---------------------------------------------------------------------------
+
+/// A handler registration as this module resolves it, for rule modules that walk
+/// handler bodies themselves (`ast_rules`).
+pub(crate) struct HandlerView<'a> {
+    pub anchor_line: usize,
+    /// `None` when the callback could not be resolved in this script.
+    pub body: Option<&'a FunctionBody>,
+    /// Prompts and click/drag detectors: Roblox enforces the activation distance and
+    /// passes no client arguments.
+    pub engine_bounded: bool,
+}
+
+/// Handler registrations and same-script functions of one parsed script, indexed
+/// exactly as the taint engine indexes them.
+pub(crate) struct IndexView<'a> {
+    pub handlers: Vec<HandlerView<'a>>,
+    pub functions: HashMap<String, &'a FunctionBody>,
+}
+
+pub(crate) fn index_view<'a>(ast: &'a Ast, script_path: &str) -> IndexView<'a> {
+    let mut index = ScriptIndex {
+        script_path: script_path.to_string(),
+        ..ScriptIndex::default()
+    };
+    index.collect(ast.nodes());
+    IndexView {
+        handlers: index
+            .sites
+            .iter()
+            .map(|s| HandlerView {
+                anchor_line: s.anchor_line,
+                body: s.body,
+                engine_bounded: s.layout == ParamLayout::NoClientParams,
+            })
+            .collect(),
+        functions: index.functions,
     }
 }
 

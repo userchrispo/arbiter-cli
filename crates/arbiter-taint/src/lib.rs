@@ -1,7 +1,9 @@
 use arbiter_adapters::{discover_remotes, DiscoveredRemote, SurfaceOrigin};
 use arbiter_dom::{ExecContext, ProjectGraph, ScriptUnit};
 mod ast_taint;
+use ast_rules::{Receipt, StructRule};
 use ast_taint::{AstRule, HandlerSpan};
+mod ast_rules;
 mod parse_guard;
 
 use bitflags::bitflags;
@@ -1195,15 +1197,57 @@ fn analyze_script(
                 check_cframe_nan(&clean_script, &lines, ast_verified, findings);
             }
         }
-        check_race_condition(&clean_script, &lines, ast_verified, findings);
-        check_missing_distance(&clean_script, &lines, ast_verified, findings);
-        check_process_receipt(&clean_script, &lines, ast_verified, findings);
+        // ARB-003/004/015 come from the AST walk of each handler under the same
+        // conditions as the taint rules; ARB-006 whenever every ProcessReceipt
+        // callback resolved. Otherwise the line heuristics run.
+        let structural = ast_rules::analyze(&script.source, &script.roblox_path);
+        match structural
+            .as_ref()
+            .filter(|s| authoritative.is_some() && s.handlers_complete)
+        {
+            Some(s) => {
+                for f in &s.findings {
+                    let rule_id = match f.rule {
+                        StructRule::Race => "ARB-003",
+                        StructRule::Distance => "ARB-004",
+                        StructRule::DataStorePcall => "ARB-015",
+                    };
+                    findings.push(structural_rule_finding(
+                        rule_id,
+                        &clean_script,
+                        &lines,
+                        f.line,
+                        f.method.as_deref(),
+                        true,
+                    ));
+                }
+            }
+            None => {
+                check_race_condition(&clean_script, &lines, ast_verified, findings);
+                check_missing_distance(&clean_script, &lines, ast_verified, findings);
+                check_datastore_pcall(&clean_script, &lines, ast_verified, findings);
+            }
+        }
+        match structural.as_ref().map(|s| &s.receipt) {
+            Some(Receipt::Checked(missing)) => {
+                for &line in missing {
+                    findings.push(structural_rule_finding(
+                        "ARB-006",
+                        &clean_script,
+                        &lines,
+                        line,
+                        None,
+                        true,
+                    ));
+                }
+            }
+            _ => check_process_receipt(&clean_script, &lines, ast_verified, findings),
+        }
         check_invoke_client(&clean_script, &lines, ast_verified, findings);
         check_teleport_data(&clean_script, &lines, ast_verified, findings);
         check_network_owner(&clean_script, &lines, ast_verified, findings);
         check_shared_table_race(&clean_script, &lines, ast_verified, findings);
         check_memory_store_race(&clean_script, &lines, ast_verified, findings);
-        check_datastore_pcall(&clean_script, &lines, ast_verified, findings);
         check_workspace_server_script(&clean_script, &lines, ast_verified, findings);
         if !graph.server_authority {
             check_humanoid_trust(&clean_script, &lines, ast_verified, findings);
@@ -1552,23 +1596,14 @@ fn check_race_condition(
 
     if is_trade_or_claim && !has_lock {
         if let Some(idx) = yield_line {
-            findings.push(Finding {
-                rule_id: "ARB-003".into(),
-                title: "Concurrent trade or reward race condition".into(),
-                category: "Trading".into(),
-                severity: Severity::Critical,
-            confidence: Confidence::HighStatic,
-            script_id: script.id.clone(),
-            roblox_path: script.roblox_path.clone(),
-                disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
-                line: idx + 1,
-                code_excerpt: lines[idx].trim().to_string(),
-            target_param: None,
-                message: "Trade/reward remote yields without a per-player atomic lock, allowing 20x concurrent bursts inside one Heartbeat to duplicate grants.".into(),
-                remediation: "Acquire a per-player lock before yielding and release it in a protected block after completion.".into(),
-                remaining_taint: vec!["UNSYNCHRONIZED_YIELD".into()],
+            findings.push(structural_rule_finding(
+                "ARB-003",
+                script,
+                lines,
+                idx + 1,
+                None,
                 ast_verified,
-            });
+            ));
         }
     }
 }
@@ -1596,23 +1631,14 @@ fn check_missing_distance(
             .iter()
             .position(|l| l.contains("OnServerEvent") || l.contains(".Client:"))
             .unwrap_or(0);
-        findings.push(Finding {
-            rule_id: "ARB-004".into(),
-            title: "Missing server-side distance check".into(),
-            category: "Authorization".into(),
-            severity: Severity::High,
-            confidence: Confidence::HighStatic,
-            script_id: script.id.clone(),
-            roblox_path: script.roblox_path.clone(),
-            disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
-            line: idx + 1,
-            code_excerpt: lines[idx].trim().to_string(),
-            target_param: None,
-            message: "World pickup/chest remote grants rewards without verifying server-side HumanoidRootPart distance.".into(),
-            remediation: "Compute (root.Position - target.Position).Magnitude <= MAX_INTERACT_STUDS on the server before granting rewards.".into(),
-            remaining_taint: mask_to_labels(TaintMask::UNVERIFIED_DIST),
+        findings.push(structural_rule_finding(
+            "ARB-004",
+            script,
+            lines,
+            idx + 1,
+            None,
             ast_verified,
-        });
+        ));
     }
 }
 
@@ -1706,25 +1732,15 @@ fn check_process_receipt(
     let Some(idx) = lines.iter().position(|l| l.contains("ProcessReceipt")) else {
         return;
     };
-    let has_purchase_id = src.contains("PurchaseId");
-    if !has_purchase_id {
-        findings.push(Finding {
-            rule_id: "ARB-006".into(),
-            title: "ProcessReceipt missing PurchaseId idempotency".into(),
-            category: "Economy".into(),
-            severity: Severity::Critical,
-            confidence: Confidence::HighStatic,
-            script_id: script.id.clone(),
-            roblox_path: script.roblox_path.clone(),
-            disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
-            line: idx + 1,
-            code_excerpt: lines[idx].trim().to_string(),
-            target_param: None,
-            message: "MarketplaceService.ProcessReceipt does not record or check receiptInfo.PurchaseId, allowing duplicate Developer Product grants across retries.".into(),
-            remediation: "Persist receiptInfo.PurchaseId atomically via UpdateAsync before returning Enum.ProductPurchaseDecision.PurchaseGranted.".into(),
-            remaining_taint: vec!["NON_IDEMPOTENT_RECEIPT".into()],
+    if !src.contains("PurchaseId") {
+        findings.push(structural_rule_finding(
+            "ARB-006",
+            script,
+            lines,
+            idx + 1,
+            None,
             ast_verified,
-        });
+        ));
     }
 }
 
@@ -2040,24 +2056,91 @@ fn check_datastore_pcall(
         .position(|l| !l.trim().starts_with("--") && l.contains(":SetAsync("))
     {
         if !src.contains("pcall(") && !src.contains("xpcall(") {
-            findings.push(Finding {
-                rule_id: "ARB-015".into(),
-                title: "Unguarded DataStore:SetAsync without pcall".into(),
-                category: "DataStore".into(),
-                severity: Severity::High,
-            confidence: Confidence::HighStatic,
-            script_id: script.id.clone(),
-            roblox_path: script.roblox_path.clone(),
-                disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
-                line: idx + 1,
-                code_excerpt: lines[idx].trim().to_string(),
-            target_param: None,
-                message: "DataStore:SetAsync is called without pcall(), so throttles or invalid payloads throw unhandled errors and leave partial economy state.".into(),
-                remediation: "Wrap DataStore writes in pcall() with retry/backoff or use ProfileStore/UpdateAsync.".into(),
-                remaining_taint: vec!["UNHANDLED_DATASTORE_ERROR".into()],
+            findings.push(structural_rule_finding(
+                "ARB-015",
+                script,
+                lines,
+                idx + 1,
+                Some("SetAsync"),
                 ast_verified,
-            });
+            ));
         }
+    }
+}
+
+/// Builds an ARB-003/004/006/015 finding; shared by `ast_rules` and the heuristics so
+/// both report identical titles, messages and remediation. `method` names the
+/// DataStore method for ARB-015 (defaults to `SetAsync`).
+fn structural_rule_finding(
+    rule_id: &str,
+    script: &ScriptUnit,
+    lines: &[&str],
+    line: usize,
+    method: Option<&str>,
+    ast_verified: bool,
+) -> Finding {
+    let method = method.unwrap_or("SetAsync");
+    let (title, category, severity, message, remediation, taint): (
+        String,
+        &str,
+        Severity,
+        String,
+        &str,
+        Vec<String>,
+    ) = match rule_id {
+        "ARB-003" => (
+            "Concurrent trade or reward race condition".into(),
+            "Trading",
+            Severity::Critical,
+            "Trade/reward remote yields without a per-player atomic lock, allowing 20x concurrent bursts inside one Heartbeat to duplicate grants.".into(),
+            "Acquire a per-player lock before yielding and release it in a protected block after completion.",
+            vec!["UNSYNCHRONIZED_YIELD".into()],
+        ),
+        "ARB-004" => (
+            "Missing server-side distance check".into(),
+            "Authorization",
+            Severity::High,
+            "World pickup/chest remote grants rewards without verifying server-side HumanoidRootPart distance.".into(),
+            "Compute (root.Position - target.Position).Magnitude <= MAX_INTERACT_STUDS on the server before granting rewards.",
+            mask_to_labels(TaintMask::UNVERIFIED_DIST),
+        ),
+        "ARB-006" => (
+            "ProcessReceipt missing PurchaseId idempotency".into(),
+            "Economy",
+            Severity::Critical,
+            "MarketplaceService.ProcessReceipt does not record or check receiptInfo.PurchaseId, allowing duplicate Developer Product grants across retries.".into(),
+            "Persist receiptInfo.PurchaseId atomically via UpdateAsync before returning Enum.ProductPurchaseDecision.PurchaseGranted.",
+            vec!["NON_IDEMPOTENT_RECEIPT".into()],
+        ),
+        "ARB-015" => (
+            format!("Unguarded DataStore:{method} without pcall"),
+            "DataStore",
+            Severity::High,
+            format!("DataStore:{method} is called without pcall(), so throttles or invalid payloads throw unhandled errors and leave partial economy state."),
+            "Wrap DataStore writes in pcall() with retry/backoff or use ProfileStore/UpdateAsync.",
+            vec!["UNHANDLED_DATASTORE_ERROR".into()],
+        ),
+        other => unreachable!("not a structural rule: {other}"),
+    };
+    Finding {
+        rule_id: rule_id.into(),
+        title,
+        category: category.into(),
+        severity,
+        confidence: Confidence::HighStatic,
+        script_id: script.id.clone(),
+        roblox_path: script.roblox_path.clone(),
+        disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
+        line,
+        code_excerpt: lines
+            .get(line.saturating_sub(1))
+            .map(|l| l.trim().to_string())
+            .unwrap_or_default(),
+        target_param: None,
+        message,
+        remediation: remediation.into(),
+        remaining_taint: taint,
+        ast_verified,
     }
 }
 
@@ -2892,6 +2975,58 @@ end)
             .find(|f| f.rule_id == "ARB-015")
             .unwrap();
         assert!(utf8.ast_verified, "ARB-002 comes from the AST engine");
-        assert!(!pcall.ast_verified, "ARB-015 is a line heuristic");
+        assert!(pcall.ast_verified, "ARB-015 comes from the AST rules");
+
+        // A line-heuristic rule in a script that parses is still unverified.
+        let backdoor = "local _ = require(1482910421)\n";
+        let report = scan_project(&graph_of(vec![server_script("b", "SSS/B", backdoor)]));
+        let f = report
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "ARB-005")
+            .unwrap();
+        assert!(!f.ast_verified, "ARB-005 is a line heuristic");
+    }
+
+    #[test]
+    fn structural_rules_are_scoped_to_their_handler() {
+        // One pcall in the script no longer hides an unguarded write in a handler, and a
+        // ProcessReceipt that only mentions PurchaseId elsewhere is still reported.
+        let src = "local DS = game:GetService(\"DataStoreService\"):GetDataStore(\"d\")\n\
+                   local MPS = game:GetService(\"MarketplaceService\")\n\
+                   local ok = pcall(print, \"boot\")\n\
+                   Save.OnServerEvent:Connect(function(player, v)\n\
+                   \x20   DS:UpdateAsync(player.UserId, function() return 1 end)\n\
+                   end)\n\
+                   MPS.ProcessReceipt = function(info)\n\
+                   \x20   return Enum.ProductPurchaseDecision.PurchaseGranted\n\
+                   end\n\
+                   local seen = { PurchaseId = true }\n";
+        let report = scan_project(&graph_of(vec![server_script("c", "SSS/C", src)]));
+        let got: Vec<(&str, usize, bool)> = report
+            .findings
+            .iter()
+            .filter(|f| matches!(f.rule_id.as_str(), "ARB-006" | "ARB-015"))
+            .map(|f| (f.rule_id.as_str(), f.line, f.ast_verified))
+            .collect();
+        assert_eq!(got, vec![("ARB-006", 7, true), ("ARB-015", 5, true)]);
+        let ds = report
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "ARB-015")
+            .unwrap();
+        assert_eq!(ds.title, "Unguarded DataStore:UpdateAsync without pcall");
+
+        // With an unresolvable handler the heuristics still run, unverified.
+        let src = "local DS = game:GetService(\"DataStoreService\"):GetDataStore(\"d\")\n\
+                   Save.OnServerEvent:Connect(Handlers.save)\n\
+                   function x(p) DS:SetAsync(p, 1) end\n";
+        let report = scan_project(&graph_of(vec![server_script("d", "SSS/D", src)]));
+        let f = report
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "ARB-015")
+            .unwrap();
+        assert!(!f.ast_verified);
     }
 }

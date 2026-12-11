@@ -1,0 +1,1045 @@
+//! AST versions of the structural rules ARB-003 (race), ARB-004 (distance),
+//! ARB-006 (ProcessReceipt idempotency) and ARB-015 (DataStore writes without pcall).
+//!
+//! The line heuristics in `lib.rs` decide these rules from words anywhere in a file:
+//! one `pcall(` silences every unguarded `SetAsync`, a `debounce` variable in one
+//! handler counts as a lock in all of them, and a `PurchaseId` read outside the receipt
+//! callback hides a non-idempotent one. Here each handler body (and the same-script
+//! functions it calls, up to three levels deep) is walked in source order and the rule
+//! is decided from what happens inside it:
+//!
+//! - **ARB-003.** A trade/claim/redeem/reward handler that yields (`task.wait`, `wait`,
+//!   DataStore calls) before taking a lock. A lock is a check-then-set on a shared value
+//!   (`if busy[player] then return end; busy[player] = true`), a write to a lock-named
+//!   value, or a call to a lock/acquire helper.
+//! - **ARB-004.** A chest/pickup/collect/harvest handler with no distance check
+//!   (`.Magnitude`, `:GetPivot()`, `:DistanceFromCharacter()`, a distance/range helper).
+//!   Prompt and click-detector handlers are skipped: Roblox enforces their activation
+//!   distance.
+//! - **ARB-006.** The `ProcessReceipt` callback (or a function it calls) never reads
+//!   `PurchaseId`.
+//! - **ARB-015.** Each `SetAsync` / `UpdateAsync` / `IncrementAsync` / `RemoveAsync` on a
+//!   DataStore that is not inside `pcall` / `xpcall`.
+//!
+//! Findings are reported on a line inside the handler (the call site, for writes made
+//! by a helper), so the Coverage Ledger attributes them to their surface.
+
+use crate::ast_taint::{
+    args_of, callee_text, ident, index_key, index_view, last_segment, line_of, string_literal,
+    strip, var_path, words, IndexView,
+};
+use crate::parse_guard::with_parsed_ast;
+use full_moon::ast::{
+    Ast, Block, Call, Expression, Field, FunctionBody, Index, LastStmt, Prefix, Stmt, Suffix, Var,
+};
+use std::collections::HashSet;
+
+/// Depth of calls into same-script functions followed from a handler.
+const MAX_CALL_DEPTH: usize = 3;
+
+/// Statements walked per handler; a handler past it leaves the script to the heuristics.
+const STATEMENT_BUDGET: usize = 50_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum StructRule {
+    /// ARB-003
+    Race,
+    /// ARB-004
+    Distance,
+    /// ARB-015
+    DataStorePcall,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StructFinding {
+    pub rule: StructRule,
+    /// 1-based line inside the handler body (or its registration line for ARB-004).
+    pub line: usize,
+    /// The DataStore method for ARB-015 (`SetAsync`).
+    pub method: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Receipt {
+    /// No `ProcessReceipt` assignment or declaration was found.
+    Absent,
+    /// A `ProcessReceipt` callback could not be resolved to a function in this script.
+    Unresolved,
+    /// Every callback was resolved; these are the registration lines of the ones that
+    /// never read `PurchaseId`.
+    Checked(Vec<usize>),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StructAnalysis {
+    /// `false` when a handler's callback was unresolved or a walk ran out of budget;
+    /// the caller then uses the heuristics for ARB-003/004/015.
+    pub handlers_complete: bool,
+    pub findings: Vec<StructFinding>,
+    pub receipt: Receipt,
+}
+
+/// Parses `src` (the script at `script_path`) and evaluates the structural rules.
+/// Returns `None` when it does not parse.
+pub(crate) fn analyze(src: &str, script_path: &str) -> Option<StructAnalysis> {
+    with_parsed_ast(src, |ast| analyze_ast(ast, src, script_path))
+}
+
+/// The code on a source line, without a trailing comment.
+fn line_code(src: &str, line: usize) -> &str {
+    let text = src.lines().nth(line.saturating_sub(1)).unwrap_or("");
+    text.split("--").next().unwrap_or(text)
+}
+
+fn analyze_ast(ast: &Ast, src: &str, script_path: &str) -> StructAnalysis {
+    let view = index_view(ast, script_path);
+    let mut facts = ScriptFacts {
+        uses_datastore_service: src.contains("DataStoreService"),
+        ..ScriptFacts::default()
+    };
+    facts.block(ast.nodes());
+
+    let mut findings = Vec::new();
+    let mut handlers_complete = true;
+    for h in &view.handlers {
+        let Some(body) = h.body else {
+            handlers_complete = false;
+            continue;
+        };
+        let mut w = Walker::new(&view);
+        w.body(body);
+        if w.exhausted() {
+            handlers_complete = false;
+            continue;
+        }
+        let anchor = h.anchor_line;
+        let anchor_text = line_code(src, anchor);
+        findings.extend(race(&w.events, anchor_text));
+        if !h.engine_bounded {
+            findings.extend(distance(&w.events, anchor_text, anchor));
+        }
+        findings.extend(datastore_writes(&w.events, &facts));
+    }
+    findings.sort_by_key(|f| (f.line, f.rule));
+    findings.dedup();
+
+    let receipt = if facts.receipts.is_empty() {
+        Receipt::Absent
+    } else {
+        let mut missing = Vec::new();
+        let mut resolved = true;
+        for (line, cb) in &facts.receipts {
+            let body = match cb {
+                Callback::Body(b) => Some(*b),
+                Callback::Named(n) => view.functions.get(n).copied(),
+                Callback::Unknown => None,
+            };
+            let Some(body) = body else {
+                resolved = false;
+                break;
+            };
+            let mut w = Walker::new(&view);
+            w.body(body);
+            if w.exhausted() {
+                resolved = false;
+                break;
+            }
+            let reads_id = w
+                .events
+                .iter()
+                .any(|e| matches!(&e.kind, Kind::Index(k) if k == "PurchaseId"));
+            if !reads_id {
+                missing.push(*line);
+            }
+        }
+        if resolved {
+            Receipt::Checked(missing)
+        } else {
+            Receipt::Unresolved
+        }
+    };
+
+    StructAnalysis {
+        handlers_complete,
+        findings,
+        receipt,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rules
+// ---------------------------------------------------------------------------
+
+fn mentions_any(text: &str, needles: &[&str]) -> bool {
+    let low = text.to_ascii_lowercase();
+    needles.iter().any(|n| low.contains(n))
+}
+
+/// Text that names what a handler does: its registration line and the functions and
+/// methods it calls.
+fn action_text<'e>(events: &'e [Event], anchor_text: &'e str) -> impl Iterator<Item = &'e str> {
+    std::iter::once(anchor_text).chain(events.iter().filter_map(|e| match &e.kind {
+        Kind::Call { name, .. } => Some(name.as_str()),
+        _ => None,
+    }))
+}
+
+const RACE_ACTIONS: [&str; 4] = ["trade", "claim", "redeem", "reward"];
+const LOCK_NAMES: [&str; 7] = [
+    "debounce",
+    "inflight",
+    "in_flight",
+    "processing",
+    "lock",
+    "busy",
+    "mutex",
+];
+const YIELD_METHODS: [&str; 5] = [
+    "UpdateAsync",
+    "SetAsync",
+    "GetAsync",
+    "IncrementAsync",
+    "RemoveAsync",
+];
+
+fn race(events: &[Event], anchor_text: &str) -> Option<StructFinding> {
+    if !action_text(events, anchor_text).any(|t| mentions_any(t, &RACE_ACTIONS)) {
+        return None;
+    }
+    let mut checked: HashSet<&str> = HashSet::new();
+    let mut locked = false;
+    for e in events.iter().filter(|e| !e.deferred) {
+        match &e.kind {
+            Kind::Condition(roots) => checked.extend(roots.iter().map(String::as_str)),
+            Kind::Assign { root, truthy: true } => {
+                if checked.contains(root.as_str()) || mentions_any(root, &LOCK_NAMES) {
+                    locked = true;
+                }
+            }
+            Kind::Call { name, method, .. } => {
+                let last = last_segment(name);
+                if words(last)
+                    .iter()
+                    .any(|w| matches!(w.as_str(), "lock" | "acquire" | "mutex" | "debounce"))
+                {
+                    locked = true;
+                    continue;
+                }
+                let yields = if *method {
+                    YIELD_METHODS.contains(&last)
+                } else {
+                    matches!(name.as_str(), "task.wait" | "wait")
+                };
+                if yields {
+                    return (!locked).then_some(StructFinding {
+                        rule: StructRule::Race,
+                        line: e.line,
+                        method: None,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+const PICKUP_ACTIONS: [&str; 4] = ["chest", "pickup", "collect", "harvest"];
+
+fn distance(events: &[Event], anchor_text: &str, anchor: usize) -> Option<StructFinding> {
+    if !action_text(events, anchor_text).any(|t| mentions_any(t, &PICKUP_ACTIONS)) {
+        return None;
+    }
+    let checks = events.iter().any(|e| match &e.kind {
+        Kind::Index(k) => k == "Magnitude",
+        Kind::Call { name, .. } => {
+            let last = last_segment(name);
+            matches!(last, "GetPivot" | "DistanceFromCharacter")
+                || words(last).iter().any(|w| {
+                    matches!(
+                        w.as_str(),
+                        "distance" | "dist" | "range" | "near" | "reach" | "magnitude"
+                    )
+                })
+        }
+        _ => false,
+    });
+    (!checks).then_some(StructFinding {
+        rule: StructRule::Distance,
+        line: anchor,
+        method: None,
+    })
+}
+
+const WRITE_METHODS: [&str; 4] = ["SetAsync", "UpdateAsync", "IncrementAsync", "RemoveAsync"];
+
+fn datastore_writes(events: &[Event], facts: &ScriptFacts) -> Vec<StructFinding> {
+    events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            Kind::Call {
+                name,
+                method: true,
+                receiver,
+                in_pcall: false,
+            } if WRITE_METHODS.contains(&name.as_str()) && facts.is_datastore(receiver) => {
+                Some(StructFinding {
+                    rule: StructRule::DataStorePcall,
+                    line: e.line,
+                    method: Some(name.clone()),
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Script-wide facts: DataStore bindings and ProcessReceipt callbacks
+// ---------------------------------------------------------------------------
+
+enum Callback<'a> {
+    Body(&'a FunctionBody),
+    Named(String),
+    Unknown,
+}
+
+#[derive(Default)]
+struct ScriptFacts<'a> {
+    /// Names bound to `GetDataStore` / `GetOrderedDataStore` / `GetGlobalDataStore`.
+    datastores: HashSet<String>,
+    /// Names bound to MemoryStore structures, which share method names with DataStores.
+    memorystores: HashSet<String>,
+    uses_datastore_service: bool,
+    receipts: Vec<(usize, Callback<'a>)>,
+}
+
+const DATASTORE_GETTERS: [&str; 3] = ["GetDataStore", "GetOrderedDataStore", "GetGlobalDataStore"];
+const MEMORYSTORE_GETTERS: [&str; 3] = ["GetSortedMap", "GetHashMap", "GetQueue"];
+
+impl<'a> ScriptFacts<'a> {
+    /// Whether a method call's receiver (its source text) is a DataStore. A receiver
+    /// that is neither bound here nor built inline counts when the script uses
+    /// DataStoreService, as the heuristic does.
+    fn is_datastore(&self, receiver: &str) -> bool {
+        if DATASTORE_GETTERS.iter().any(|g| receiver.contains(g)) {
+            return true;
+        }
+        if MEMORYSTORE_GETTERS.iter().any(|g| receiver.contains(g))
+            || receiver.contains("MemoryStore")
+        {
+            return false;
+        }
+        let root = receiver
+            .split(['.', ':', '[', '('])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if self.datastores.contains(root) || self.datastores.contains(receiver.trim()) {
+            return true;
+        }
+        if self.memorystores.contains(root) || self.memorystores.contains(receiver.trim()) {
+            return false;
+        }
+        self.uses_datastore_service
+    }
+
+    fn bind(&mut self, name: String, e: &Expression) {
+        let text = e.to_string();
+        if DATASTORE_GETTERS.iter().any(|g| text.contains(g)) {
+            self.datastores.insert(name);
+        } else if MEMORYSTORE_GETTERS.iter().any(|g| text.contains(g)) {
+            self.memorystores.insert(name);
+        }
+    }
+
+    fn block(&mut self, block: &'a Block) {
+        for stmt in block.stmts() {
+            self.stmt(stmt);
+        }
+        if let Some(LastStmt::Return(r)) = block.last_stmt() {
+            for e in r.returns() {
+                self.expr(e);
+            }
+        }
+    }
+
+    fn stmt(&mut self, stmt: &'a Stmt) {
+        let line = line_of(stmt);
+        match stmt {
+            Stmt::LocalAssignment(la) => {
+                for (name, e) in la.names().iter().zip(la.expressions().iter()) {
+                    self.bind(ident(name), e);
+                }
+                for e in la.expressions() {
+                    self.expr(e);
+                }
+            }
+            Stmt::Assignment(a) => {
+                for (v, e) in a.variables().iter().zip(a.expressions().iter()) {
+                    let path = var_path(v);
+                    if let Some(p) = &path {
+                        self.bind(p.clone(), e);
+                    }
+                    if path
+                        .as_deref()
+                        .is_some_and(|p| last_segment(p) == "ProcessReceipt")
+                        || var_ends_with(v, "ProcessReceipt")
+                    {
+                        let cb = match strip(e) {
+                            Expression::Function(f) => Callback::Body(f.body()),
+                            other => match path_text(other) {
+                                Some(n) => Callback::Named(n),
+                                None => Callback::Unknown,
+                            },
+                        };
+                        self.receipts.push((line, cb));
+                    }
+                }
+                for e in a.expressions() {
+                    self.expr(e);
+                }
+            }
+            Stmt::FunctionDeclaration(fd) => {
+                let names: Vec<String> = fd.name().names().iter().map(ident).collect();
+                let last = fd
+                    .name()
+                    .method_name()
+                    .map(ident)
+                    .or_else(|| names.last().cloned());
+                if last.as_deref() == Some("ProcessReceipt") {
+                    self.receipts.push((line, Callback::Body(fd.body())));
+                }
+                self.block(fd.body().block());
+            }
+            Stmt::LocalFunction(lf) => self.block(lf.body().block()),
+            Stmt::FunctionCall(call) => self.suffixes(call.suffixes()),
+            Stmt::Do(d) => self.block(d.block()),
+            Stmt::If(i) => {
+                self.block(i.block());
+                for ei in i.else_if().into_iter().flatten() {
+                    self.block(ei.block());
+                }
+                if let Some(b) = i.else_block() {
+                    self.block(b);
+                }
+            }
+            Stmt::While(w) => self.block(w.block()),
+            Stmt::Repeat(r) => self.block(r.block()),
+            Stmt::NumericFor(f) => self.block(f.block()),
+            Stmt::GenericFor(f) => self.block(f.block()),
+            _ => {}
+        }
+    }
+
+    fn suffixes(&mut self, suffixes: impl Iterator<Item = &'a Suffix>) {
+        for s in suffixes {
+            let args = match s {
+                Suffix::Call(Call::AnonymousCall(a)) => args_of(a),
+                Suffix::Call(Call::MethodCall(m)) => args_of(m.args()),
+                _ => continue,
+            };
+            for a in args {
+                self.expr(a);
+            }
+        }
+    }
+
+    /// Finds statements nested in function expressions (callbacks, IIFEs).
+    fn expr(&mut self, e: &'a Expression) {
+        match e {
+            Expression::Function(f) => self.block(f.body().block()),
+            Expression::FunctionCall(call) => {
+                if let Prefix::Expression(inner) = call.prefix() {
+                    self.expr(inner);
+                }
+                self.suffixes(call.suffixes());
+            }
+            Expression::Parentheses { expression, .. }
+            | Expression::TypeAssertion { expression, .. }
+            | Expression::UnaryOperator { expression, .. } => self.expr(expression),
+            Expression::BinaryOperator { lhs, rhs, .. } => {
+                self.expr(lhs);
+                self.expr(rhs);
+            }
+            Expression::TableConstructor(t) => {
+                for field in t.fields() {
+                    match field {
+                        Field::ExpressionKey { value, .. } | Field::NameKey { value, .. } => {
+                            self.expr(value)
+                        }
+                        Field::NoKey(value) => self.expr(value),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn var_ends_with(v: &Var, name: &str) -> bool {
+    match v {
+        Var::Expression(ve) => ve.suffixes().last().is_some_and(|s| match s {
+            Suffix::Index(Index::Dot { name: n, .. }) => ident(n) == name,
+            Suffix::Index(Index::Brackets { expression, .. }) => {
+                string_literal(expression).as_deref() == Some(name)
+            }
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+fn path_text(e: &Expression) -> Option<String> {
+    match strip(e) {
+        Expression::Var(v) => var_path(v),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handler walker
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum Kind {
+    /// A call: `name` is the callee text (`task.wait`, `Inventory.Grant`) or, for a
+    /// method call, the method name; `receiver` is the receiver's source text.
+    Call {
+        name: String,
+        method: bool,
+        receiver: String,
+        in_pcall: bool,
+    },
+    /// A field read or write by name (`.Magnitude`, `["PurchaseId"]`).
+    Index(String),
+    /// Root names mentioned in an `if` / `elseif` / `while` condition.
+    Condition(Vec<String>),
+    /// An assignment to a non-local variable or field, by its root name.
+    Assign { root: String, truthy: bool },
+}
+
+#[derive(Debug, Clone)]
+struct Event {
+    kind: Kind,
+    /// Line inside the handler: the node's own line, or the line of the handler
+    /// statement whose call led into a helper.
+    line: usize,
+    /// Inside a function expression that runs later or elsewhere (`task.spawn`, a
+    /// callback argument), not on the handler's own path.
+    deferred: bool,
+}
+
+struct Walker<'a, 'v> {
+    view: &'v IndexView<'a>,
+    events: Vec<Event>,
+    depth: usize,
+    /// Line of the handler statement that called into the current helper.
+    site_line: Option<usize>,
+    deferred: bool,
+    in_pcall: bool,
+    stack: Vec<*const FunctionBody>,
+    locals: Vec<HashSet<String>>,
+    budget: usize,
+}
+
+impl<'a, 'v> Walker<'a, 'v> {
+    fn new(view: &'v IndexView<'a>) -> Self {
+        Walker {
+            view,
+            events: Vec::new(),
+            depth: 0,
+            site_line: None,
+            deferred: false,
+            in_pcall: false,
+            stack: Vec::new(),
+            locals: Vec::new(),
+            budget: STATEMENT_BUDGET,
+        }
+    }
+
+    fn exhausted(&self) -> bool {
+        self.budget == 0
+    }
+
+    fn emit(&mut self, kind: Kind, own_line: usize) {
+        self.events.push(Event {
+            kind,
+            line: self.site_line.unwrap_or(own_line),
+            deferred: self.deferred,
+        });
+    }
+
+    fn is_local(&self, name: &str) -> bool {
+        self.locals.iter().any(|f| f.contains(name))
+    }
+
+    fn body(&mut self, body: &'a FunctionBody) {
+        self.stack.push(body as *const _);
+        let mut frame = HashSet::new();
+        for p in body.parameters() {
+            if let full_moon::ast::Parameter::Name(n) = p {
+                frame.insert(ident(n));
+            }
+        }
+        self.locals.push(frame);
+        self.block(body.block());
+        self.locals.pop();
+        self.stack.pop();
+    }
+
+    /// Walks a function expression that does not run on the handler's path.
+    fn deferred_body(&mut self, body: &'a FunctionBody, in_pcall: bool) {
+        let (d, p) = (self.deferred, self.in_pcall);
+        self.deferred = d || !in_pcall;
+        self.in_pcall = p || in_pcall;
+        self.body(body);
+        self.deferred = d;
+        self.in_pcall = p;
+    }
+
+    /// Follows a call into a same-script function, reported at the calling line.
+    fn follow(&mut self, text: &str, line: usize, in_pcall: bool) -> bool {
+        let Some(body) = self.view.functions.get(text).copied() else {
+            return false;
+        };
+        if self.depth >= MAX_CALL_DEPTH || self.stack.contains(&(body as *const _)) {
+            return true;
+        }
+        let (site, p) = (self.site_line, self.in_pcall);
+        self.site_line = Some(site.unwrap_or(line));
+        self.in_pcall = p || in_pcall;
+        self.depth += 1;
+        self.body(body);
+        self.depth -= 1;
+        self.site_line = site;
+        self.in_pcall = p;
+        true
+    }
+
+    fn block(&mut self, block: &'a Block) {
+        for stmt in block.stmts() {
+            if self.budget == 0 {
+                return;
+            }
+            self.budget -= 1;
+            self.stmt(stmt);
+        }
+        if let Some(LastStmt::Return(r)) = block.last_stmt() {
+            for e in r.returns() {
+                self.expr(e);
+            }
+        }
+    }
+
+    fn stmt(&mut self, stmt: &'a Stmt) {
+        let line = line_of(stmt);
+        match stmt {
+            Stmt::LocalAssignment(la) => {
+                for e in la.expressions() {
+                    self.expr(e);
+                }
+                if let Some(frame) = self.locals.last_mut() {
+                    frame.extend(la.names().iter().map(ident));
+                }
+            }
+            Stmt::LocalFunction(lf) => {
+                if let Some(frame) = self.locals.last_mut() {
+                    frame.insert(ident(lf.name()));
+                }
+            }
+            Stmt::Assignment(a) => {
+                let exprs: Vec<&'a Expression> = a.expressions().iter().collect();
+                for e in &exprs {
+                    self.expr(e);
+                }
+                for (i, v) in a.variables().iter().enumerate() {
+                    self.var(v);
+                    let Some(root) = var_root(v) else { continue };
+                    if self.is_local(&root) {
+                        continue;
+                    }
+                    let truthy = exprs
+                        .get(i)
+                        .is_some_and(|e| !matches!(e.to_string().trim(), "nil" | "false"));
+                    self.emit(Kind::Assign { root, truthy }, line);
+                }
+            }
+            Stmt::CompoundAssignment(c) => {
+                self.expr(c.rhs());
+                self.var(c.lhs());
+            }
+            Stmt::FunctionCall(call) => {
+                let suffixes: Vec<&'a Suffix> = call.suffixes().collect();
+                self.chain(call.prefix(), &suffixes, line);
+            }
+            Stmt::If(i) => {
+                self.condition(i.condition(), line);
+                self.block(i.block());
+                for ei in i.else_if().into_iter().flatten() {
+                    self.condition(ei.condition(), line_of(ei));
+                    self.block(ei.block());
+                }
+                if let Some(b) = i.else_block() {
+                    self.block(b);
+                }
+            }
+            Stmt::While(w) => {
+                self.condition(w.condition(), line);
+                self.block(w.block());
+            }
+            Stmt::Repeat(r) => {
+                self.block(r.block());
+                self.expr(r.until());
+            }
+            Stmt::NumericFor(f) => {
+                self.expr(f.start());
+                self.expr(f.end());
+                if let Some(step) = f.step() {
+                    self.expr(step);
+                }
+                self.block(f.block());
+            }
+            Stmt::GenericFor(f) => {
+                for e in f.expressions() {
+                    self.expr(e);
+                }
+                self.block(f.block());
+            }
+            Stmt::Do(d) => self.block(d.block()),
+            // Nested definitions run only when called; calls are followed by name.
+            _ => {}
+        }
+    }
+
+    fn condition(&mut self, cond: &'a Expression, line: usize) {
+        let mut roots = Vec::new();
+        collect_roots(cond, &mut roots);
+        self.emit(Kind::Condition(roots), line);
+        self.expr(cond);
+    }
+
+    fn var(&mut self, v: &'a Var) {
+        if let Var::Expression(ve) = v {
+            let suffixes: Vec<&'a Suffix> = ve.suffixes().collect();
+            self.chain(ve.prefix(), &suffixes, line_of(v));
+        }
+    }
+
+    fn expr(&mut self, e: &'a Expression) {
+        let line = line_of(e);
+        match e {
+            Expression::Var(v) => self.var(v),
+            Expression::FunctionCall(call) => {
+                let suffixes: Vec<&'a Suffix> = call.suffixes().collect();
+                self.chain(call.prefix(), &suffixes, line);
+            }
+            Expression::Function(f) => self.deferred_body(f.body(), false),
+            Expression::Parentheses { expression, .. }
+            | Expression::TypeAssertion { expression, .. }
+            | Expression::UnaryOperator { expression, .. } => self.expr(expression),
+            Expression::BinaryOperator { lhs, rhs, .. } => {
+                self.expr(lhs);
+                self.expr(rhs);
+            }
+            Expression::TableConstructor(t) => {
+                for field in t.fields() {
+                    match field {
+                        Field::ExpressionKey { key, value, .. } => {
+                            self.expr(key);
+                            self.expr(value);
+                        }
+                        Field::NameKey { value, .. } => self.expr(value),
+                        Field::NoKey(value) => self.expr(value),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn chain(&mut self, prefix: &'a Prefix, suffixes: &[&'a Suffix], line: usize) {
+        if let Prefix::Expression(e) = prefix {
+            self.expr(e);
+        }
+        for (i, s) in suffixes.iter().enumerate() {
+            match s {
+                Suffix::Index(idx) => {
+                    if let Index::Brackets { expression, .. } = idx {
+                        self.expr(expression);
+                    }
+                    if let Some(key) = index_key(s) {
+                        self.emit(Kind::Index(key), line);
+                    }
+                }
+                Suffix::Call(Call::AnonymousCall(a)) => {
+                    let text = callee_text(prefix, &suffixes[..i]);
+                    let args = args_of(a);
+                    self.call(text, &args, line);
+                }
+                Suffix::Call(Call::MethodCall(m)) => {
+                    let receiver: String = std::iter::once(prefix.to_string())
+                        .chain(suffixes[..i].iter().map(|s| s.to_string()))
+                        .collect::<String>()
+                        .trim()
+                        .to_string();
+                    let method = ident(m.name());
+                    self.emit(
+                        Kind::Call {
+                            name: method.clone(),
+                            method: true,
+                            receiver: receiver.clone(),
+                            in_pcall: self.in_pcall,
+                        },
+                        line,
+                    );
+                    for arg in args_of(m.args()) {
+                        self.expr(arg);
+                    }
+                    if let Some(r) = callee_text(prefix, &suffixes[..i]) {
+                        self.follow(&format!("{r}:{method}"), line, false);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn call(&mut self, text: Option<String>, args: &[&'a Expression], line: usize) {
+        let name = text.unwrap_or_default();
+        match name.as_str() {
+            "pcall" | "xpcall" => {
+                if let Some(first) = args.first() {
+                    self.protected(first, line);
+                }
+                for a in args.iter().skip(1) {
+                    self.expr(a);
+                }
+                return;
+            }
+            "task.spawn" | "task.defer" | "task.delay" | "spawn" | "delay" | "coroutine.wrap"
+            | "coroutine.create" => {
+                self.emit(
+                    Kind::Call {
+                        name: name.clone(),
+                        method: false,
+                        receiver: String::new(),
+                        in_pcall: self.in_pcall,
+                    },
+                    line,
+                );
+                let d = self.deferred;
+                self.deferred = true;
+                for a in args {
+                    match path_text(a) {
+                        Some(p) if self.view.functions.contains_key(&p) => {
+                            self.follow(&p, line, false);
+                        }
+                        _ => self.expr(a),
+                    }
+                }
+                self.deferred = d;
+                return;
+            }
+            _ => {}
+        }
+        self.emit(
+            Kind::Call {
+                name: name.clone(),
+                method: false,
+                receiver: String::new(),
+                in_pcall: self.in_pcall,
+            },
+            line,
+        );
+        for a in args {
+            self.expr(a);
+        }
+        if !name.is_empty() {
+            self.follow(&name, line, false);
+        }
+    }
+
+    /// The function `pcall` / `xpcall` runs: an inline function, a same-script
+    /// function, or a method reference (`pcall(store.SetAsync, store, key, value)`).
+    fn protected(&mut self, f: &'a Expression, line: usize) {
+        match strip(f) {
+            Expression::Function(func) => {
+                let p = self.in_pcall;
+                self.in_pcall = true;
+                self.body(func.body());
+                self.in_pcall = p;
+            }
+            other => {
+                let Some(path) = path_text(other) else {
+                    self.expr(other);
+                    return;
+                };
+                if self.follow(&path, line, true) {
+                    return;
+                }
+                let (receiver, method) = match path.rsplit_once('.') {
+                    Some((r, m)) => (r.to_string(), m.to_string()),
+                    None => (String::new(), path.clone()),
+                };
+                self.emit(
+                    Kind::Call {
+                        name: method,
+                        method: !receiver.is_empty(),
+                        receiver,
+                        in_pcall: true,
+                    },
+                    line,
+                );
+            }
+        }
+    }
+}
+
+fn var_root(v: &Var) -> Option<String> {
+    match v {
+        Var::Name(n) => Some(ident(n)),
+        Var::Expression(ve) => match ve.prefix() {
+            Prefix::Name(n) => Some(ident(n)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn collect_roots(e: &Expression, out: &mut Vec<String>) {
+    match e {
+        Expression::Var(v) => out.extend(var_root(v)),
+        Expression::FunctionCall(call) => {
+            if let Prefix::Name(n) = call.prefix() {
+                out.push(ident(n));
+            }
+            for s in call.suffixes() {
+                if let Suffix::Call(Call::AnonymousCall(a)) = s {
+                    for arg in args_of(a) {
+                        collect_roots(arg, out);
+                    }
+                }
+            }
+        }
+        Expression::Parentheses { expression, .. }
+        | Expression::TypeAssertion { expression, .. }
+        | Expression::UnaryOperator { expression, .. } => collect_roots(expression, out),
+        Expression::BinaryOperator { lhs, rhs, .. } => {
+            collect_roots(lhs, out);
+            collect_roots(rhs, out);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(src: &str) -> StructAnalysis {
+        analyze(src, "ServerScriptService/Test").expect("parses")
+    }
+
+    fn hits(src: &str, rule: StructRule) -> Vec<usize> {
+        run(src)
+            .findings
+            .iter()
+            .filter(|f| f.rule == rule)
+            .map(|f| f.line)
+            .collect()
+    }
+
+    #[test]
+    fn race_needs_a_lock_before_the_first_yield() {
+        let unlocked = "Claim.OnServerEvent:Connect(function(player)\n    local data = Store:GetAsync(player.UserId)\n    task.wait(1)\nend)\n";
+        assert_eq!(hits(unlocked, StructRule::Race), vec![2]);
+
+        let locked = "local busy = {}\nClaim.OnServerEvent:Connect(function(player)\n    if busy[player] then return end\n    busy[player] = true\n    task.wait(1)\n    busy[player] = nil\nend)\n";
+        assert!(hits(locked, StructRule::Race).is_empty());
+
+        // A lock taken after the yield does not count.
+        let late = "local held = {}\nClaim.OnServerEvent:Connect(function(player)\n    task.wait(1)\n    if held[player] then return end\n    held[player] = true\nend)\n";
+        assert_eq!(hits(late, StructRule::Race), vec![3]);
+
+        // A local in the handler is per call, so it is no lock.
+        let local_flag = "Claim.OnServerEvent:Connect(function(player)\n    local done = false\n    if done then return end\n    done = true\n    task.wait(1)\nend)\n";
+        assert_eq!(hits(local_flag, StructRule::Race), vec![5]);
+
+        // A lock in another handler no longer silences this one.
+        let other = "local debounce = {}\nOther.OnServerEvent:Connect(function(player)\n    debounce[player] = true\nend)\nTrade.OnServerEvent:Connect(function(player)\n    task.wait(1)\nend)\n";
+        assert_eq!(hits(other, StructRule::Race), vec![6]);
+
+        // A helper that acquires a lock, and a yield inside a helper reported at the call.
+        let helper = "local function acquireLock(p) return true end\nRedeem.OnServerEvent:Connect(function(player)\n    if not acquireLock(player) then return end\n    task.wait(1)\nend)\n";
+        assert!(hits(helper, StructRule::Race).is_empty());
+        let yield_helper = "local function save(p)\n    Store:SetAsync(p.UserId, 1)\nend\nTrade.OnServerEvent:Connect(function(player)\n    save(player)\nend)\n";
+        assert_eq!(hits(yield_helper, StructRule::Race), vec![5]);
+
+        // Handlers that are not trades or rewards are out of scope.
+        let shop = "Buy.OnServerEvent:Connect(function(player)\n    task.wait(1)\nend)\n";
+        assert!(hits(shop, StructRule::Race).is_empty());
+    }
+
+    #[test]
+    fn distance_is_checked_per_handler_and_prompts_are_skipped() {
+        let missing = "OpenChest.OnServerEvent:Connect(function(player, chest)\n    Inventory.Grant(player, chest.Loot)\nend)\n";
+        assert_eq!(hits(missing, StructRule::Distance), vec![1]);
+
+        let checked = "OpenChest.OnServerEvent:Connect(function(player, chest)\n    if (player.Character.HumanoidRootPart.Position - chest.Position).Magnitude > 10 then return end\n    Inventory.Grant(player, chest.Loot)\nend)\n";
+        assert!(hits(checked, StructRule::Distance).is_empty());
+
+        let helper = "local function inRange(p, c)\n    return p:DistanceFromCharacter(c.Position) < 10\nend\nCollect.OnServerEvent:Connect(function(player, coin)\n    if not inRange(player, coin) then return end\nend)\n";
+        assert!(hits(helper, StructRule::Distance).is_empty());
+
+        // A distance check in one handler does not cover another.
+        let two = "A.OnServerEvent:Connect(function(p, c)\n    local d = (p.Character:GetPivot().Position - c.Position).Magnitude\nend)\nPickup.OnServerEvent:Connect(function(p, item)\n    item:Destroy()\nend)\n";
+        assert_eq!(hits(two, StructRule::Distance), vec![4]);
+
+        let prompt = "chest.ProximityPrompt.Triggered:Connect(function(player)\n    Inventory.Grant(player, 'Gold')\nend)\n";
+        assert!(hits(prompt, StructRule::Distance).is_empty());
+    }
+
+    #[test]
+    fn datastore_writes_need_their_own_pcall() {
+        let src = "local DS = game:GetService(\"DataStoreService\"):GetDataStore(\"P\")\nlocal Map = game:GetService(\"MemoryStoreService\"):GetSortedMap(\"M\")\nR.OnServerEvent:Connect(function(player, v)\n    local ok = pcall(function()\n        DS:SetAsync(\"a\", v)\n    end)\n    pcall(DS.SetAsync, DS, \"b\", v)\n    DS:UpdateAsync(\"c\", function(old) return v end)\n    Map:SetAsync(\"m\", v, 60)\nend)\n";
+        let a = run(src);
+        let ds: Vec<_> = a
+            .findings
+            .iter()
+            .filter(|f| f.rule == StructRule::DataStorePcall)
+            .collect();
+        assert_eq!(ds.len(), 1, "{ds:?}");
+        assert_eq!(ds[0].line, 8);
+        assert_eq!(ds[0].method.as_deref(), Some("UpdateAsync"));
+
+        // A write in a helper is reported at the handler's call; a helper run under
+        // pcall is protected.
+        let helper = "local DS = game:GetService(\"DataStoreService\"):GetDataStore(\"P\")\nlocal function save(p) DS:SetAsync(p.UserId, 1) end\nR.OnServerEvent:Connect(function(player)\n    pcall(save, player)\n    save(player)\nend)\n";
+        assert_eq!(hits(helper, StructRule::DataStorePcall), vec![5]);
+    }
+
+    #[test]
+    fn receipt_must_read_purchase_id_inside_the_callback() {
+        let missing = "local MPS = game:GetService(\"MarketplaceService\")\nlocal function grant(info) print(info.ProductId) end\nMPS.ProcessReceipt = function(info)\n    grant(info)\n    return Enum.ProductPurchaseDecision.PurchaseGranted\nend\nlocal log = {PurchaseId = true}\n";
+        assert_eq!(run(missing).receipt, Receipt::Checked(vec![3]));
+
+        let ok = "local MPS = game:GetService(\"MarketplaceService\")\nlocal function processReceipt(info)\n    local key = info.PurchaseId\n    return Enum.ProductPurchaseDecision.PurchaseGranted\nend\nMPS.ProcessReceipt = processReceipt\n";
+        assert_eq!(run(ok).receipt, Receipt::Checked(vec![]));
+
+        let declared = "function MarketplaceService.ProcessReceipt(info)\n    return Enum.ProductPurchaseDecision.PurchaseGranted\nend\n";
+        assert_eq!(run(declared).receipt, Receipt::Checked(vec![1]));
+
+        let unknown = "MPS.ProcessReceipt = Handlers.receipt\n";
+        assert_eq!(run(unknown).receipt, Receipt::Unresolved);
+        assert_eq!(run("print(1)\n").receipt, Receipt::Absent);
+    }
+
+    #[test]
+    fn unresolved_handler_marks_handlers_incomplete() {
+        let a = run("R.OnServerEvent:Connect(Handlers.onFire)\n");
+        assert!(!a.handlers_complete);
+    }
+}
