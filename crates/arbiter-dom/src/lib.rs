@@ -372,6 +372,52 @@ pub(crate) fn load_model_dom(
     Ok((dom, binary))
 }
 
+/// Decodes a place or model file with every instance and property kept.
+pub(crate) fn load_full_model_dom(path: &Path) -> Result<WeakDom, DomError> {
+    let bytes = fs::read(path)?;
+    if bytes.starts_with(b"<roblox!") {
+        rbx_binary::from_reader(bytes.as_slice()).map_err(|e| DomError::Binary(e.to_string()))
+    } else {
+        rbx_xml::from_reader_default(bytes.as_slice()).map_err(|e| DomError::Xml(e.to_string()))
+    }
+}
+
+/// The whole instance tree of a place file or Rojo project, with every property, for
+/// running the game (`arbiter-runtime`). Unlike [`ProjectGraph::load`] nothing is
+/// pruned and nothing is cached. Plain folders and single scripts have no instance
+/// tree beyond their scripts, so they return `Ok(None)`; build one from the
+/// [`ProjectGraph`] instead.
+pub fn load_full_dom(path: &Path) -> Result<Option<WeakDom>, DomError> {
+    if !path.exists() {
+        return Err(DomError::NotFound(path.to_path_buf()));
+    }
+    let project_file = if path.is_dir() {
+        let f = path.join("default.project.json");
+        if !f.is_file() {
+            return Ok(None);
+        }
+        f
+    } else {
+        path.to_path_buf()
+    };
+    let is_project_file = project_file
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".project.json"));
+    if is_project_file {
+        return rojo::build_with(&project_file, None, true).map(|b| Some(b.dom));
+    }
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "rbxl" | "rbxm" | "rbxlx" | "rbxmx" => load_full_model_dom(path).map(Some),
+        _ => Ok(None),
+    }
+}
+
 /// Whether code under this instance can only ever run on a client: a LocalScript, a
 /// Script whose RunContext is Client, or `StarterPlayer/StarterPlayerScripts` (copied into
 /// each player's PlayerScripts, which the server never runs). ModuleScripts below such an

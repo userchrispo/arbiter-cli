@@ -56,6 +56,8 @@ pub(crate) struct RojoBuild {
 
 struct Builder<'c> {
     cache: Option<&'c Cache>,
+    /// Keep every instance of model files, not just the scanner's pruned view.
+    full_models: bool,
     dom: WeakDom,
     disk_paths: HashMap<Ref, PathBuf>,
     warnings: Vec<String>,
@@ -73,6 +75,16 @@ struct Scope<'a> {
 }
 
 pub(crate) fn build(project_file: &Path, cache: Option<&Cache>) -> Result<RojoBuild, DomError> {
+    build_with(project_file, cache, false)
+}
+
+/// Like [`build`]; with `full_models`, model files keep every instance and property
+/// (the runtime needs map parts and their CFrames, not only scripts and remotes).
+pub(crate) fn build_with(
+    project_file: &Path,
+    cache: Option<&Cache>,
+    full_models: bool,
+) -> Result<RojoBuild, DomError> {
     let project = read_project(project_file)?;
     let project_name = project
         .get("name")
@@ -81,6 +93,7 @@ pub(crate) fn build(project_file: &Path, cache: Option<&Cache>) -> Result<RojoBu
         .to_string();
     let mut b = Builder {
         cache,
+        full_models,
         dom: WeakDom::new(InstanceBuilder::new("DataModel")),
         disk_paths: HashMap::new(),
         warnings: Vec::new(),
@@ -472,6 +485,7 @@ impl Builder<'_> {
             .min(pending.len());
         let next = std::sync::atomic::AtomicUsize::new(0);
         let cache = self.cache;
+        let full = self.full_models;
         let mut loaded: Vec<Option<WeakDom>> = Vec::new();
         loaded.resize_with(pending.len(), || None);
         let results = std::sync::Mutex::new(&mut loaded);
@@ -482,7 +496,11 @@ impl Builder<'_> {
                     let Some((_, path)) = pending.get(i) else {
                         break;
                     };
-                    let dom = crate::load_model_dom(path, cache).ok().map(|(d, _)| d);
+                    let dom = if full {
+                        crate::load_full_model_dom(path).ok()
+                    } else {
+                        crate::load_model_dom(path, cache).ok().map(|(d, _)| d)
+                    };
                     if let Ok(mut r) = results.lock() {
                         r[i] = dom;
                     }
