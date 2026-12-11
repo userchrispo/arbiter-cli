@@ -1,6 +1,6 @@
-use arbiter_dom::ProjectGraph;
+use arbiter_dom::{ExecContext, ProjectGraph};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AdapterKind {
@@ -25,6 +25,20 @@ pub struct SchemaField {
     pub wire_type: String,
 }
 
+/// Where a surface was discovered, which decides how the Coverage Ledger judges it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SurfaceOrigin {
+    /// Server code that handles client input at `line` (a `Connect`, `OnServerInvoke`,
+    /// Knit `.Client` method, ByteNet `listen` or Zap `SetCallback`).
+    #[default]
+    Handler,
+    /// A declaration with no handling code at this location: Blink/Zap IDL events,
+    /// ByteNet packet/query definitions and Flamework event definitions.
+    Definition,
+    /// A remote/prompt instance in the place file that no script handler matched.
+    Instance,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveredRemote {
     pub name: String,
@@ -35,6 +49,12 @@ pub struct DiscoveredRemote {
     pub uses_binary_buffer: bool,
     #[serde(default)]
     pub schema_fields: Vec<SchemaField>,
+    #[serde(default)]
+    pub origin: SurfaceOrigin,
+    /// [`arbiter_dom::ScriptUnit::id`] of the script the surface was found in
+    /// (empty for IDL files and place instances).
+    #[serde(default)]
+    pub script_id: String,
 }
 
 pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
@@ -63,65 +83,87 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
         );
     }
 
-    // 3. Scan Luau scripts for Raw RemoteEvent, ByteNet/ByteNet-Max, Knit, Zap, Flamework, ProximityPrompt, ClickDetector, TeleportData
+    // 3. Scan server-side Luau for handlers and network definitions. Client scripts
+    // cannot host server surfaces, and disabled scripts never run.
     for script in &graph.scripts {
+        if script.disabled || script.exec_context == ExecContext::Client {
+            continue;
+        }
         let lines: Vec<&str> = script.source.lines().collect();
+        let aliases = collect_instance_aliases(&lines);
+        let resolve = |raw: String| aliases.get(&raw).cloned().unwrap_or(raw);
+        let mut push = |name: String,
+                        adapter: AdapterKind,
+                        origin: SurfaceOrigin,
+                        idx: usize,
+                        params: Vec<String>,
+                        uses_binary_buffer: bool,
+                        schema_fields: Vec<SchemaField>| {
+            seen_names.insert(name.clone());
+            found.push(DiscoveredRemote {
+                name,
+                adapter,
+                source_path: script.roblox_path.clone(),
+                line: idx + 1,
+                params,
+                uses_binary_buffer,
+                schema_fields,
+                origin,
+                script_id: script.id.clone(),
+            });
+        };
         for (idx, line) in lines.iter().enumerate() {
             let trimmed = line.trim();
             if trimmed.starts_with("--") {
                 continue;
             }
+            let handler = SurfaceOrigin::Handler;
 
-            if trimmed.contains(".OnServerEvent:Connect") {
-                let name = extract_prefix_ident(trimmed, ".OnServerEvent");
-                let params = extract_function_params(trimmed);
-                seen_names.insert(name.clone());
-                found.push(DiscoveredRemote {
+            if trimmed.contains(".OnServerEvent:Connect") || trimmed.contains(".OnServerEvent:Once")
+            {
+                let name = resolve(surface_name_before(trimmed, ".OnServerEvent"));
+                push(
                     name,
-                    adapter: AdapterKind::RawRemoteEvent,
-                    source_path: script.roblox_path.clone(),
-                    line: idx + 1,
-                    params,
-                    uses_binary_buffer: false,
-                    schema_fields: Vec::new(),
-                });
+                    AdapterKind::RawRemoteEvent,
+                    handler,
+                    idx,
+                    extract_function_params(trimmed),
+                    false,
+                    Vec::new(),
+                );
             } else if trimmed.contains(".OnServerInvoke") && trimmed.contains('=') {
-                let name = extract_prefix_ident(trimmed, ".OnServerInvoke");
-                let params = extract_function_params(trimmed);
-                seen_names.insert(name.clone());
-                found.push(DiscoveredRemote {
+                let name = resolve(surface_name_before(trimmed, ".OnServerInvoke"));
+                push(
                     name,
-                    adapter: AdapterKind::RawRemoteFunction,
-                    source_path: script.roblox_path.clone(),
-                    line: idx + 1,
-                    params,
-                    uses_binary_buffer: false,
-                    schema_fields: Vec::new(),
-                });
+                    AdapterKind::RawRemoteFunction,
+                    handler,
+                    idx,
+                    extract_function_params(trimmed),
+                    false,
+                    Vec::new(),
+                );
             } else if trimmed.contains(".Triggered:Connect") {
-                let name = extract_prefix_ident(trimmed, ".Triggered");
-                seen_names.insert(name.clone());
-                found.push(DiscoveredRemote {
+                let name = resolve(surface_name_before(trimmed, ".Triggered"));
+                push(
                     name,
-                    adapter: AdapterKind::ProximityPrompt,
-                    source_path: script.roblox_path.clone(),
-                    line: idx + 1,
-                    params: extract_function_params(trimmed),
-                    uses_binary_buffer: false,
-                    schema_fields: Vec::new(),
-                });
+                    AdapterKind::ProximityPrompt,
+                    handler,
+                    idx,
+                    extract_function_params(trimmed),
+                    false,
+                    Vec::new(),
+                );
             } else if trimmed.contains(".MouseClick:Connect") {
-                let name = extract_prefix_ident(trimmed, ".MouseClick");
-                seen_names.insert(name.clone());
-                found.push(DiscoveredRemote {
+                let name = resolve(surface_name_before(trimmed, ".MouseClick"));
+                push(
                     name,
-                    adapter: AdapterKind::ClickDetector,
-                    source_path: script.roblox_path.clone(),
-                    line: idx + 1,
-                    params: extract_function_params(trimmed),
-                    uses_binary_buffer: false,
-                    schema_fields: Vec::new(),
-                });
+                    AdapterKind::ClickDetector,
+                    handler,
+                    idx,
+                    extract_function_params(trimmed),
+                    false,
+                    Vec::new(),
+                );
             } else if trimmed.contains(".DragStart:Connect")
                 || trimmed.contains(".DragContinue:Connect")
             {
@@ -130,48 +172,54 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
                 } else {
                     ".DragContinue"
                 };
-                let name = extract_prefix_ident(trimmed, marker);
-                seen_names.insert(name.clone());
-                found.push(DiscoveredRemote {
+                let name = resolve(surface_name_before(trimmed, marker));
+                push(
                     name,
-                    adapter: AdapterKind::DragDetector,
-                    source_path: script.roblox_path.clone(),
-                    line: idx + 1,
-                    params: extract_function_params(trimmed),
-                    uses_binary_buffer: false,
-                    schema_fields: Vec::new(),
-                });
+                    AdapterKind::DragDetector,
+                    handler,
+                    idx,
+                    extract_function_params(trimmed),
+                    false,
+                    Vec::new(),
+                );
             } else if trimmed.contains("ByteNetMax.defineQuery") || trimmed.contains("defineQuery(")
             {
                 let name =
                     extract_assignment_name(trimmed).unwrap_or_else(|| "ByteNetMaxQuery".into());
                 let schema_fields = extract_bytenet_fields(&lines, idx);
-                seen_names.insert(name.clone());
-                found.push(DiscoveredRemote {
+                push(
                     name,
-                    adapter: AdapterKind::ByteNetMax,
-                    source_path: script.roblox_path.clone(),
-                    line: idx + 1,
-                    params: extract_function_params(trimmed),
-                    uses_binary_buffer: true,
+                    AdapterKind::ByteNetMax,
+                    SurfaceOrigin::Definition,
+                    idx,
+                    Vec::new(),
+                    true,
                     schema_fields,
-                });
-            } else if trimmed.contains("ByteNet.definePacket")
-                || trimmed.contains(".listen(function")
-            {
+                );
+            } else if trimmed.contains("ByteNet.definePacket") {
                 let name =
                     extract_assignment_name(trimmed).unwrap_or_else(|| "ByteNetPacket".into());
                 let schema_fields = extract_bytenet_fields(&lines, idx);
-                seen_names.insert(name.clone());
-                found.push(DiscoveredRemote {
+                push(
                     name,
-                    adapter: AdapterKind::ByteNet,
-                    source_path: script.roblox_path.clone(),
-                    line: idx + 1,
-                    params: extract_function_params(trimmed),
-                    uses_binary_buffer: true,
+                    AdapterKind::ByteNet,
+                    SurfaceOrigin::Definition,
+                    idx,
+                    Vec::new(),
+                    true,
                     schema_fields,
-                });
+                );
+            } else if trimmed.contains(".listen(function") || trimmed.contains(".listen(") {
+                let name = resolve(surface_name_before(trimmed, ".listen("));
+                push(
+                    name,
+                    AdapterKind::ByteNet,
+                    handler,
+                    idx,
+                    extract_function_params(trimmed),
+                    true,
+                    Vec::new(),
+                );
             } else if trimmed.contains(".Client:") && trimmed.contains("function") {
                 let name = trimmed
                     .split(".Client:")
@@ -180,59 +228,50 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
                     .unwrap_or("KnitMethod")
                     .trim()
                     .to_string();
-                seen_names.insert(name.clone());
-                found.push(DiscoveredRemote {
+                push(
                     name,
-                    adapter: AdapterKind::KnitService,
-                    source_path: script.roblox_path.clone(),
-                    line: idx + 1,
-                    params: extract_function_params(trimmed),
-                    uses_binary_buffer: false,
-                    schema_fields: Vec::new(),
-                });
-            } else if trimmed.contains("Zap.") && trimmed.contains(".SetCallback") {
-                let name = trimmed
-                    .split("Zap.")
-                    .nth(1)
-                    .and_then(|s| s.split('.').next())
-                    .unwrap_or("ZapEvent")
-                    .to_string();
-                seen_names.insert(name.clone());
-                found.push(DiscoveredRemote {
+                    AdapterKind::KnitService,
+                    handler,
+                    idx,
+                    extract_function_params(trimmed),
+                    false,
+                    Vec::new(),
+                );
+            } else if trimmed.contains(".SetCallback(") {
+                let name = resolve(surface_name_before(trimmed, ".SetCallback("));
+                push(
                     name,
-                    adapter: AdapterKind::Zap,
-                    source_path: script.roblox_path.clone(),
-                    line: idx + 1,
-                    params: extract_function_params(trimmed),
-                    uses_binary_buffer: true,
-                    schema_fields: Vec::new(),
-                });
+                    AdapterKind::Zap,
+                    handler,
+                    idx,
+                    extract_function_params(trimmed),
+                    true,
+                    Vec::new(),
+                );
             } else if trimmed.contains("Networking.createEvent")
                 || trimmed.contains("EventMiddleware")
             {
                 let name =
                     extract_assignment_name(trimmed).unwrap_or_else(|| "FlameworkEvent".into());
-                seen_names.insert(name.clone());
-                found.push(DiscoveredRemote {
+                push(
                     name,
-                    adapter: AdapterKind::Flamework,
-                    source_path: script.roblox_path.clone(),
-                    line: idx + 1,
-                    params: extract_function_params(trimmed),
-                    uses_binary_buffer: false,
-                    schema_fields: Vec::new(),
-                });
+                    AdapterKind::Flamework,
+                    SurfaceOrigin::Definition,
+                    idx,
+                    extract_function_params(trimmed),
+                    false,
+                    Vec::new(),
+                );
             } else if trimmed.contains("GetJoinData") && trimmed.contains("TeleportData") {
-                seen_names.insert("TeleportData".into());
-                found.push(DiscoveredRemote {
-                    name: "TeleportData".into(),
-                    adapter: AdapterKind::TeleportData,
-                    source_path: script.roblox_path.clone(),
-                    line: idx + 1,
-                    params: vec!["teleportData".into()],
-                    uses_binary_buffer: false,
-                    schema_fields: Vec::new(),
-                });
+                push(
+                    "TeleportData".into(),
+                    AdapterKind::TeleportData,
+                    handler,
+                    idx,
+                    vec!["teleportData".into()],
+                    false,
+                    Vec::new(),
+                );
             }
         }
     }
@@ -259,6 +298,8 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
             params: Vec::new(),
             uses_binary_buffer: false,
             schema_fields: Vec::new(),
+            origin: SurfaceOrigin::Instance,
+            script_id: String::new(),
         });
     }
 
@@ -322,6 +363,8 @@ fn parse_idl_file(
                 },
                 uses_binary_buffer: true,
                 schema_fields: fields,
+                origin: SurfaceOrigin::Definition,
+                script_id: String::new(),
             });
         }
         i += 1;
@@ -365,14 +408,82 @@ fn extract_bytenet_fields(lines: &[&str], start_idx: usize) -> Vec<SchemaField> 
     fields
 }
 
-fn extract_prefix_ident(line: &str, marker: &str) -> String {
-    let before = line.split(marker).next().unwrap_or("").trim();
-    before
+/// Name of the instance expression directly before `marker`:
+/// `Remotes.BuyItem.OnServerEvent` -> `BuyItem`,
+/// `Remotes:WaitForChild("BuyItem").OnServerEvent` -> `BuyItem`,
+/// `Remotes["Buy Item"].OnServerEvent` -> `Buy Item`.
+fn surface_name_before(line: &str, marker: &str) -> String {
+    let before = line.split(marker).next().unwrap_or("").trim_end();
+    instance_name_of(before).unwrap_or_else(|| "Remote".to_string())
+}
+
+/// Last instance name referenced by an expression such as `a.b.c`,
+/// `a:WaitForChild("c")`, `a:FindFirstChild("c", true)` or `a["c"]`.
+fn instance_name_of(expr: &str) -> Option<String> {
+    let expr = expr.trim();
+    if let Some(inner) = expr.strip_suffix(')') {
+        for call in [
+            ":WaitForChild(",
+            ":FindFirstChild(",
+            ":FindFirstChildOfClass(",
+        ] {
+            if let Some(pos) = inner.rfind(call) {
+                return first_string_literal(&inner[pos + call.len()..]);
+            }
+        }
+        return None;
+    }
+    if let Some(inner) = expr.strip_suffix(']') {
+        let open = inner.rfind('[')?;
+        return first_string_literal(&inner[open + 1..]);
+    }
+    let last = expr
         .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
         .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Remote")
-        .to_string()
+        .filter(|s| !s.is_empty())?;
+    Some(last.to_string())
+}
+
+fn first_string_literal(s: &str) -> Option<String> {
+    let s = s.trim_start();
+    let quote = s.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let body = &s[1..];
+    let end = body.find(quote)?;
+    Some(body[..end].to_string())
+}
+
+/// Maps `local x = <instance path>` aliases to the instance name they point at, so
+/// `local buy = Remotes:WaitForChild("BuyItem")` + `buy.OnServerEvent` is recognised
+/// as the `BuyItem` remote instead of an unrelated surface called `buy`.
+fn collect_instance_aliases(lines: &[&str]) -> HashMap<String, String> {
+    let mut aliases = HashMap::new();
+    for line in lines {
+        let Some(rest) = line.trim().strip_prefix("local ") else {
+            continue;
+        };
+        let Some((lhs, rhs)) = rest.split_once('=') else {
+            continue;
+        };
+        let lhs = lhs.split(':').next().unwrap_or("").trim();
+        if lhs.is_empty() || !lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            continue;
+        }
+        let rhs = rhs.trim().trim_end_matches(';').trim_end();
+        // Only plain instance paths (`a.b`, `a:WaitForChild("b")`, `a["b"]`), never
+        // expressions or function values.
+        let is_path = (rhs.contains('.') || rhs.contains(':') || rhs.contains('['))
+            && !rhs.starts_with("function")
+            && !rhs.split('"').step_by(2).any(|code| code.contains(' '));
+        if !is_path {
+            continue;
+        }
+        if let Some(name) = instance_name_of(rhs) {
+            if name != lhs {
+                aliases.insert(lhs.to_string(), name);
+            }
+        }
+    }
+    aliases
 }
 
 fn extract_assignment_name(line: &str) -> Option<String> {
@@ -463,5 +574,88 @@ ChestPrompt.Triggered:Connect(function(player) end)
         assert!(remotes
             .iter()
             .any(|r| r.name == "ChestPrompt" && r.adapter == AdapterKind::ProximityPrompt));
+        let packet = remotes.iter().find(|r| r.name == "MovePacket").unwrap();
+        assert_eq!(packet.origin, SurfaceOrigin::Definition);
+        let buy = remotes.iter().find(|r| r.name == "BuyItem").unwrap();
+        assert_eq!(
+            (buy.origin, buy.script_id.as_str()),
+            (SurfaceOrigin::Handler, "1")
+        );
+    }
+
+    fn graph_with(scripts: Vec<ScriptUnit>, remotes: Vec<arbiter_dom::RemoteNode>) -> ProjectGraph {
+        ProjectGraph {
+            target_name: "test".into(),
+            source_format: "test".into(),
+            scripts,
+            remotes,
+            blink_files: Vec::new(),
+            zap_files: Vec::new(),
+            server_authority: false,
+            config: ArbiterConfig::default(),
+        }
+    }
+
+    fn server_script(id: &str, source: &str, ctx: ExecContext) -> ScriptUnit {
+        ScriptUnit {
+            id: id.into(),
+            name: "S".into(),
+            roblox_path: format!("ServerScriptService/S{id}"),
+            disk_path: None,
+            exec_context: ctx,
+            source: source.into(),
+            top_service: "ServerScriptService".into(),
+            disabled: false,
+            is_in_workspace: false,
+        }
+    }
+
+    #[test]
+    fn aliased_remotes_resolve_to_their_instance_names() {
+        let src = r#"
+local Remotes = game:GetService("ReplicatedStorage"):WaitForChild("Remotes")
+local buy = Remotes:WaitForChild("BuyItem")
+local sell = Remotes.SellItem
+local trade = Remotes["Trade Offer"]
+buy.OnServerEvent:Connect(function(player, id) end)
+sell.OnServerEvent:Connect(function(player, id) end)
+trade.OnServerEvent:Once(function(player, id) end)
+Remotes:WaitForChild("Gift").OnServerEvent:Connect(function(player, id) end)
+packets.move.listen(function(data, player) end)
+"#;
+        let graph = graph_with(
+            vec![server_script("1", src, ExecContext::Server)],
+            Vec::new(),
+        );
+        let names: Vec<String> = discover_remotes(&graph)
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        assert_eq!(
+            names,
+            ["BuyItem", "SellItem", "Trade Offer", "Gift", "move"]
+        );
+    }
+
+    #[test]
+    fn instances_without_handlers_and_client_scripts_are_classified() {
+        let client = server_script(
+            "2",
+            "Prompt.Triggered:Connect(function() end)",
+            ExecContext::Client,
+        );
+        let remote = arbiter_dom::RemoteNode {
+            name: "Orphan".into(),
+            class_name: "RemoteEvent".into(),
+            roblox_path: "ReplicatedStorage/Orphan".into(),
+        };
+        let graph = graph_with(vec![client], vec![remote]);
+        let remotes = discover_remotes(&graph);
+        assert_eq!(
+            remotes.len(),
+            1,
+            "client-side prompt handlers are not server surfaces"
+        );
+        assert_eq!(remotes[0].origin, SurfaceOrigin::Instance);
     }
 }
