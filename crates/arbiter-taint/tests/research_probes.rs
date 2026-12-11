@@ -349,3 +349,31 @@ fn knit_remote_signal_handlers_are_client_surfaces() {
         f.remaining_taint
     );
 }
+
+// -- ARB-006: PurchaseGranted only after the save succeeded ---------------------------
+
+fn granted_after_failed_save(name: &str) -> Vec<usize> {
+    let report = scan(name);
+    rule(&report, "ARB-006")
+        .into_iter()
+        .filter(|f| f.title == "Receipt granted after a failed save")
+        .map(|f| f.line)
+        .collect()
+}
+
+#[test]
+fn receipts_return_granted_only_after_a_successful_save() {
+    // The save throws, the gems stay in memory, and Roblox closes the receipt: the
+    // player paid and loses the gems when they rejoin.
+    assert_eq!(
+        granted_after_failed_save("receipt_granted_on_failure.server.luau"),
+        vec![17]
+    );
+    // The pcall's result is thrown away, so a failed save still returns Granted.
+    assert_eq!(
+        granted_after_failed_save("receipt_unchecked_save.server.luau"),
+        vec![15]
+    );
+    assert!(granted_after_failed_save("receipt_save_checked.server.luau").is_empty());
+    assert!(granted_after_failed_save("bind_receipt_checked.server.luau").is_empty());
+}

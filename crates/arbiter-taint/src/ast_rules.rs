@@ -20,6 +20,9 @@
 //!   grants value or performs a pickup needs its own distance check.
 //! - **ARB-006.** A `ProcessReceipt` or `BindReceiptHandler` callback (or a function it
 //!   calls) never reads `PurchaseId` (or, for Robux transfers, `TransferRequestId`).
+//!   Separately, a receipt callback that returns `PurchaseGranted` (or
+//!   `ReceiptDecision.Processed`) inside the failure branch of a pcall'd save, or after
+//!   a pcall'd save whose result it never checks.
 //! - **ARB-022.** A `PromptProductPurchaseFinished` / `PromptPurchaseFinished` handler
 //!   that grants anything (the client can fake those events), or a
 //!   `PromptGamePassPurchaseFinished` handler that grants without calling
@@ -101,6 +104,8 @@ pub(crate) struct StructAnalysis {
     /// ARB-022 findings. They come from MarketplaceService signal handlers, not from
     /// remote handlers, so they do not depend on `handlers_complete`.
     pub purchase: Vec<StructFinding>,
+    /// Lines of receipt returns that grant after a failed or unchecked save.
+    pub granted_unsaved: Vec<usize>,
 }
 
 /// Parses `src` (the script at `script_path`) and evaluates the structural rules.
@@ -206,12 +211,130 @@ fn analyze_ast(
     };
 
     let purchase = purchase_findings(&view, &facts);
+    let mut granted_unsaved = Vec::new();
+    for (_, cb) in &facts.receipts {
+        let body = match cb {
+            Callback::Body(b) => Some(*b),
+            Callback::Named(n) => view.functions.get(n).copied(),
+            Callback::Unknown => None,
+        };
+        if let Some(body) = body {
+            let mut scan = SaveOrder::default();
+            scan.block(body.block(), false);
+            granted_unsaved.extend(scan.lines);
+        }
+    }
+    granted_unsaved.sort_unstable();
+    granted_unsaved.dedup();
 
     StructAnalysis {
         handlers_complete,
         findings,
         receipt,
         purchase,
+        granted_unsaved,
+    }
+}
+
+/// Finds receipt returns that tell Roblox the purchase is done when the save behind it
+/// failed: `PurchaseGranted` inside `if not ok then` after `local ok = pcall(save)`,
+/// or after a pcall'd save whose result is dropped. Roblox then never redelivers the
+/// receipt, so the player paid and loses what was granted in memory.
+#[derive(Default)]
+struct SaveOrder {
+    /// Names holding the success flag of a pcall'd save.
+    status: HashSet<String>,
+    lines: Vec<usize>,
+}
+
+fn saves(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    ["setasync", "updateasync", "incrementasync", "save"]
+        .iter()
+        .any(|w| low.contains(w))
+}
+
+/// `pcall(...)` / `xpcall(...)` whose arguments perform a save.
+fn pcall_save(e: &Expression) -> bool {
+    match strip(e) {
+        Expression::FunctionCall(call) => pcall_save_call(call),
+        _ => false,
+    }
+}
+
+fn pcall_save_call(call: &full_moon::ast::FunctionCall) -> bool {
+    let Prefix::Name(n) = call.prefix() else {
+        return false;
+    };
+    matches!(ident(n).as_str(), "pcall" | "xpcall") && saves(&call.to_string())
+}
+
+fn grants_receipt(e: &Expression) -> bool {
+    let text = e.to_string();
+    let t = text.trim();
+    t.ends_with("PurchaseGranted") || t.ends_with("ReceiptDecision.Processed")
+}
+
+impl SaveOrder {
+    /// `failing`: this block runs only when a save failed. `unchecked` is tracked per
+    /// block: a dropped pcall'd save taints the statements after it.
+    fn block(&mut self, block: &Block, failing: bool) {
+        let mut unchecked = false;
+        for stmt in block.stmts() {
+            match stmt {
+                Stmt::LocalAssignment(la) => {
+                    if la.expressions().iter().next().is_some_and(pcall_save) {
+                        if let Some(first) = la.names().iter().next() {
+                            self.status.insert(ident(first));
+                        }
+                    }
+                }
+                Stmt::FunctionCall(call) => {
+                    if pcall_save_call(call) {
+                        unchecked = true;
+                    }
+                }
+                Stmt::If(i) => {
+                    let (fails, succeeds) = self.save_condition(i.condition());
+                    self.block(i.block(), failing || unchecked || fails);
+                    for ei in i.else_if().into_iter().flatten() {
+                        self.block(ei.block(), failing || unchecked);
+                    }
+                    if let Some(b) = i.else_block() {
+                        self.block(b, failing || unchecked || succeeds);
+                    }
+                }
+                Stmt::Do(d) => self.block(d.block(), failing || unchecked),
+                _ => {}
+            }
+        }
+        if let Some(LastStmt::Return(r)) = block.last_stmt() {
+            if (failing || unchecked) && r.returns().iter().any(grants_receipt) {
+                self.lines.push(line_of(r.token()));
+            }
+        }
+    }
+
+    /// Whether `cond` holds when a save failed (`not ok`, `ok == false`) or when it
+    /// succeeded (`ok`), so its else branch is the failure path.
+    fn save_condition(&self, cond: &Expression) -> (bool, bool) {
+        let text: String = cond
+            .to_string()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for name in &self.status {
+            if text == format!("not {name}")
+                || text == format!("{name} == false")
+                || text == format!("{name} ~= true")
+            {
+                return (true, false);
+            }
+            if text == *name || text == format!("{name} == true") {
+                return (false, true);
+            }
+        }
+        (false, false)
     }
 }
 

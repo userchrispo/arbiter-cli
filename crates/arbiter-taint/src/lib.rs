@@ -1457,6 +1457,16 @@ fn analyze_script(
             }
             _ => check_process_receipt(&clean_script, &lines, ast_verified, findings),
         }
+        for &line in structural.iter().flat_map(|s| &s.granted_unsaved) {
+            findings.push(structural_rule_finding(
+                "ARB-006/save",
+                &clean_script,
+                &lines,
+                line,
+                None,
+                true,
+            ));
+        }
         // ARB-022: grants in MarketplaceService purchase-finished handlers.
         for f in structural.iter().flat_map(|s| &s.purchase) {
             let key = match f.rule {
@@ -2504,6 +2514,14 @@ fn structural_rule_finding(
             "This ProcessReceipt or BindReceiptHandler callback never records or checks the receipt's PurchaseId (TransferRequestId for Robux transfers). Roblox can deliver the same receipt again, even to two servers at once, so the grant repeats.".into(),
             "Record the PurchaseId in saved data (UpdateAsync or a session-locked profile) and skip receipts already recorded; return PurchaseGranted (or Enum.ReceiptDecision.Processed) only after that save succeeds.",
             vec!["NON_IDEMPOTENT_RECEIPT".into()],
+        ),
+        "ARB-006/save" => (
+            "Receipt granted after a failed save".into(),
+            "Economy",
+            Severity::High,
+            "This receipt callback returns PurchaseGranted (or Processed) on a path where its save failed or its result was never checked. Roblox then closes the receipt and never sends it again, so the player paid and loses what was granted when they leave.".into(),
+            "Check the save's result and return Enum.ProductPurchaseDecision.NotProcessedYet (Enum.ReceiptDecision.NotProcessedYet for BindReceiptHandler) when it failed; return PurchaseGranted only after the save succeeded.",
+            vec!["GRANTED_UNSAVED".into()],
         ),
         "ARB-022" => (
             "Purchase granted from a prompt-finished signal".into(),
