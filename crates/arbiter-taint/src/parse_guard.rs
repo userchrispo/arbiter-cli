@@ -59,6 +59,48 @@ pub(crate) fn with_parsed_ast<R: Send>(
     })
 }
 
+/// Like [`with_parsed_ast`] for several sources analyzed together (a script and the
+/// ModuleScripts it requires). A source that nests too deeply or does not parse is
+/// passed as `None`; the rest are parsed on the large-stack thread when any of them
+/// needs it.
+pub(crate) fn with_parsed_asts<R: Send>(
+    srcs: &[&str],
+    analyze: impl FnOnce(&[Option<full_moon::ast::Ast>]) -> R + Send,
+) -> Option<R> {
+    let depths: Vec<usize> = srcs.iter().map(|s| estimate_nesting_depth(s)).collect();
+    let deepest = depths
+        .iter()
+        .copied()
+        .filter(|&d| d <= MAX_PARSE_NESTING)
+        .max()
+        .unwrap_or(0);
+    let run = move || {
+        let asts: Vec<Option<full_moon::ast::Ast>> = srcs
+            .iter()
+            .zip(&depths)
+            .map(|(src, &d)| {
+                if d > MAX_PARSE_NESTING {
+                    None
+                } else {
+                    full_moon::parse(src).ok()
+                }
+            })
+            .collect();
+        analyze(&asts)
+    };
+    if deepest <= INLINE_PARSE_NESTING {
+        return Some(run());
+    }
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("arbiter-luau-parse".into())
+            .stack_size(PARSER_THREAD_STACK)
+            .spawn_scoped(scope, run)
+            .ok()
+            .and_then(|handle| handle.join().ok())
+    })
+}
+
 /// Lexically over-approximates how deeply `full_moon` will recurse on `src`.
 ///
 /// Counts, at every point in the token stream, the sum of:

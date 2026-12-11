@@ -98,17 +98,91 @@ pub(crate) struct AstAnalysis {
     pub findings: Vec<AstFinding>,
 }
 
-/// Parses and analyzes `src`. Returns `None` when it does not parse.
+/// Parses and analyzes `src` on its own. Returns `None` when it does not parse.
+#[cfg(test)]
 pub(crate) fn analyze(src: &str, sanitizers: &[String]) -> Option<AstAnalysis> {
-    let sanitizers = sanitizers.to_vec();
-    crate::parse_guard::with_parsed_ast(src, move |ast| analyze_ast(ast, &sanitizers))
+    analyze_in_project(src, "", sanitizers, &|_| None)
 }
 
-fn analyze_ast(ast: &Ast, sanitizers: &[String]) -> AstAnalysis {
-    let block = ast.nodes();
-    let mut index = ScriptIndex::default();
-    index.collect(block);
+/// Most ModuleScripts followed from one script (directly or through other modules).
+const MAX_MODULES: usize = 16;
 
+/// How many `require` hops are followed from the analyzed script.
+const MAX_REQUIRE_DEPTH: usize = 3;
+
+/// Parses and analyzes `src`, the script at `script_path` (`ServerScriptService/Shop`).
+/// `modules` returns the source of the ModuleScript a `require` resolves to; calls
+/// into those modules are followed like calls to functions in the same script.
+/// Returns `None` when `src` does not parse.
+pub(crate) fn analyze_in_project(
+    src: &str,
+    script_path: &str,
+    sanitizers: &[String],
+    modules: &(dyn Fn(&str) -> Option<String> + Sync),
+) -> Option<AstAnalysis> {
+    use crate::parse_guard::{with_parsed_ast, with_parsed_asts};
+    let sanitizers = sanitizers.to_vec();
+    let (alone, requires) = with_parsed_ast(src, |ast| {
+        let program = Program::new(vec![(ast, script_path)]);
+        let requires: Vec<String> = program.units[0].imports.values().cloned().collect();
+        (analyze_program(&program, &sanitizers), requires)
+    })?;
+
+    // Collect the required modules breadth-first.
+    let mut found: Vec<(String, String)> = Vec::new();
+    let mut frontier = requires;
+    for _ in 0..MAX_REQUIRE_DEPTH {
+        let mut next = Vec::new();
+        for path in frontier {
+            if found.len() >= MAX_MODULES
+                || path == script_path
+                || found.iter().any(|(p, _)| *p == path)
+            {
+                continue;
+            }
+            let Some(module_src) = modules(&path) else {
+                continue;
+            };
+            let nested = with_parsed_ast(&module_src, |ast| {
+                let program = Program::new(vec![(ast, path.as_str())]);
+                program.units[0]
+                    .imports
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            });
+            if let Some(nested) = nested {
+                next.extend(nested);
+                found.push((path, module_src));
+            }
+        }
+        frontier = next;
+    }
+    if found.is_empty() {
+        return Some(alone);
+    }
+
+    let mut srcs: Vec<&str> = vec![src];
+    srcs.extend(found.iter().map(|(_, m)| m.as_str()));
+    let analysis = with_parsed_asts(&srcs, |asts| {
+        let mut units = Vec::new();
+        for (i, ast) in asts.iter().enumerate() {
+            let path = if i == 0 {
+                script_path
+            } else {
+                found[i - 1].0.as_str()
+            };
+            if let Some(ast) = ast {
+                units.push((ast, path));
+            }
+        }
+        analyze_program(&Program::new(units), &sanitizers)
+    });
+    Some(analysis.unwrap_or(alone))
+}
+
+fn analyze_program(program: &Program<'_>, sanitizers: &[String]) -> AstAnalysis {
+    let index = &program.units[0];
     let mut handlers = Vec::new();
     let mut findings: Vec<AstFinding> = Vec::new();
     let mut complete = true;
@@ -130,7 +204,7 @@ fn analyze_ast(ast: &Ast, sanitizers: &[String]) -> AstAnalysis {
             start_line,
             end_line,
         });
-        let mut analyzer = Analyzer::new(&index, sanitizers);
+        let mut analyzer = Analyzer::new(program, sanitizers);
         let handler_findings = analyzer.run_handler(site, body);
         if analyzer.exhausted() {
             complete = false;
@@ -394,9 +468,63 @@ struct HandlerSite<'a> {
 
 #[derive(Default)]
 struct ScriptIndex<'a> {
+    /// Roblox path of the script (`ServerScriptService/Economy/Shop`), for `script`.
+    script_path: String,
     functions: HashMap<String, &'a FunctionBody>,
     sites: Vec<HandlerSite<'a>>,
     pending: Vec<(usize, PendingCallback<'a>, ParamLayout)>,
+    /// Locals bound to instances: `local RS = game:GetService("ReplicatedStorage")`.
+    instances: HashMap<String, String>,
+    /// Locals bound to required ModuleScripts, by the module's Roblox path.
+    imports: HashMap<String, String>,
+    /// Name of the table a ModuleScript returns (`return Shop`).
+    export_name: Option<String>,
+    /// Functions in a returned table constructor (`return { Grant = grant }`).
+    export_fields: HashMap<String, &'a FunctionBody>,
+}
+
+/// The analyzed script (unit 0) and the ModuleScripts it requires.
+struct Program<'a> {
+    units: Vec<ScriptIndex<'a>>,
+    unit_of: HashMap<String, usize>,
+}
+
+impl<'a> Program<'a> {
+    fn new(asts: Vec<(&'a Ast, &str)>) -> Self {
+        let mut units = Vec::new();
+        let mut unit_of = HashMap::new();
+        for (ast, path) in asts {
+            let mut index = ScriptIndex {
+                script_path: path.to_string(),
+                ..ScriptIndex::default()
+            };
+            index.collect(ast.nodes());
+            unit_of.entry(path.to_string()).or_insert(units.len());
+            units.push(index);
+        }
+        Program { units, unit_of }
+    }
+
+    /// The function a callee name refers to from `unit`: a function of that script, or
+    /// one a required module exports (`Shop.Buy`, `Shop:Buy`).
+    fn resolve(&self, unit: usize, text: &str) -> Option<(usize, &'a FunctionBody)> {
+        let u = &self.units[unit];
+        if let Some(body) = u.functions.get(text) {
+            return Some((unit, *body));
+        }
+        let pos = text.find(['.', ':'])?;
+        let (alias, rest) = text.split_at(pos);
+        let target = *self.unit_of.get(u.imports.get(alias)?)?;
+        let m = &self.units[target];
+        if let Some(name) = &m.export_name {
+            if let Some(body) = m.functions.get(&format!("{name}{rest}")) {
+                return Some((target, *body));
+            }
+        }
+        m.export_fields
+            .get(rest.trim_start_matches(['.', ':']))
+            .map(|b| (target, *b))
+    }
 }
 
 enum PendingCallback<'a> {
@@ -408,6 +536,26 @@ enum PendingCallback<'a> {
 impl<'a> ScriptIndex<'a> {
     fn collect(&mut self, block: &'a Block) {
         self.walk_block(block);
+        if let Some(LastStmt::Return(r)) = block.last_stmt() {
+            match r.returns().iter().next().map(strip) {
+                Some(Expression::Var(Var::Name(n))) => self.export_name = Some(ident(n)),
+                Some(Expression::TableConstructor(t)) => {
+                    for field in t.fields() {
+                        let Field::NameKey { key, value, .. } = field else {
+                            continue;
+                        };
+                        let body = match strip(value) {
+                            Expression::Function(f) => Some(f.body()),
+                            other => path_of(other).and_then(|p| self.functions.get(&p).copied()),
+                        };
+                        if let Some(body) = body {
+                            self.export_fields.insert(ident(key), body);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         for (anchor_line, cb, layout) in std::mem::take(&mut self.pending) {
             let body = match cb {
                 PendingCallback::Body(b) => Some(b),
@@ -461,8 +609,15 @@ impl<'a> ScriptIndex<'a> {
             }
             Stmt::LocalAssignment(la) => {
                 for (name, e) in la.names().iter().zip(la.expressions().iter()) {
+                    let name = ident(name);
                     if let Expression::Function(f) = strip(e) {
-                        self.functions.insert(ident(name), f.body());
+                        self.functions.insert(name.clone(), f.body());
+                    }
+                    if let Some(module) = required_path(e, &self.instances, &self.script_path) {
+                        self.imports.insert(name, module);
+                    } else if let Some(path) = instance_path(e, &self.instances, &self.script_path)
+                    {
+                        self.instances.insert(name, path);
                     }
                 }
                 for e in la.expressions() {
@@ -615,6 +770,87 @@ fn var_ends_with(v: &Var, name: &str) -> bool {
         ),
         _ => false,
     }
+}
+
+/// Roblox path of the instance `e` names: `game:GetService("ServerStorage").Modules`,
+/// `RS:WaitForChild("Shop")`, `script.Parent.Config`.
+fn instance_path(
+    e: &Expression,
+    instances: &HashMap<String, String>,
+    script_path: &str,
+) -> Option<String> {
+    let base = |name: &str| -> Option<Vec<String>> {
+        let path = match name {
+            "game" => "",
+            "workspace" => "Workspace",
+            "script" => script_path,
+            other => instances.get(other)?,
+        };
+        if name == "script" && path.is_empty() {
+            return None;
+        }
+        Some(
+            path.split('/')
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect(),
+        )
+    };
+    let (prefix, suffixes): (&Prefix, Vec<&Suffix>) = match strip(e) {
+        Expression::Var(Var::Name(n)) => {
+            let segs = base(&ident(n))?;
+            return (!segs.is_empty()).then(|| segs.join("/"));
+        }
+        Expression::Var(Var::Expression(ve)) => (ve.prefix(), ve.suffixes().collect()),
+        Expression::FunctionCall(c) => (c.prefix(), c.suffixes().collect()),
+        _ => return None,
+    };
+    let Prefix::Name(n) = prefix else {
+        return None;
+    };
+    let mut segs = base(&ident(n))?;
+    for s in suffixes {
+        let child = match s {
+            Suffix::Index(Index::Dot { name, .. }) => ident(name),
+            Suffix::Index(Index::Brackets { expression, .. }) => string_literal(expression)?,
+            Suffix::Call(Call::MethodCall(m)) => {
+                let args = args_of(m.args());
+                let [arg] = args.as_slice() else {
+                    return None;
+                };
+                let name = string_literal(arg)?;
+                match ident(m.name()).as_str() {
+                    "GetService" if segs.is_empty() => name,
+                    "WaitForChild" | "FindFirstChild" => name,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        if child == "Parent" {
+            segs.pop()?;
+        } else {
+            segs.push(child);
+        }
+    }
+    (!segs.is_empty()).then(|| segs.join("/"))
+}
+
+/// Roblox path of the ModuleScript in `require(<instance>)`.
+fn required_path(
+    e: &Expression,
+    instances: &HashMap<String, String>,
+    script_path: &str,
+) -> Option<String> {
+    let Expression::FunctionCall(call) = strip(e) else {
+        return None;
+    };
+    let suffixes: Vec<&Suffix> = call.suffixes().collect();
+    let (text, args) = split_call(call.prefix(), &suffixes)?;
+    if text != "require" || args.len() != 1 {
+        return None;
+    }
+    instance_path(args[0], instances, script_path)
 }
 
 fn callback_of(e: &Expression) -> PendingCallback<'_> {
@@ -1043,7 +1279,9 @@ struct SinkEvent {
 }
 
 struct Analyzer<'a, 's> {
-    index: &'s ScriptIndex<'a>,
+    program: &'s Program<'a>,
+    /// The script whose code is being walked (0: the analyzed script, others: modules).
+    unit: usize,
     sanitizers: &'s [String],
     hints: HashMap<String, u8>,
     events: Vec<SinkEvent>,
@@ -1060,9 +1298,10 @@ struct Analyzer<'a, 's> {
 }
 
 impl<'a, 's> Analyzer<'a, 's> {
-    fn new(index: &'s ScriptIndex<'a>, sanitizers: &'s [String]) -> Self {
+    fn new(program: &'s Program<'a>, sanitizers: &'s [String]) -> Self {
         Analyzer {
-            index,
+            program,
+            unit: 0,
             sanitizers,
             hints: HashMap::new(),
             events: Vec::new(),
@@ -1078,6 +1317,31 @@ impl<'a, 's> Analyzer<'a, 's> {
 
     fn exhausted(&self) -> bool {
         self.budget == 0
+    }
+
+    fn resolve(&self, text: &str) -> Option<(usize, &'a FunctionBody)> {
+        self.program.resolve(self.unit, text)
+    }
+
+    /// Follows a call into `body`. A function from another script reached through a
+    /// name that reads like an economy call (`Shop.Purchase`) still counts as an
+    /// economy sink when its body reaches none on this path.
+    fn follow(
+        &mut self,
+        name: &str,
+        unit: usize,
+        body: &'a FunctionBody,
+        vals: &[Roots],
+        st: &mut State,
+    ) {
+        let before = self.events.len();
+        self.callee(body, unit, vals.to_vec(), st, false);
+        let reached = self.events[before..]
+            .iter()
+            .any(|e| e.kind == SinkKind::Economy);
+        if unit != self.unit && !reached && is_economy_call(last_segment(name)) {
+            self.sink(SinkKind::Economy, joined(vals.to_vec()));
+        }
     }
 
     fn run_handler(&mut self, site: &HandlerSite<'a>, body: &'a FunctionBody) -> Vec<AstFinding> {
@@ -1821,8 +2085,8 @@ impl<'a, 's> Analyzer<'a, 's> {
                 let fn_idx = skip - 1;
                 if let Some(target) = args.get(fn_idx).and_then(|a| path_of(a)) {
                     let rest: Vec<Roots> = vals.iter().skip(skip).cloned().collect();
-                    if let Some(body) = self.index.functions.get(&target).copied() {
-                        self.callee(body, rest, st, false);
+                    if let Some((unit, body)) = self.resolve(&target) {
+                        self.callee(body, unit, rest, st, false);
                     } else if target.ends_with(".SetAsync") {
                         // pcall(store.SetAsync, store, key, value)
                         if let Some(v) = vals.get(skip + 2) {
@@ -1853,8 +2117,8 @@ impl<'a, 's> Analyzer<'a, 's> {
             }
             return opaque(joined(vals));
         }
-        if let Some(body) = self.index.functions.get(text).copied() {
-            self.callee(body, vals.clone(), st, false);
+        if let Some((unit, body)) = self.resolve(text) {
+            self.follow(text, unit, body, &vals, st);
             return opaque(joined(vals));
         }
         if is_economy_call(last_segment(text)) {
@@ -1890,12 +2154,12 @@ impl<'a, 's> Analyzer<'a, 's> {
             }
             "UpdateAsync" => {
                 // Transform passed by name: analyze it like an inline function.
-                if let Some(body) = args
+                if let Some((unit, body)) = args
                     .get(1)
                     .and_then(|a| path_of(a))
-                    .and_then(|p| self.index.functions.get(&p).copied())
+                    .and_then(|p| self.resolve(&p))
                 {
-                    self.callee(body, Vec::new(), st, true);
+                    self.callee(body, unit, Vec::new(), st, true);
                 }
                 return Roots::new();
             }
@@ -1927,8 +2191,8 @@ impl<'a, 's> Analyzer<'a, 's> {
         }
         if let Some(rt) = receiver_text {
             let qualified = format!("{rt}:{method}");
-            if let Some(body) = self.index.functions.get(&qualified).copied() {
-                self.callee(body, vals.clone(), st, false);
+            if let Some((unit, body)) = self.resolve(&qualified) {
+                self.follow(&qualified, unit, body, &vals, st);
                 return opaque(joined(vals));
             }
         }
@@ -1940,10 +2204,11 @@ impl<'a, 's> Analyzer<'a, 's> {
         opaque(out)
     }
 
-    /// Follows a call into a function defined in the same script.
+    /// Follows a call into a function of this script or of a required module (`unit`).
     fn callee(
         &mut self,
         body: &'a FunctionBody,
+        unit: usize,
         args: Vec<Roots>,
         st: &mut State,
         returns_persisted: bool,
@@ -1952,7 +2217,13 @@ impl<'a, 's> Analyzer<'a, 's> {
         if self.call_depth >= MAX_CALL_DEPTH || self.call_stack.contains(&ptr) {
             return;
         }
-        let mut inner = st.clone();
+        // A module's function sees its own upvalues, none of the caller's locals.
+        let mut inner = if unit == self.unit {
+            st.clone()
+        } else {
+            State::default()
+        };
+        let caller_unit = std::mem::replace(&mut self.unit, unit);
         let mut args = args.into_iter();
         for p in body.parameters() {
             if let Parameter::Name(n) = p {
@@ -1966,6 +2237,7 @@ impl<'a, 's> Analyzer<'a, 's> {
         self.return_sinks.pop();
         self.call_stack.pop();
         self.call_depth -= 1;
+        self.unit = caller_unit;
     }
 
     /// Walks a function literal inside the handler (callbacks, `pcall` bodies).
@@ -1993,7 +2265,7 @@ impl<'a, 's> Analyzer<'a, 's> {
 
     fn apply_facts(&self, cond: &Expression, positive: bool, st: &mut State) {
         let mut facts = Vec::new();
-        self.facts(cond, positive, &mut facts, 0);
+        self.facts(cond, positive, &mut facts, 0, self.unit);
         for f in &facts {
             st.apply(f);
         }
@@ -2006,20 +2278,27 @@ impl<'a, 's> Analyzer<'a, 's> {
     }
 
     /// Facts that hold when `e` evaluates truthy (`positive`) or falsy.
-    fn facts(&self, e: &Expression, positive: bool, out: &mut Vec<Fact>, depth: usize) {
+    fn facts(
+        &self,
+        e: &Expression,
+        positive: bool,
+        out: &mut Vec<Fact>,
+        depth: usize,
+        unit: usize,
+    ) {
         match strip(e) {
             Expression::UnaryOperator {
                 unop: UnOp::Not(_),
                 expression,
-            } => self.facts(expression, !positive, out, depth),
+            } => self.facts(expression, !positive, out, depth, unit),
             Expression::BinaryOperator { lhs, binop, rhs } => match binop {
                 BinOp::And(_) if positive => {
-                    self.facts(lhs, true, out, depth);
-                    self.facts(rhs, true, out, depth);
+                    self.facts(lhs, true, out, depth, unit);
+                    self.facts(rhs, true, out, depth, unit);
                 }
                 BinOp::Or(_) if !positive => {
-                    self.facts(lhs, false, out, depth);
-                    self.facts(rhs, false, out, depth);
+                    self.facts(lhs, false, out, depth, unit);
+                    self.facts(rhs, false, out, depth, unit);
                 }
                 op => {
                     if let Some(cmp) = Cmp::of(op) {
@@ -2050,8 +2329,8 @@ impl<'a, 's> Analyzer<'a, 's> {
                         bits: G::TYPE_NUM,
                     }),
                     _ if positive && depth < MAX_CALL_DEPTH => {
-                        if let Some(body) = self.index.functions.get(&text).copied() {
-                            self.validator_facts(body, &args, out, depth + 1);
+                        if let Some((unit, body)) = self.program.resolve(unit, &text) {
+                            self.validator_facts(body, &args, out, depth + 1, unit);
                         }
                     }
                     _ => {}
@@ -2061,14 +2340,15 @@ impl<'a, 's> Analyzer<'a, 's> {
         }
     }
 
-    /// Facts a local validator (`local function isValid(x) ... end`) establishes about
-    /// its arguments when it returns truthy.
+    /// Facts a validator (`local function isValid(x) ... end`, or one a required
+    /// module exports) establishes about its arguments when it returns truthy.
     fn validator_facts(
         &self,
         body: &FunctionBody,
         args: &[&Expression],
         out: &mut Vec<Fact>,
         depth: usize,
+        unit: usize,
     ) {
         let params: Vec<String> = body
             .parameters()
@@ -2082,14 +2362,14 @@ impl<'a, 's> Analyzer<'a, 's> {
         for stmt in body.block().stmts() {
             if let Stmt::If(i) = stmt {
                 if i.else_if().is_none() && i.else_block().is_none() && returns_falsy(i.block()) {
-                    self.facts(i.condition(), false, &mut local, depth);
+                    self.facts(i.condition(), false, &mut local, depth, unit);
                 }
             }
         }
         if let Some(LastStmt::Return(r)) = body.block().last_stmt() {
             if let Some(e) = r.returns().iter().next() {
                 if !is_symbol(e, "true") {
-                    self.facts(e, true, &mut local, depth);
+                    self.facts(e, true, &mut local, depth, unit);
                 }
             }
         }
@@ -2739,6 +3019,195 @@ Remote.OnServerEvent:Connect(function(player, qty)
 end)
 "#;
         assert!(rules(src).is_empty(), "{:?}", rules(src));
+    }
+
+    fn with_modules(
+        src: &str,
+        modules: &[(&str, &str)],
+    ) -> Vec<(AstRule, usize, String, Vec<String>)> {
+        let lookup = |path: &str| {
+            modules
+                .iter()
+                .find(|(p, _)| *p == path)
+                .map(|(_, s)| s.to_string())
+        };
+        analyze_in_project(src, "ServerScriptService/Shop", &[], &lookup)
+            .expect("parses")
+            .findings
+            .into_iter()
+            .map(|f| (f.rule, f.line, f.target, f.remaining_taint))
+            .collect()
+    }
+
+    #[test]
+    fn instance_paths_follow_services_aliases_and_parents() {
+        let src = r#"
+local SS = game:GetService("ServerStorage")
+local Modules = SS:WaitForChild("Modules")
+local A = require(Modules.Shop)
+local B = require(game.ReplicatedStorage["Shared"].Util)
+local C = require(script.Parent.Config)
+local D = require(workspace.Lib)
+local E = require(1482910421)
+local F = require(Modules:FindFirstChild("Deep", true))
+"#;
+        crate::parse_guard::with_parsed_ast(src, |ast| {
+            let p = Program::new(vec![(ast, "ServerScriptService/Economy/Shop")]);
+            let mut imports: Vec<(String, String)> = p.units[0]
+                .imports
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            imports.sort();
+            assert_eq!(
+                imports,
+                [
+                    ("A".into(), "ServerStorage/Modules/Shop".into()),
+                    ("B".into(), "ReplicatedStorage/Shared/Util".into()),
+                    ("C".into(), "ServerScriptService/Economy/Config".into()),
+                    ("D".into(), "Workspace/Lib".into()),
+                ]
+            );
+        })
+        .expect("parses");
+    }
+
+    const SHOP_HANDLER: &str = r#"local ServerStorage = game:GetService("ServerStorage")
+local Shop = require(ServerStorage.Modules.Shop)
+
+Remote.OnServerEvent:Connect(function(player, qty)
+    Shop.Process(player, qty)
+end)
+"#;
+
+    #[test]
+    fn taint_is_followed_into_required_modules() {
+        // `Process` does not read like an economy call; the sink is inside the module.
+        let module = r#"local Shop = {}
+local function charge(player, n)
+    player.Data.Coins -= n * 10
+end
+function Shop.Process(player, n)
+    charge(player, n)
+end
+return Shop
+"#;
+        let r = with_modules(SHOP_HANDLER, &[("ServerStorage/Modules/Shop", module)]);
+        let economy: Vec<_> = r.iter().filter(|f| f.0 == AstRule::Economy).collect();
+        assert_eq!(economy.len(), 1, "{r:?}");
+        assert_eq!((economy[0].1, economy[0].2.as_str()), (5, "qty"));
+
+        // Without the module the call is opaque and nothing is reported.
+        assert!(with_modules(SHOP_HANDLER, &[]).is_empty());
+
+        // A guard inside the module covers the value on its way to the sink, and a
+        // same-named function in the handler script is not mistaken for the module's.
+        let guarded = r#"local M = {}
+local function charge(player, n)
+    if typeof(n) ~= "number" or n ~= n then return end
+    player.Data.Coins -= n * 10
+end
+M.Process = function(player, n) charge(player, n) end
+return M
+"#;
+        let handler = format!("{SHOP_HANDLER}local function charge(p, n) p.Data.Coins -= n end\n");
+        assert!(
+            with_modules(&handler, &[("ServerStorage/Modules/Shop", guarded)]).is_empty(),
+            "{:?}",
+            with_modules(&handler, &[("ServerStorage/Modules/Shop", guarded)])
+        );
+        let unguarded = guarded.replace(
+            "    if typeof(n) ~= \"number\" or n ~= n then return end\n",
+            "",
+        );
+        assert_eq!(
+            with_modules(&handler, &[("ServerStorage/Modules/Shop", &unguarded)]).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn module_validators_and_method_exports_are_honoured() {
+        let handler = r#"local RS = game:GetService("ReplicatedStorage")
+local Validate = require(RS.Shared.Validate)
+local Inventory = require(RS.Shared.Inventory)
+
+Remote.OnServerEvent:Connect(function(player, qty)
+    if not Validate.quantity(qty) then return end
+    Inventory:Grant(player, qty)
+end)
+"#;
+        let validate = r#"local function quantity(n)
+    if typeof(n) ~= "number" then return false end
+    return n == n and n > 0 and n < 100 and math.floor(n) == n
+end
+return { quantity = quantity }
+"#;
+        let inventory = r#"local Inventory = {}
+function Inventory:Grant(player, n)
+    player.Data.Gems += n
+end
+return Inventory
+"#;
+        let mods = [
+            ("ReplicatedStorage/Shared/Validate", validate),
+            ("ReplicatedStorage/Shared/Inventory", inventory),
+        ];
+        assert!(
+            with_modules(handler, &mods).is_empty(),
+            "{:?}",
+            with_modules(handler, &mods)
+        );
+        // The same handler with no validator call is reported through the method.
+        let unguarded = handler.replace("    if not Validate.quantity(qty) then return end\n", "");
+        let r = with_modules(&unguarded, &mods);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(
+            (r[0].0, r[0].1, r[0].2.as_str()),
+            (AstRule::Economy, 6, "qty")
+        );
+    }
+
+    #[test]
+    fn economy_named_module_call_without_a_reachable_sink_still_counts() {
+        // `Grant` stores through a wrapper the engine does not model; the name keeps
+        // the call a sink, as it was before modules were followed.
+        let handler = r#"local Inventory = require(game.ServerStorage.Inventory)
+Remote.OnServerEvent:Connect(function(player, qty)
+    Inventory.Grant(player, qty)
+end)
+"#;
+        let module = r#"local Inventory = {}
+function Inventory.Grant(player, n)
+    Wrapper.store(player, n)
+end
+return Inventory
+"#;
+        let r = with_modules(handler, &[("ServerStorage/Inventory", module)]);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!((r[0].1, r[0].2.as_str()), (3, "qty"));
+    }
+
+    #[test]
+    fn nested_and_cyclic_requires_are_bounded() {
+        let handler = r#"local A = require(game.ServerStorage.A)
+Remote.OnServerEvent:Connect(function(player, qty)
+    A.run(player, qty)
+end)
+"#;
+        let a = r#"local B = require(game.ServerStorage.B)
+local A = {}
+function A.run(p, n) B.run(p, n) end
+return A
+"#;
+        let b = r#"local A = require(game.ServerStorage.A)
+local B = {}
+function B.run(p, n) p.Data.Coins += n end
+return B
+"#;
+        let r = with_modules(handler, &[("ServerStorage/A", a), ("ServerStorage/B", b)]);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!((r[0].0, r[0].1), (AstRule::Economy, 3));
     }
 
     #[test]

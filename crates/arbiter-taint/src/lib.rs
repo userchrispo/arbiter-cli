@@ -974,6 +974,40 @@ fn contains_ident(code: &str, ident: &str) -> bool {
     false
 }
 
+/// Source of the ModuleScript a `require` resolves to (`ServerStorage/Modules/Shop`).
+/// Rojo and folder projects key scripts by file path, so when no module has that exact
+/// path, a module whose name matches the last segment is used if it is the only one.
+fn module_source(graph: &ProjectGraph, path: &str) -> Option<String> {
+    let modules = || {
+        graph
+            .scripts
+            .iter()
+            .filter(|s| s.exec_context == ExecContext::Module)
+    };
+    if let Some(m) = modules().find(|s| s.roblox_path == path) {
+        return Some(m.source.clone());
+    }
+    let wanted = path.rsplit('/').next()?;
+    let mut named = modules().filter(|s| module_name(&s.roblox_path) == wanted);
+    let m = named.next()?;
+    named.next().is_none().then(|| m.source.clone())
+}
+
+/// Instance name of a ModuleScript from its path: `src/shared/Shop.luau` -> `Shop`,
+/// `src/shared/Shop/init.lua` -> `Shop`.
+fn module_name(path: &str) -> &str {
+    let mut segs = path.rsplit('/');
+    let last = segs.next().unwrap_or(path);
+    let stem = last
+        .strip_suffix(".luau")
+        .or_else(|| last.strip_suffix(".lua"))
+        .unwrap_or(last);
+    if stem == "init" {
+        return segs.next().unwrap_or(stem);
+    }
+    stem
+}
+
 /// Analyzes one script and returns the spans of its client-triggerable handlers
 /// (used by the Coverage Ledger to attribute findings to surfaces).
 fn analyze_script(
@@ -986,7 +1020,13 @@ fn analyze_script(
     clean_script.source = clean_source;
     let lines: Vec<&str> = clean_script.source.lines().collect();
 
-    let ast = ast_taint::analyze(&script.source, &graph.config.sanitizers);
+    let modules = |path: &str| module_source(graph, path);
+    let ast = ast_taint::analyze_in_project(
+        &script.source,
+        &script.roblox_path,
+        &graph.config.sanitizers,
+        &modules,
+    );
     let ast_verified = ast.is_some();
     let marker_lines: Vec<usize> = (0..lines.len())
         .filter(|&i| is_handler_line(lines[i]))
@@ -2267,6 +2307,46 @@ end)
             server_authority: false,
             config: Default::default(),
         }
+    }
+
+    #[test]
+    fn scan_follows_handlers_into_project_module_scripts() {
+        let handler = server_script(
+            "h",
+            "ServerScriptService/ShopHandler",
+            "local Shop = require(game:GetService(\"ServerStorage\").Shop)\n\
+             Remote.OnServerEvent:Connect(function(player, qty)\n\
+             \x20   Shop.Process(player, qty)\n\
+             end)\n",
+        );
+        let mut module = server_script(
+            "m",
+            "ServerStorage/Shop",
+            "local Shop = {}\nfunction Shop.Process(p, n) p.Data.Coins -= n end\nreturn Shop\n",
+        );
+        module.exec_context = ExecContext::Module;
+        let report = scan_project(&graph_of(vec![handler.clone(), module.clone()]));
+        let f = report
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "ARB-001")
+            .expect("ARB-001 through the module");
+        assert_eq!(
+            (f.roblox_path.as_str(), f.line, f.target_param.as_deref()),
+            ("ServerScriptService/ShopHandler", 3, Some("qty"))
+        );
+
+        // Folder projects key scripts by file path: the module is found by name.
+        module.roblox_path = "src/server/Shop/init.luau".into();
+        let report = scan_project(&graph_of(vec![handler.clone(), module.clone()]));
+        assert!(report.findings.iter().any(|f| f.rule_id == "ARB-001"));
+
+        // Two modules with that name: ambiguous, so the call stays opaque.
+        let mut twin = module.clone();
+        twin.id = "m2".into();
+        twin.roblox_path = "src/shared/Shop.luau".into();
+        let report = scan_project(&graph_of(vec![handler, module, twin]));
+        assert!(!report.findings.iter().any(|f| f.rule_id == "ARB-001"));
     }
 
     #[test]
