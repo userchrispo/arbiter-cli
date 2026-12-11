@@ -1,4 +1,4 @@
-use arbiter_dom::{ProjectGraph, ScriptUnit};
+use arbiter_dom::{ArbiterConfig, ProjectGraph, ScriptUnit};
 use arbiter_taint::{luau_parses, Finding, ScanReport};
 use serde::{Deserialize, Serialize};
 use similar::TextDiff;
@@ -62,7 +62,7 @@ pub fn generate_patches(graph: &ProjectGraph, report: &ScanReport) -> Vec<PatchP
             continue;
         };
 
-        if let Some(patched) = build_patched_source(&script.source, finding) {
+        if let Some(patched) = build_patched_source(&script.source, finding, &graph.config) {
             if patched == script.source {
                 continue;
             }
@@ -121,7 +121,7 @@ pub fn generate_merged_patches(graph: &ProjectGraph, report: &ScanReport) -> Vec
         let mut first_line = usize::MAX;
 
         for f in findings {
-            if let Some(next) = build_patched_source(&current, f) {
+            if let Some(next) = build_patched_source(&current, f, &graph.config) {
                 if next != current && luau_parses(&next) {
                     current = next;
                     applied_rules.push(f.rule_id.clone());
@@ -335,7 +335,20 @@ fn split_lines_keep_eol(source: &str) -> Vec<(String, &str)> {
         .collect()
 }
 
-fn build_patched_source(source: &str, finding: &Finding) -> Option<String> {
+/// ARB-001 guard: rejects non-numbers, NaN (`x ~= x`), non-positive and fractional
+/// values, and +inf. The upper bound is the project's `max_quantity` when configured;
+/// Arbiter never invents a game-specific cap on its own.
+fn numeric_guard(indent: &str, p: &str, max_quantity: Option<u64>) -> String {
+    let upper = match max_quantity {
+        Some(max) => format!("{p} > {max}"),
+        None => format!("{p} == math.huge"),
+    };
+    format!(
+        "{indent}if typeof({p}) ~= \"number\" or {p} ~= {p} or {p} <= 0 or {upper} or math.floor({p}) ~= {p} then return end"
+    )
+}
+
+fn build_patched_source(source: &str, finding: &Finding, config: &ArbiterConfig) -> Option<String> {
     let mut lines = split_lines_keep_eol(source);
     if finding.line == 0 || finding.line > lines.len() {
         return None;
@@ -369,12 +382,7 @@ fn build_patched_source(source: &str, finding: &Finding) -> Option<String> {
             // Insert strict guard BEFORE target line so sibling conditions are NEVER deleted.
             lines.insert(
                 idx,
-                (
-                    format!(
-                        "{indent}if typeof({param}) ~= \"number\" or {param} ~= {param} or {param} <= 0 or {param} > 99 or math.floor({param}) ~= {param} then return end"
-                    ),
-                    eol,
-                ),
+                (numeric_guard(&indent, &param, config.max_quantity), eol),
             );
         }
         "ARB-002" => {
@@ -382,11 +390,12 @@ fn build_patched_source(source: &str, finding: &Finding) -> Option<String> {
             let prev_checks_string = idx > 0
                 && lines[idx - 1].0.contains(&format!("typeof({param})"))
                 && lines[idx - 1].0.contains("\"string\"");
+            let max_len = config.max_string_length();
             let guard = if prev_checks_string {
-                format!("{indent}if not utf8.len({param}) or #{param} > 24 then return end")
+                format!("{indent}if not utf8.len({param}) or #{param} > {max_len} then return end")
             } else {
                 format!(
-                    "{indent}if typeof({param}) ~= \"string\" or not utf8.len({param}) or #{param} > 24 then return end"
+                    "{indent}if typeof({param}) ~= \"string\" or not utf8.len({param}) or #{param} > {max_len} then return end"
                 )
             };
             lines.insert(idx, (guard, eol));
@@ -572,6 +581,29 @@ end)
         assert!(!patches.is_empty());
         for p in &patches {
             assert_eq!(p.original_source, SHOP);
+        }
+    }
+
+    #[test]
+    fn numeric_guard_bound_comes_from_config_not_a_hardcoded_cap() {
+        let mut graph = graph_with(vec![script("1", "SSS/Shop", SHOP)]);
+        let report = scan_project(&graph);
+        let default = generate_patches(&graph, &report);
+        assert!(default[0].patched_source.contains("qty == math.huge"));
+        assert!(!default[0].patched_source.contains("> 99"));
+
+        graph.config.max_quantity = Some(500);
+        let capped = generate_patches(&graph, &report);
+        assert!(capped[0].patched_source.contains("qty > 500"));
+
+        // Both variants must clear ARB-001 on rescan.
+        for p in default.iter().chain(capped.iter()) {
+            let mut g = graph.clone();
+            g.scripts[0].source = p.patched_source.clone();
+            assert!(!scan_project(&g)
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "ARB-001"));
         }
     }
 

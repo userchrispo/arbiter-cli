@@ -1055,7 +1055,7 @@ fn check_economy_nan(
             target_param: target_param.clone(),
             code_excerpt: lines[report_idx].trim().to_string(),
             message: "Untrusted numeric argument reaches currency/inventory math without NaN (qty ~= qty) and typeof(qty) == \"number\" checks.".into(),
-            remediation: "Guard with: if typeof(qty) ~= \"number\" or qty ~= qty or qty <= 0 or qty > 99 or math.floor(qty) ~= qty then return end".into(),
+            remediation: "Guard with: if typeof(qty) ~= \"number\" or qty ~= qty or qty <= 0 or qty > MAX_QTY or math.floor(qty) ~= qty then return end (set max_quantity in arbiter.toml to have Arbiter generate the cap)".into(),
             remaining_taint: mask_to_labels(mask),
             ast_verified,
         });
@@ -1131,7 +1131,7 @@ fn check_utf8_datastore(
             code_excerpt: lines[idx].trim().to_string(),
             target_param,
             message: "Client-controlled string reaches DataStore persistence without utf8.len() validation; invalid bytes force SetAsync to fail and can roll back traded items.".into(),
-            remediation: "Validate strings before saving: if typeof(str) ~= \"string\" or not utf8.len(str) or #str > 24 then return end".into(),
+            remediation: "Validate strings before saving: if typeof(str) ~= \"string\" or not utf8.len(str) or #str > MAX_LEN then return end".into(),
             remaining_taint: mask_to_labels(TaintMask::INVALID_UTF8 | TaintMask::UNBOUNDED_LEN),
             ast_verified,
         });

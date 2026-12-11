@@ -60,6 +60,24 @@ pub struct ArbiterConfig {
     pub sanitizers: Vec<String>,
     #[serde(default)]
     pub conservation_invariants: Vec<String>,
+    /// Largest legitimate quantity a remote accepts. When set, generated ARB-001 guards
+    /// enforce `x <= max_quantity`; otherwise they only reject NaN, infinities,
+    /// non-positive and fractional values.
+    #[serde(default)]
+    pub max_quantity: Option<u64>,
+    /// Longest client string generated ARB-002 guards accept (default
+    /// [`DEFAULT_MAX_STRING_LENGTH`]).
+    #[serde(default)]
+    pub max_string_length: Option<u64>,
+}
+
+/// String length cap used by generated ARB-002 guards when `arbiter.toml` sets none.
+pub const DEFAULT_MAX_STRING_LENGTH: u64 = 100;
+
+impl ArbiterConfig {
+    pub fn max_string_length(&self) -> u64 {
+        self.max_string_length.unwrap_or(DEFAULT_MAX_STRING_LENGTH)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,7 +122,13 @@ fn strip_toml_comment(line: &str) -> &str {
     line
 }
 
-/// Minimal parser for the string-array keys Arbiter reads from `arbiter.toml`.
+/// Parses a positive integer TOML value (`1_000` digit separators allowed).
+fn parse_positive_int(raw: &str) -> Option<u64> {
+    let cleaned: String = raw.trim().chars().filter(|c| *c != '_').collect();
+    cleaned.parse::<u64>().ok().filter(|n| *n > 0)
+}
+
+/// Minimal parser for the string-array and integer keys Arbiter reads from `arbiter.toml`.
 /// Supports single- and multi-line arrays, bare strings and `#` comments; other
 /// keys and `[section]` headers are ignored.
 fn parse_simple_toml(raw: &str) -> ArbiterConfig {
@@ -142,6 +166,8 @@ fn parse_simple_toml(raw: &str) -> ArbiterConfig {
         match key {
             "sanitizers" | "custom_sanitizers" => cfg.sanitizers.extend(items),
             "conservation" | "conservation_invariants" => cfg.conservation_invariants.extend(items),
+            "max_quantity" => cfg.max_quantity = parse_positive_int(inner),
+            "max_string_length" => cfg.max_string_length = parse_positive_int(inner),
             _ => {}
         }
     }
@@ -679,8 +705,13 @@ mod tests {
                  'Guard.string',\n\
              ]\n\
              conservation = [\"Coins\"] # trailing comment\n\
+             max_quantity = 1_000 # bulk buys\n\
+             max_string_length = 0\n\
              other = 5\n",
         );
+        assert_eq!(cfg.max_quantity, Some(1000));
+        assert_eq!(cfg.max_string_length, None, "0 is not a usable cap");
+        assert_eq!(cfg.max_string_length(), DEFAULT_MAX_STRING_LENGTH);
         assert_eq!(cfg.sanitizers, vec!["Validate.number", "Guard.string"]);
         assert_eq!(cfg.conservation_invariants, vec!["Coins"]);
         assert_eq!(strip_toml_comment("a = \"x # y\" # z"), "a = \"x # y\" ");
