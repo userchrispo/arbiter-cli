@@ -6,7 +6,7 @@ Pre-release Roblox security scanner, active Studio / Open Cloud fuzzer harness g
 
 | Component | Path | Responsibility |
 | :--- | :--- | :--- |
-| `arbiter-dom` | `crates/arbiter-dom` | Parses binary `.rbxl`/`.rbxm` (`rbx_binary 3.0.1`), XML `.rbxlx`/`.rbxmx` (`rbx_xml 3.0.1`), Rojo directories, and `.luau` scripts into `ProjectGraph`; reads `arbiter.toml` |
+| `arbiter-dom` | `crates/arbiter-dom` | Parses binary `.rbxl`/`.rbxm` (`rbx_binary 3.0.1`), XML `.rbxlx`/`.rbxmx` (`rbx_xml 3.0.1`), Rojo projects (built from `default.project.json` as Rojo would), folders and `.luau` scripts into `ProjectGraph`; reads `arbiter.toml` |
 | `arbiter-adapters` | `crates/arbiter-adapters` | Discovers Raw `RemoteEvent`/`RemoteFunction`, ProximityPrompt/ClickDetector/DragDetector, Blink `.blink` and Zap `.zap` IDL, ByteNet, Knit, Flamework, and TeleportData surfaces |
 | `arbiter-taint` | `crates/arbiter-taint` | 18 Roblox security rules (`ARB-001`–`ARB-018`), an AST taint engine for the input-validation rules, Coverage Ledger, inline waivers, SARIF 2.1.0 output, and a stack-safe `full_moon` parse guard |
 | `arbiter-patcher` | `crates/arbiter-patcher` | Lossless Luau patch generator (line endings preserved byte-for-byte) with `full_moon` AST verification, unified diffs, and atomic, stale-checked writes |
@@ -54,6 +54,15 @@ cargo build --release --bin arbiter
 | `mcp` | Run the MCP server over stdio |
 | `init-demo [out]` | Write a demo vulnerable `.rbxl` |
 
+## Inputs: places, Rojo projects, folders, scripts
+
+- **Place and model files** (`.rbxl`, `.rbxlx`, `.rbxm`, `.rbxmx`; the format is read from the file header, not the extension).
+- **Rojo projects**: a folder with `default.project.json`, or any `*.project.json` file. Arbiter builds the instance tree the project describes, the way `rojo build` would, and scans only what it maps, so tools, tests and research folders beside `src/` are skipped. Rojo's rules apply: `.server.luau` is a Script, `.client.luau` a LocalScript, any other `.luau`/`.lua` a ModuleScript; `init*.luau` turns its folder into that script; `*.meta.json` (`className`, `Disabled`, `RunContext`), `$properties`, `$path` (including `{ "optional": ... }`), nested project files and `globIgnorePaths` are honoured; `.model.json`, `.rbxm` and `.rbxmx` files are loaded, so scripts and remotes inside map models are scanned too. Scripts get their real instance paths (`ServerScriptService/Server/Shop`), so `require(script.Parent.Shop)` resolves exactly, and findings keep the file on disk for `patch --apply`, SARIF and `--diff`. Data files Rojo turns into StringValues, localization tables or JSON/TOML modules are skipped.
+- **Plain folders** of `.luau`/`.lua` files (no project file): where each script runs is guessed from `.server`/`.client` suffixes and folder names.
+- **Single scripts**.
+
+In place files and Rojo projects alike, a ModuleScript under a LocalScript, under a Script whose `RunContext` is `Client`, or anywhere in `StarterPlayer.StarterPlayerScripts` is client code: it is not searched for server surfaces, so a client-side `ProximityPrompt.Triggered` listener is not reported as an attack surface. A folder scan and a scan of the place built from the same project see the same scripts.
+
 Exit codes: `0` success, `1` policy failure (`--fail-on-critical`, `ledger --strict`, `ledger --require-handlers`, `redteam --fail-on-verified`), `2` usage, I/O, or git error.
 
 ## How the input-validation rules work
@@ -64,7 +73,7 @@ ARB-001 (economy NaN/type), ARB-002 (UTF-8 to DataStore), ARB-011 (buffer reads)
 - Branch polarity and IEEE comparisons are respected. `if qty <= 0 then return end` bounds `qty` below but lets NaN through (`NaN <= 0` is false). `if qty > 0 then ... end` does not let NaN through.
 - Local validators (`if not isValidQty(qty) then return end`), validators exported by a required module, and configured `sanitizers` count for the values they are called with.
 - Guards on a value derived from a parameter count for the parameter when the derivation preserves NaN and infinity (`+`, `-`, `*`, unary minus, `math.floor`/`ceil`/`round`/`abs`, the dividend of `/`, `//` and `%`). With `local cost = item.Price * qty`, a check that rejects a NaN `cost` also rejects a NaN `qty`; a NaN check plus finite lower and upper bounds on `cost` also rule out an infinite `qty`. A comparison between two values (`coins < cost`) constrains both.
-- `require` targets are resolved from instance paths (`game:GetService("ServerStorage").Modules.Shop`, `WaitForChild`/`FindFirstChild`, `script.Parent`, and locals bound to any of these). Up to 16 modules and 3 require hops are followed per script. Rojo and folder projects key scripts by file path, so a `require` there is matched by module name. When several ModuleScripts share the name, the one whose folders match the required path (`ReplicatedStorage.Shared.Shop` -> `src/shared/Shop.luau`) is used, and the call stays unresolved if that does not single one out. A module call whose name reads like an economy call (`Inventory.Grant`) still counts as a sink when its body reaches none.
+- `require` targets are resolved from instance paths (`game:GetService("ServerStorage").Modules.Shop`, `WaitForChild`/`FindFirstChild`, `script.Parent`, and locals bound to any of these). Up to 16 modules and 3 require hops are followed per script. Place files and Rojo projects give scripts their instance paths, so a `require` is matched exactly. Plain folders key scripts by file path, so a `require` there is matched by module name. When several ModuleScripts share the name, the one whose folders match the required path (`ReplicatedStorage.Shared.Shop` -> `src/shared/Shop.luau`) is used, and the call stays unresolved if that does not single one out. A module call whose name reads like an economy call (`Inventory.Grant`) still counts as a sink when its body reaches none.
 - Calls that cross into other server scripts are followed too: `Event:Fire(...)` into that BindableEvent's `.Event:Connect` listener, `Fn:Invoke(...)` into its `.OnInvoke` callback (bindables are matched by Roblox path), and `_G.Name(...)` / `shared.Name(...)` into the one server script that defines it. Writes to `leaderstats.<Currency>.Value` and `:SetAttribute("<Currency>", ...)` count as economy sinks.
 - Values looked up on the server with a client key (`Catalog[itemId]`) are not treated as client data.
 - Findings point at a statement inside the handler, and `target_param` names the exact value (`qty`, `data.qty`).
