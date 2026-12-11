@@ -161,3 +161,59 @@ fn new_syntax_is_parsed_and_analyzed() {
     economy("const_syntax.server.luau");
     economy("iflocal_syntax.server.luau");
 }
+
+// -- ARB-020: client text used as a Lua pattern ------------------------------------
+
+/// The ARB-020/021 findings in `name`, as (target, labels).
+fn availability(name: &str, id: &str) -> Vec<(String, Vec<String>)> {
+    let report = scan(name);
+    rule(&report, id)
+        .into_iter()
+        .map(|f| {
+            assert!(f.ast_verified, "{name}: AST engine expected");
+            (
+                f.target_param.clone().unwrap_or_default(),
+                f.remaining_taint.clone(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn client_search_text_used_as_a_pattern_is_flagged() {
+    // query = string.rep(".-", 8) .. "Z": 17 characters, 36.9 s per call. The
+    // `#query > 50` cap does not help.
+    assert_eq!(
+        availability("pattern_dos.server.luau", "ARB-020"),
+        vec![("query".to_string(), vec!["UNESCAPED_PATTERN".to_string()])]
+    );
+    // Method form on a server string.
+    assert_eq!(
+        availability("pattern_method.server.luau", "ARB-020").len(),
+        1,
+        "s:gsub(word, ...) uses word as a pattern"
+    );
+}
+
+#[test]
+fn plain_find_and_escaped_patterns_are_safe() {
+    assert!(availability("pattern_plain.server.luau", "ARB-020").is_empty());
+    assert!(availability("pattern_escaped.server.luau", "ARB-020").is_empty());
+}
+
+// -- ARB-021: client-sized allocation or loop --------------------------------------
+
+#[test]
+fn client_repeat_count_and_loop_limit_need_a_cap() {
+    // times = 5e7 builds a 100 MB string.
+    assert_eq!(
+        availability("rep_dos.server.luau", "ARB-021"),
+        vec![("times".to_string(), vec!["UNBOUNDED_SIZE".to_string()])]
+    );
+    // count = 1e9 creates parts until the server dies.
+    assert_eq!(
+        availability("loop_dos.server.luau", "ARB-021"),
+        vec![("count".to_string(), vec!["UNBOUNDED_SIZE".to_string()])]
+    );
+    assert!(availability("rep_capped.server.luau", "ARB-021").is_empty());
+}

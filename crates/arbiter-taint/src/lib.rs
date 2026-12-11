@@ -337,6 +337,20 @@ pub fn all_rules() -> Vec<RuleMetadata> {
             severity: Severity::Medium,
             summary: "A client-reported result (timing cursor, hits, score, accuracy) picks a reward tier, multiplier or luck roll, even when clamped, with no server-side recompute.",
         },
+        RuleMetadata {
+            id: "ARB-020",
+            name: "Client text used as a Lua pattern",
+            category: "Availability",
+            severity: Severity::High,
+            summary: "A client string is the pattern of string.find/match/gmatch/gsub without plain = true or escaping; a short backtracking pattern freezes the server for every player.",
+        },
+        RuleMetadata {
+            id: "ARB-021",
+            name: "Client-sized allocation or loop",
+            category: "Availability",
+            severity: Severity::Medium,
+            summary: "A client number sizes string.rep, table.create, buffer.create or a numeric for loop with no upper bound, so one request can exhaust server memory or time.",
+        },
     ]
 }
 
@@ -1338,6 +1352,8 @@ fn analyze_script(
                         AstRule::Utf8DataStore => "ARB-002",
                         AstRule::BufferRead => "ARB-011",
                         AstRule::Transform => "ARB-012",
+                        AstRule::Pattern => "ARB-020",
+                        AstRule::Allocation => "ARB-021",
                     };
                     findings.push(taint_rule_finding(
                         rule_id,
@@ -1450,7 +1466,7 @@ fn analyze_script(
     }
 }
 
-/// Builds an ARB-001/002/011/012 finding; shared by the AST engine and the heuristics
+/// Builds an ARB-001/002/011/012/020/021 finding; shared by the AST engine and the heuristics
 /// so both report identical titles, messages and remediation.
 fn taint_rule_finding(
     rule_id: &str,
@@ -1466,7 +1482,7 @@ fn taint_rule_finding(
             "NaN / math.huge shop quantity bypass",
             "Economy",
             Severity::Critical,
-            "Untrusted numeric argument reaches currency/inventory math without NaN (qty ~= qty) and typeof(qty) == \"number\" checks.",
+            "Untrusted numeric argument reaches currency/inventory math without proving it is a number, not NaN, not negative and finite or capped; a negative or math.huge amount passes type and NaN checks.",
             "Guard with: if typeof(qty) ~= \"number\" or qty ~= qty or qty <= 0 or qty > MAX_QTY or math.floor(qty) ~= qty then return end (set max_quantity in arbiter.toml to have Arbiter generate the cap)",
         ),
         "ARB-002" => (
@@ -1489,6 +1505,20 @@ fn taint_rule_finding(
             Severity::High,
             "Client-supplied Vector3/CFrame is applied to server transforms without verifying all components are finite (non-NaN, non-Inf).",
             "Validate typeof(pos) == \"Vector3\" and pos == pos and math.abs(pos.X) < 1e4 before applying transforms.",
+        ),
+        "ARB-020" => (
+            "Client text used as a Lua pattern",
+            "Availability",
+            Severity::High,
+            "Client-controlled string is used as a Lua pattern; patterns backtrack, so a short pattern such as string.rep(\".-\", 8) .. \"Z\" can stall the server for tens of seconds. A length limit does not prevent this.",
+            "Search literally with string.find(text, query, 1, true), or escape the pattern first: query = query:gsub(\"%p\", \"%%%0\")",
+        ),
+        "ARB-021" => (
+            "Client-sized allocation or loop",
+            "Availability",
+            Severity::Medium,
+            "Client-controlled number sets the size of string.rep / table.create / buffer.create or the limit of a numeric for loop with no upper bound; one request can allocate hundreds of megabytes or loop for minutes.",
+            "Cap the size before using it: if typeof(n) ~= \"number\" or n ~= n or n < 0 or n > MAX then return end",
         ),
         other => unreachable!("not a taint rule: {other}"),
     };

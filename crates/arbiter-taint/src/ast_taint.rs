@@ -22,7 +22,8 @@
 //!   its result guards the branch, a `Guard` check (which errors) from its call on.
 //!
 //! Rules computed here: ARB-001 (economy NaN/type), ARB-002 (UTF-8 to DataStore),
-//! ARB-011 (unchecked buffer reads) and ARB-012 (non-finite transforms). The caller
+//! ARB-011 (unchecked buffer reads), ARB-012 (non-finite transforms), ARB-020
+//! (client text used as a Lua pattern) and ARB-021 (client-sized allocation or loop). The caller
 //! falls back to the line heuristics when the script does not parse or a handler
 //! cannot be resolved to a function body.
 
@@ -49,6 +50,8 @@ bitflags::bitflags! {
         const BUFLEN   = 1 << 8;
         const TYPE_STR = 1 << 9;
         const TYPE_VEC = 1 << 10;
+        /// Pattern magic characters escaped (`s:gsub("%p", "%%%0")`).
+        const ESCAPED  = 1 << 11;
     }
 }
 
@@ -72,6 +75,10 @@ pub(crate) enum AstRule {
     BufferRead,
     /// ARB-012
     Transform,
+    /// ARB-020
+    Pattern,
+    /// ARB-021
+    Allocation,
 }
 
 #[derive(Debug, Clone)]
@@ -1506,6 +1513,16 @@ fn fresh(mut roots: Roots) -> Roots {
     roots
 }
 
+/// Like `fresh`, but an escaped pattern stays escaped (`safe:lower()`).
+fn keep_escaped(mut roots: Roots) -> Roots {
+    for f in roots.values_mut() {
+        f.guards &= G::ESCAPED;
+        f.relational = false;
+        f.scaled = false;
+    }
+    roots
+}
+
 /// The value no longer determines whether its roots are NaN or infinite.
 fn non_relational(mut roots: Roots) -> Roots {
     for f in roots.values_mut() {
@@ -1955,6 +1972,13 @@ fn unary_call(e: &Expression) -> Option<(String, &Expression)> {
     }
 }
 
+/// A `gsub` replacement that puts a `%` before each match (`"%%%0"`, `"%%%1"`)
+/// escapes the pattern magic characters it matched.
+fn escapes_pattern(repl: Option<&&Expression>) -> bool {
+    repl.and_then(|r| string_literal(r))
+        .is_some_and(|r| r.starts_with("%%%"))
+}
+
 fn type_bits(type_name: &str) -> G {
     match type_name {
         "number" => G::TYPE_NUM,
@@ -1974,6 +1998,10 @@ enum SinkKind {
     DataStore,
     Buffer,
     Transform,
+    /// Pattern argument of `string.find`/`match`/`gmatch`/`gsub`.
+    Pattern,
+    /// Size of `string.rep`, `table.create`, `buffer.create`, or a numeric `for` limit.
+    Allocation,
 }
 
 struct SinkEvent {
@@ -2130,6 +2158,8 @@ impl<'a, 's> Analyzer<'a, 's> {
                 AstRule::Utf8DataStore,
                 AstRule::BufferRead,
                 AstRule::Transform,
+                AstRule::Pattern,
+                AstRule::Allocation,
             ] {
                 let mut first: Option<&SinkEvent> = None;
                 let mut labels: Vec<&'static str> = Vec::new();
@@ -2189,6 +2219,22 @@ impl<'a, 's> Analyzer<'a, 's> {
                             }
                             vec!["UNBOUNDED_BUFFER"]
                         }
+                        // Luau patterns backtrack: `string.rep(".-", 8) .. "Z"` (17
+                        // characters) takes over 30 seconds on a short subject, so a
+                        // length cap does not help. Only `plain = true` (find) or
+                        // escaping the magic characters does.
+                        (AstRule::Pattern, SinkKind::Pattern) => {
+                            if g.intersects(G::ESCAPED | G::TYPE_NUM) {
+                                continue;
+                            }
+                            vec!["UNESCAPED_PATTERN"]
+                        }
+                        (AstRule::Allocation, SinkKind::Allocation) => {
+                            if g.contains(G::UPPER) {
+                                continue;
+                            }
+                            vec!["UNBOUNDED_SIZE"]
+                        }
                         (AstRule::Transform, SinkKind::Transform) => {
                             let mut m = Vec::new();
                             if !g.contains(G::NAN) {
@@ -2225,7 +2271,7 @@ impl<'a, 's> Analyzer<'a, 's> {
                         .unwrap_or(ev.top_line),
                     _ => ev.stmt_line,
                 };
-                const ORDER: [&str; 8] = [
+                const ORDER: [&str; 10] = [
                     "UNTRUSTED_TYPE",
                     "MAY_BE_NAN",
                     "MAY_BE_INF",
@@ -2234,6 +2280,8 @@ impl<'a, 's> Analyzer<'a, 's> {
                     "INVALID_UTF8",
                     "UNBOUNDED_LEN",
                     "UNBOUNDED_BUFFER",
+                    "UNESCAPED_PATTERN",
+                    "UNBOUNDED_SIZE",
                 ];
                 labels.sort_by_key(|l| ORDER.iter().position(|o| o == l));
                 out.push(AstFinding {
@@ -2371,7 +2419,8 @@ impl<'a, 's> Analyzer<'a, 's> {
             }
             Stmt::NumericFor(f) => {
                 self.eval(f.start(), st);
-                self.eval(f.end(), st);
+                let limit = self.eval(f.end(), st);
+                self.sink(SinkKind::Allocation, limit);
                 if let Some(step) = f.step() {
                     self.eval(step, st);
                 }
@@ -2875,10 +2924,33 @@ impl<'a, 's> Analyzer<'a, 's> {
             }
             _ => {}
         }
+        match text {
+            "string.find" | "string.match" | "string.gmatch" | "string.gsub" => {
+                let plain =
+                    text == "string.find" && args.get(3).is_some_and(|a| is_symbol(a, "true"));
+                if let (false, Some(p)) = (plain, vals.get(1)) {
+                    self.sink(SinkKind::Pattern, p.clone());
+                }
+                if text == "string.gsub" && escapes_pattern(args.get(2)) {
+                    self.hint(&arg0, STRING);
+                    return with_guards(fresh(arg0), G::ESCAPED);
+                }
+            }
+            "string.rep" => {
+                if let Some(n) = vals.get(1) {
+                    self.sink(SinkKind::Allocation, n.clone());
+                }
+            }
+            "table.create" | "buffer.create" => {
+                self.sink(SinkKind::Allocation, arg0.clone());
+            }
+            _ => {}
+        }
         if text.starts_with("string.") {
             self.hint(&arg0, STRING);
             return match last_segment(text) {
                 "len" | "byte" | "find" => Roots::new(),
+                "lower" | "upper" => keep_escaped(arg0),
                 _ => fresh(joined(vals)),
             };
         }
@@ -2923,6 +2995,24 @@ impl<'a, 's> Analyzer<'a, 's> {
         }
         let vals = self.eval_args(args, st);
         match method {
+            "find" | "match" | "gmatch" | "gsub" => {
+                let plain = method == "find" && args.get(2).is_some_and(|a| is_symbol(a, "true"));
+                if let (false, Some(p)) = (plain, vals.first()) {
+                    self.sink(SinkKind::Pattern, p.clone());
+                }
+                if method == "gsub" && escapes_pattern(args.get(1)) {
+                    self.hint(&receiver, STRING);
+                    return with_guards(fresh(receiver), G::ESCAPED);
+                }
+            }
+            "rep" => {
+                if let Some(n) = vals.first() {
+                    self.sink(SinkKind::Allocation, n.clone());
+                }
+            }
+            _ => {}
+        }
+        match method {
             "SetAsync" => {
                 if let Some(v) = vals.get(1) {
                     self.sink(SinkKind::DataStore, v.clone());
@@ -2966,9 +3056,12 @@ impl<'a, 's> Analyzer<'a, 's> {
             }
             // Derived strings carry no guards: `s:sub()` can cut a multi-byte
             // character in half, so a UTF-8 check on `s` does not cover the result.
-            "sub" | "lower" | "upper" | "gsub" | "rep" | "reverse" | "format" | "match"
-                if !receiver.is_empty() =>
-            {
+            // Changing case keeps an escaped pattern escaped.
+            "lower" | "upper" if !receiver.is_empty() => {
+                self.hint(&receiver, STRING);
+                return keep_escaped(receiver);
+            }
+            "sub" | "gsub" | "rep" | "reverse" | "format" | "match" if !receiver.is_empty() => {
                 self.hint(&receiver, STRING);
                 return fresh(receiver);
             }
@@ -3766,6 +3859,41 @@ end)
             a.findings.iter().any(|f| f.rule == AstRule::Utf8DataStore),
             "{:?}",
             a.findings
+        );
+    }
+
+    #[test]
+    fn availability_sinks_accept_capped_or_literal_use() {
+        let src = r#"
+R.OnServerEvent:Connect(function(player, count, query, id)
+    for i = 1, math.min(count, 10) do print(i) end
+    for i = 1, #query do print(i) end
+    local rows = table.create(math.clamp(count, 0, 50))
+    if string.find(Names, query, 1, true) then print(rows) end
+    if tostring(id):match("^%d+$") then print(id) end
+    local n = tonumber(id)
+    if n and string.find(Names, n) then print(n) end
+end)
+"#;
+        let r = rules(src);
+        assert!(
+            r.iter()
+                .all(|f| f.0 != AstRule::Pattern && f.0 != AstRule::Allocation),
+            "{r:?}"
+        );
+        let src = r#"
+R.OnServerEvent:Connect(function(player, count, query)
+    local buf = buffer.create(count)
+    for _ in string.gmatch(Names, query) do print(buf) end
+end)
+"#;
+        let r: Vec<_> = rules(src).into_iter().map(|f| (f.0, f.2)).collect();
+        assert_eq!(
+            r,
+            vec![
+                (AstRule::Allocation, "count".to_string()),
+                (AstRule::Pattern, "query".to_string())
+            ]
         );
     }
 
