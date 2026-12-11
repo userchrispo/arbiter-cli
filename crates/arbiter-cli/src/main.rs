@@ -70,9 +70,14 @@ enum Commands {
         path: PathBuf,
         #[arg(long)]
         json: bool,
-        /// Exit with code 1 if any attack surface remains Vulnerable
+        /// Exit with code 1 if any attack surface remains Vulnerable or a finding in
+        /// handler-hosting code cannot be attributed to a surface
         #[arg(long)]
         strict: bool,
+        /// Exit with code 1 if any remote, prompt or IDL event has no discovered server
+        /// handler (status NoHandlerFound), i.e. nothing about it was verified
+        #[arg(long)]
+        require_handlers: bool,
     },
     /// Preview or apply lossless full_moon-verified Luau patches
     Patch {
@@ -307,12 +312,13 @@ fn main() -> ExitCode {
                             println!("  fix:  {}", f.remediation);
                         }
                         println!(
-                            "\nTotal: {} finding(s) | Coverage Ledger: {}/{} safe, {} vulnerable, {} waived. Run `arbiter patch {}` to preview fixes.",
+                            "\nTotal: {} finding(s) | Coverage Ledger: {}/{} safe, {} vulnerable, {} waived, {} without handler. Run `arbiter patch {}` to preview fixes.",
                             report.findings.len(),
                             report.coverage_ledger.verified_safe,
                             report.coverage_ledger.total_surfaces,
                             report.coverage_ledger.vulnerable,
                             report.coverage_ledger.waived,
+                            report.coverage_ledger.no_handler,
                             path.display()
                         );
                     }
@@ -330,7 +336,12 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
 
-        Commands::Ledger { path, json, strict } => {
+        Commands::Ledger {
+            path,
+            json,
+            strict,
+            require_handlers,
+        } => {
             let Some(graph) = load_graph(&path) else {
                 return ExitCode::from(2);
             };
@@ -340,16 +351,17 @@ fn main() -> ExitCode {
                 println!("{}", serde_json::to_string_pretty(ledger).unwrap());
             } else {
                 println!(
-                    "Arbiter Coverage Ledger for {} ({} surfaces: {} safe, {} vulnerable, {} waived)",
+                    "Arbiter Coverage Ledger for {} ({} surfaces: {} safe, {} vulnerable, {} waived, {} without handler)",
                     report.target_name,
                     ledger.total_surfaces,
                     ledger.verified_safe,
                     ledger.vulnerable,
-                    ledger.waived
+                    ledger.waived,
+                    ledger.no_handler
                 );
                 for entry in &ledger.entries {
                     println!(
-                        "  [{:<12}] {:<20} {:<20} {}:{} {:?}",
+                        "  [{:<14}] {:<20} {:<20} {}:{} {:?}",
                         format!("{:?}", entry.status),
                         entry.name,
                         entry.adapter,
@@ -358,8 +370,19 @@ fn main() -> ExitCode {
                         entry.finding_ids
                     );
                 }
+                if ledger.unattributed_findings > 0 {
+                    println!(
+                        "  note: {} finding(s) sit in handler scripts outside any handler and are not attributed to a surface; see `arbiter scan`.",
+                        ledger.unattributed_findings
+                    );
+                }
+                if ledger.no_handler > 0 {
+                    println!(
+                        "  note: NoHandlerFound surfaces were not verified: no server handler for them was found in the scanned sources."
+                    );
+                }
             }
-            if strict && !ledger.all_resolved {
+            if (strict && !ledger.all_resolved) || (require_handlers && ledger.no_handler > 0) {
                 return ExitCode::from(1);
             }
             ExitCode::SUCCESS

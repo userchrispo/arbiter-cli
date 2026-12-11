@@ -1,5 +1,7 @@
-use arbiter_adapters::{discover_remotes, DiscoveredRemote};
+use arbiter_adapters::{discover_remotes, DiscoveredRemote, SurfaceOrigin};
 use arbiter_dom::{ExecContext, ProjectGraph, ScriptUnit};
+mod ast_taint;
+use ast_taint::{AstRule, HandlerSpan};
 mod parse_guard;
 
 use bitflags::bitflags;
@@ -107,6 +109,8 @@ fn default_confidence() -> Confidence {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WaivedFinding {
     pub rule_id: String,
+    #[serde(default)]
+    pub script_id: String,
     pub roblox_path: String,
     pub line: usize,
     pub reason: String,
@@ -115,9 +119,16 @@ pub struct WaivedFinding {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SurfaceStatus {
+    /// A handler was found and analyzed, and no finding falls inside it.
     VerifiedSafe,
+    /// At least one unwaived finding falls inside the handler.
     Vulnerable,
+    /// Every finding inside the handler is covered by a valid waiver.
     Waived,
+    /// The surface exists (place instance, IDL event, packet definition) but no server
+    /// handler for it was found in the scanned sources, so nothing was verified. Either
+    /// it is unused, or it is handled by code Arbiter cannot see.
+    NoHandlerFound,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,6 +140,11 @@ pub struct SurfaceLedgerEntry {
     pub uses_binary_buffer: bool,
     pub status: SurfaceStatus,
     pub finding_ids: Vec<String>,
+    #[serde(default)]
+    pub origin: SurfaceOrigin,
+    /// Lines of the handler code the status was derived from, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler_lines: Option<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,6 +153,15 @@ pub struct CoverageLedger {
     pub verified_safe: usize,
     pub vulnerable: usize,
     pub waived: usize,
+    /// Surfaces with status [`SurfaceStatus::NoHandlerFound`].
+    #[serde(default)]
+    pub no_handler: usize,
+    /// Findings in scripts that host handlers but outside every handler's code (for
+    /// example in module-level code). They cannot be pinned to one surface.
+    #[serde(default)]
+    pub unattributed_findings: usize,
+    /// `true` when no surface is vulnerable and no finding is unattributed. Surfaces
+    /// without a handler do not count against it; see `no_handler`.
     pub all_resolved: bool,
     pub entries: Vec<SurfaceLedgerEntry>,
 }
@@ -385,23 +410,27 @@ pub fn scan_project_with_diff(
     let remotes = discover_remotes(graph);
     let mut raw_findings = Vec::new();
 
+    let mut handler_spans: HashMap<String, Vec<HandlerSpan>> = HashMap::new();
     for script in &graph.scripts {
         if script.disabled {
             continue;
         }
-        analyze_script(script, graph, &mut raw_findings);
+        let spans = analyze_script(script, graph, &mut raw_findings);
+        handler_spans.insert(script.id.clone(), spans);
     }
 
     // Apply auditable inline waivers (`-- arbiter-ignore ARB-XXX: reason expires=YYYY-MM-DD`)
     let today = today_utc_iso();
-    let scripts_by_id: HashMap<&str, &ScriptUnit> =
-        graph.scripts.iter().map(|s| (s.id.as_str(), s)).collect();
+    let lines_by_id: HashMap<&str, Vec<&str>> = graph
+        .scripts
+        .iter()
+        .map(|s| (s.id.as_str(), s.source.lines().collect()))
+        .collect();
     let mut findings = Vec::new();
     let mut waived_findings = Vec::new();
     for mut f in raw_findings {
-        let script = scripts_by_id.get(f.script_id.as_str()).copied();
-        if let Some(waiver) = script.and_then(|s| find_inline_waiver(&s.source, f.line, &f.rule_id))
-        {
+        let lines = lines_by_id.get(f.script_id.as_str());
+        if let Some(waiver) = lines.and_then(|l| find_inline_waiver(l, f.line, &f.rule_id)) {
             match waiver.expires.as_deref() {
                 Some(exp) if !is_iso_date(exp) => f.message.push_str(&format!(
                     " [INVALID WAIVER IGNORED: expires={exp} is not YYYY-MM-DD]"
@@ -413,6 +442,7 @@ pub fn scan_project_with_diff(
                 _ => {
                     waived_findings.push(WaivedFinding {
                         rule_id: f.rule_id,
+                        script_id: f.script_id,
                         roblox_path: f.roblox_path,
                         line: f.line,
                         reason: waiver.reason,
@@ -448,7 +478,8 @@ pub fn scan_project_with_diff(
             .then_with(|| a.line.cmp(&b.line))
     });
 
-    let coverage_ledger = build_coverage_ledger(&remotes, &findings, &waived_findings);
+    let coverage_ledger =
+        build_coverage_ledger(&remotes, &findings, &waived_findings, &handler_spans);
 
     ScanReport {
         target_name: graph.target_name.clone(),
@@ -471,10 +502,10 @@ struct InlineWaiver {
 
 /// Looks for `arbiter-ignore <RULE>[, <RULE>...][:] [reason] [expires=YYYY-MM-DD]`
 /// on the finding's line or the line directly above it.
-fn find_inline_waiver(source: &str, line: usize, rule_id: &str) -> Option<InlineWaiver> {
+fn find_inline_waiver(lines: &[&str], line: usize, rule_id: &str) -> Option<InlineWaiver> {
     let idx = line.checked_sub(1)?;
     let start = idx.saturating_sub(1);
-    let window: Vec<&str> = source.lines().skip(start).take(idx - start + 1).collect();
+    let window = lines.get(start..=idx.min(lines.len().checked_sub(1)?))?;
     for l in window.iter().rev() {
         let Some(pos) = l.find("arbiter-ignore") else {
             continue;
@@ -523,55 +554,158 @@ fn find_inline_waiver(source: &str, line: usize, rule_id: &str) -> Option<Inline
     None
 }
 
+/// Judges every discovered surface from the findings inside its handler's code.
+///
+/// Handler surfaces are matched to the handler span (AST or heuristic) registered on
+/// their line, and only findings of the same script (by script id) whose line falls
+/// inside that span count against them. Definition and instance surfaces take the worst status of the
+/// handlers with the same name, or [`SurfaceStatus::NoHandlerFound`] when none exists.
 fn build_coverage_ledger(
     remotes: &[DiscoveredRemote],
     findings: &[Finding],
     waived: &[WaivedFinding],
+    handler_spans: &HashMap<String, Vec<HandlerSpan>>,
 ) -> CoverageLedger {
-    let mut entries = Vec::new();
-    let mut verified_safe = 0;
-    let mut vulnerable = 0;
-    let mut waived_count = 0;
-
-    for r in remotes {
-        let source = normalize_path(&r.source_path);
-        let matching_findings: Vec<String> = findings
-            .iter()
-            .filter(|f| path_has_suffix(&normalize_path(&f.roblox_path), &source))
-            .map(|f| f.rule_id.clone())
-            .collect();
-        let matching_waived = waived
-            .iter()
-            .any(|w| path_has_suffix(&normalize_path(&w.roblox_path), &source));
-
-        let status = if !matching_findings.is_empty() {
-            vulnerable += 1;
-            SurfaceStatus::Vulnerable
-        } else if matching_waived {
-            waived_count += 1;
-            SurfaceStatus::Waived
-        } else {
-            verified_safe += 1;
-            SurfaceStatus::VerifiedSafe
-        };
-
-        entries.push(SurfaceLedgerEntry {
-            name: r.name.clone(),
-            adapter: format!("{:?}", r.adapter),
-            source_path: r.source_path.clone(),
-            line: r.line,
-            uses_binary_buffer: r.uses_binary_buffer,
-            status,
-            finding_ids: matching_findings,
-        });
+    fn rank(s: SurfaceStatus) -> u8 {
+        match s {
+            SurfaceStatus::Vulnerable => 3,
+            SurfaceStatus::Waived => 2,
+            SurfaceStatus::VerifiedSafe => 1,
+            SurfaceStatus::NoHandlerFound => 0,
+        }
     }
 
+    // Handler span of each surface: the span registered on its line, else the span
+    // containing it. `None` (e.g. TeleportData reads) means the whole script.
+    let spans: Vec<Option<(usize, usize)>> = remotes
+        .iter()
+        .map(|r| {
+            let spans = handler_spans.get(&r.script_id)?;
+            spans
+                .iter()
+                .find(|h| h.anchor_line == r.line)
+                .or_else(|| {
+                    spans
+                        .iter()
+                        .find(|h| (h.start_line..=h.end_line).contains(&r.line))
+                })
+                .map(|h| (h.start_line, h.end_line))
+        })
+        .collect();
+    let covers = |span: Option<(usize, usize)>, line: usize| {
+        span.is_none_or(|(a, b)| (a..=b).contains(&line))
+    };
+    let mut findings_by_script: HashMap<&str, Vec<&Finding>> = HashMap::new();
+    for f in findings {
+        findings_by_script
+            .entry(f.script_id.as_str())
+            .or_default()
+            .push(f);
+    }
+    let mut waived_by_script: HashMap<&str, Vec<&WaivedFinding>> = HashMap::new();
+    for w in waived {
+        waived_by_script
+            .entry(w.script_id.as_str())
+            .or_default()
+            .push(w);
+    }
+
+    // Pass 1: surfaces backed by handler code.
+    let mut entries: Vec<SurfaceLedgerEntry> = remotes
+        .iter()
+        .zip(&spans)
+        .map(|(r, &span)| {
+            let (status, finding_ids, handler_lines) = if r.origin == SurfaceOrigin::Handler {
+                let ids: Vec<String> = findings_by_script
+                    .get(r.script_id.as_str())
+                    .into_iter()
+                    .flatten()
+                    .filter(|f| covers(span, f.line))
+                    .map(|f| f.rule_id.clone())
+                    .collect();
+                let any_waived = waived_by_script
+                    .get(r.script_id.as_str())
+                    .into_iter()
+                    .flatten()
+                    .any(|w| covers(span, w.line));
+                let status = if !ids.is_empty() {
+                    SurfaceStatus::Vulnerable
+                } else if any_waived {
+                    SurfaceStatus::Waived
+                } else {
+                    SurfaceStatus::VerifiedSafe
+                };
+                (status, ids, span)
+            } else {
+                (SurfaceStatus::NoHandlerFound, Vec::new(), None)
+            };
+            SurfaceLedgerEntry {
+                name: r.name.clone(),
+                adapter: format!("{:?}", r.adapter),
+                source_path: r.source_path.clone(),
+                line: r.line,
+                uses_binary_buffer: r.uses_binary_buffer,
+                status,
+                finding_ids,
+                origin: r.origin,
+                handler_lines,
+            }
+        })
+        .collect();
+
+    // Pass 2: definitions and instances inherit from same-named handlers.
+    let mut by_name: HashMap<String, (SurfaceStatus, Vec<String>)> = HashMap::new();
+    for e in entries
+        .iter()
+        .filter(|e| e.origin == SurfaceOrigin::Handler)
+    {
+        let slot = by_name
+            .entry(e.name.clone())
+            .or_insert((SurfaceStatus::NoHandlerFound, Vec::new()));
+        if rank(e.status) > rank(slot.0) {
+            slot.0 = e.status;
+        }
+        slot.1.extend(e.finding_ids.iter().cloned());
+    }
+    for e in entries
+        .iter_mut()
+        .filter(|e| e.origin != SurfaceOrigin::Handler)
+    {
+        if let Some((status, ids)) = by_name.get(&e.name) {
+            e.status = *status;
+            e.finding_ids = ids.clone();
+        }
+    }
+
+    // Findings in handler-hosting scripts that no handler span contains.
+    let mut spans_by_script: HashMap<&str, Vec<Option<(usize, usize)>>> = HashMap::new();
+    for (r, &span) in remotes.iter().zip(&spans) {
+        if r.origin == SurfaceOrigin::Handler {
+            spans_by_script
+                .entry(r.script_id.as_str())
+                .or_default()
+                .push(span);
+        }
+    }
+    let unattributed_findings = findings
+        .iter()
+        .filter(|f| {
+            spans_by_script
+                .get(f.script_id.as_str())
+                .is_some_and(|spans| !spans.iter().any(|&s| covers(s, f.line)))
+        })
+        .count();
+
+    let count = |s: SurfaceStatus| entries.iter().filter(|e| e.status == s).count();
+    let vulnerable = count(SurfaceStatus::Vulnerable);
     CoverageLedger {
         total_surfaces: entries.len(),
-        verified_safe,
+        verified_safe: count(SurfaceStatus::VerifiedSafe),
         vulnerable,
-        waived: waived_count,
-        all_resolved: vulnerable == 0,
+        waived: count(SurfaceStatus::Waived),
+        no_handler: count(SurfaceStatus::NoHandlerFound),
+        unattributed_findings,
+        all_resolved: vulnerable == 0 && unattributed_findings == 0,
         entries,
     }
 }
@@ -840,12 +974,36 @@ fn contains_ident(code: &str, ident: &str) -> bool {
     false
 }
 
-fn analyze_script(script: &ScriptUnit, graph: &ProjectGraph, findings: &mut Vec<Finding>) {
-    let ast_verified = luau_parses(&script.source);
+/// Analyzes one script and returns the spans of its client-triggerable handlers
+/// (used by the Coverage Ledger to attribute findings to surfaces).
+fn analyze_script(
+    script: &ScriptUnit,
+    graph: &ProjectGraph,
+    findings: &mut Vec<Finding>,
+) -> Vec<HandlerSpan> {
     let clean_source = strip_comments_preserving_lines(&script.source);
     let mut clean_script = script.clone();
     clean_script.source = clean_source;
     let lines: Vec<&str> = clean_script.source.lines().collect();
+
+    let ast = ast_taint::analyze(&script.source, &graph.config.sanitizers);
+    let ast_verified = ast.is_some();
+    let marker_lines: Vec<usize> = (0..lines.len())
+        .filter(|&i| is_handler_line(lines[i]))
+        .map(|i| i + 1)
+        .collect();
+    // The AST engine replaces the heuristics for ARB-001/002/011/012 only when it
+    // resolved every handler registration and accounts for every line the heuristics
+    // would treat as a handler; otherwise this script falls back to the heuristics.
+    let authoritative = ast.as_ref().filter(|a| {
+        a.complete
+            && !a.handlers.is_empty()
+            && marker_lines.iter().all(|&l| {
+                a.handlers
+                    .iter()
+                    .any(|h| h.anchor_line == l || (h.start_line..=h.end_line).contains(&l))
+            })
+    });
 
     // ARB-005: Backdoors (checked in ALL scripts, especially Workspace free models)
     check_backdoors(&clean_script, &lines, ast_verified, findings);
@@ -861,28 +1019,51 @@ fn analyze_script(script: &ScriptUnit, graph: &ProjectGraph, findings: &mut Vec<
 
     // Server & shared module checks
     if clean_script.exec_context != ExecContext::Client {
-        check_economy_nan(
-            &clean_script,
-            &lines,
-            ast_verified,
-            &graph.config.sanitizers,
-            findings,
-        );
-        check_utf8_datastore(
-            &clean_script,
-            &lines,
-            ast_verified,
-            &graph.config.sanitizers,
-            findings,
-        );
+        match authoritative {
+            Some(analysis) => {
+                for f in &analysis.findings {
+                    let rule_id = match f.rule {
+                        AstRule::Economy => "ARB-001",
+                        AstRule::Utf8DataStore => "ARB-002",
+                        AstRule::BufferRead => "ARB-011",
+                        AstRule::Transform => "ARB-012",
+                    };
+                    findings.push(taint_rule_finding(
+                        rule_id,
+                        &clean_script,
+                        &lines,
+                        f.line,
+                        Some(f.target.clone()),
+                        f.remaining_taint.clone(),
+                        true,
+                    ));
+                }
+            }
+            None => {
+                check_economy_nan(
+                    &clean_script,
+                    &lines,
+                    ast_verified,
+                    &graph.config.sanitizers,
+                    findings,
+                );
+                check_utf8_datastore(
+                    &clean_script,
+                    &lines,
+                    ast_verified,
+                    &graph.config.sanitizers,
+                    findings,
+                );
+                check_buffer_bounds(&clean_script, &lines, ast_verified, findings);
+                check_cframe_nan(&clean_script, &lines, ast_verified, findings);
+            }
+        }
         check_race_condition(&clean_script, &lines, ast_verified, findings);
         check_missing_distance(&clean_script, &lines, ast_verified, findings);
         check_process_receipt(&clean_script, &lines, ast_verified, findings);
         check_invoke_client(&clean_script, &lines, ast_verified, findings);
         check_teleport_data(&clean_script, &lines, ast_verified, findings);
         check_network_owner(&clean_script, &lines, ast_verified, findings);
-        check_buffer_bounds(&clean_script, &lines, ast_verified, findings);
-        check_cframe_nan(&clean_script, &lines, ast_verified, findings);
         check_shared_table_race(&clean_script, &lines, ast_verified, findings);
         check_memory_store_race(&clean_script, &lines, ast_verified, findings);
         check_datastore_pcall(&clean_script, &lines, ast_verified, findings);
@@ -891,6 +1072,87 @@ fn analyze_script(script: &ScriptUnit, graph: &ProjectGraph, findings: &mut Vec<
             check_humanoid_trust(&clean_script, &lines, ast_verified, findings);
         }
         check_yield_hazard_toctou(&clean_script, &lines, ast_verified, findings);
+    }
+
+    match authoritative {
+        Some(analysis) => analysis.handlers.clone(),
+        // Heuristic spans: each handler runs from its marker line to the next one.
+        None => marker_lines
+            .iter()
+            .enumerate()
+            .map(|(k, &line)| HandlerSpan {
+                anchor_line: line,
+                start_line: line,
+                end_line: marker_lines
+                    .get(k + 1)
+                    .map(|next| next - 1)
+                    .unwrap_or(lines.len().max(line)),
+            })
+            .collect(),
+    }
+}
+
+/// Builds an ARB-001/002/011/012 finding; shared by the AST engine and the heuristics
+/// so both report identical titles, messages and remediation.
+fn taint_rule_finding(
+    rule_id: &str,
+    script: &ScriptUnit,
+    lines: &[&str],
+    line: usize,
+    target_param: Option<String>,
+    remaining_taint: Vec<String>,
+    ast_verified: bool,
+) -> Finding {
+    let (title, category, severity, message, remediation) = match rule_id {
+        "ARB-001" => (
+            "NaN / math.huge shop quantity bypass",
+            "Economy",
+            Severity::Critical,
+            "Untrusted numeric argument reaches currency/inventory math without NaN (qty ~= qty) and typeof(qty) == \"number\" checks.",
+            "Guard with: if typeof(qty) ~= \"number\" or qty ~= qty or qty <= 0 or qty > MAX_QTY or math.floor(qty) ~= qty then return end (set max_quantity in arbiter.toml to have Arbiter generate the cap)",
+        ),
+        "ARB-002" => (
+            "Invalid UTF-8 DataStore rollback duplication",
+            "DataStore",
+            Severity::Critical,
+            "Client-controlled string reaches DataStore persistence without utf8.len() validation; invalid bytes force SetAsync to fail and can roll back traded items.",
+            "Validate strings before saving: if typeof(str) ~= \"string\" or not utf8.len(str) or #str > MAX_LEN then return end",
+        ),
+        "ARB-011" => (
+            "Unvalidated binary buffer read on remote payload",
+            "Networking",
+            Severity::High,
+            "Handler calls buffer.read* on a client payload without verifying typeof(buf) == \"buffer\" and buffer.len(buf), enabling OOB server errors.",
+            "Validate typeof(buf) == \"buffer\" and buffer.len(buf) >= expectedBytes before reading.",
+        ),
+        "ARB-012" => (
+            "Unvalidated CFrame/Vector3 NaN propagation",
+            "Physics",
+            Severity::High,
+            "Client-supplied Vector3/CFrame is applied to server transforms without verifying all components are finite (non-NaN, non-Inf).",
+            "Validate typeof(pos) == \"Vector3\" and pos == pos and math.abs(pos.X) < 1e4 before applying transforms.",
+        ),
+        other => unreachable!("not a taint rule: {other}"),
+    };
+    Finding {
+        rule_id: rule_id.into(),
+        title: title.into(),
+        category: category.into(),
+        severity,
+        confidence: Confidence::HighStatic,
+        script_id: script.id.clone(),
+        roblox_path: script.roblox_path.clone(),
+        disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
+        line,
+        target_param,
+        code_excerpt: lines
+            .get(line.saturating_sub(1))
+            .map(|l| l.trim().to_string())
+            .unwrap_or_default(),
+        message: message.into(),
+        remediation: remediation.into(),
+        remaining_taint,
+        ast_verified,
     }
 }
 
@@ -921,6 +1183,9 @@ fn mask_to_labels(mask: TaintMask) -> Vec<String> {
     }
     if mask.contains(TaintMask::INVALID_UTF8) {
         out.push("INVALID_UTF8".into());
+    }
+    if mask.contains(TaintMask::UNBOUNDED_LEN) {
+        out.push("UNBOUNDED_LEN".into());
     }
     if mask.contains(TaintMask::UNVERIFIED_DIST) {
         out.push("UNVERIFIED_DIST".into());
@@ -1042,23 +1307,15 @@ fn check_economy_nan(
             .position(|l| l.contains("<= 0") && !l.contains("typeof("))
             .map(|rel| handler_start + rel)
             .unwrap_or(idx);
-        findings.push(Finding {
-            rule_id: "ARB-001".into(),
-            title: "NaN / math.huge shop quantity bypass".into(),
-            category: "Economy".into(),
-            severity: Severity::Critical,
-            confidence: Confidence::HighStatic,
-            script_id: script.id.clone(),
-            roblox_path: script.roblox_path.clone(),
-            disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
-            line: report_idx + 1,
-            target_param: target_param.clone(),
-            code_excerpt: lines[report_idx].trim().to_string(),
-            message: "Untrusted numeric argument reaches currency/inventory math without NaN (qty ~= qty) and typeof(qty) == \"number\" checks.".into(),
-            remediation: "Guard with: if typeof(qty) ~= \"number\" or qty ~= qty or qty <= 0 or qty > MAX_QTY or math.floor(qty) ~= qty then return end (set max_quantity in arbiter.toml to have Arbiter generate the cap)".into(),
-            remaining_taint: mask_to_labels(mask),
+        findings.push(taint_rule_finding(
+            "ARB-001",
+            script,
+            lines,
+            report_idx + 1,
+            target_param.clone(),
+            mask_to_labels(mask),
             ast_verified,
-        });
+        ));
     }
 }
 
@@ -1118,23 +1375,15 @@ fn check_utf8_datastore(
     let handles_string = target_param.is_some() || (client_param_on_sink && declares_string);
 
     if handles_string && !src.contains("utf8.len(") {
-        findings.push(Finding {
-            rule_id: "ARB-002".into(),
-            title: "Invalid UTF-8 DataStore rollback duplication".into(),
-            category: "DataStore".into(),
-            severity: Severity::Critical,
-            confidence: Confidence::HighStatic,
-            script_id: script.id.clone(),
-            roblox_path: script.roblox_path.clone(),
-            disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
-            line: idx + 1,
-            code_excerpt: lines[idx].trim().to_string(),
+        findings.push(taint_rule_finding(
+            "ARB-002",
+            script,
+            lines,
+            idx + 1,
             target_param,
-            message: "Client-controlled string reaches DataStore persistence without utf8.len() validation; invalid bytes force SetAsync to fail and can roll back traded items.".into(),
-            remediation: "Validate strings before saving: if typeof(str) ~= \"string\" or not utf8.len(str) or #str > MAX_LEN then return end".into(),
-            remaining_taint: mask_to_labels(TaintMask::INVALID_UTF8 | TaintMask::UNBOUNDED_LEN),
+            mask_to_labels(TaintMask::INVALID_UTF8 | TaintMask::UNBOUNDED_LEN),
             ast_verified,
-        });
+        ));
     }
 }
 
@@ -1510,23 +1759,15 @@ fn check_buffer_bounds(
     {
         if !src.contains("buffer.len(") {
             let buf_param = extract_first_call_arg(lines[idx], "buffer.read");
-            findings.push(Finding {
-                rule_id: "ARB-011".into(),
-                title: "Unvalidated binary buffer read on remote payload".into(),
-                category: "Networking".into(),
-                severity: Severity::High,
-                confidence: Confidence::HighStatic,
-                script_id: script.id.clone(),
-                roblox_path: script.roblox_path.clone(),
-                disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
-                line: idx + 1,
-                code_excerpt: lines[idx].trim().to_string(),
-                target_param: buf_param,
-                message: "Handler calls buffer.read* on a client payload without verifying typeof(buf) == \"buffer\" and buffer.len(buf), enabling OOB server errors.".into(),
-                remediation: "Validate typeof(buf) == \"buffer\" and buffer.len(buf) >= expectedBytes before reading.".into(),
-                remaining_taint: vec!["UNBOUNDED_BUFFER".into()],
+            findings.push(taint_rule_finding(
+                "ARB-011",
+                script,
+                lines,
+                idx + 1,
+                buf_param,
+                vec!["UNBOUNDED_BUFFER".into()],
                 ast_verified,
-            });
+            ));
         }
     }
 }
@@ -1549,23 +1790,15 @@ fn check_cframe_nan(
         if !checks_finite
             && (src.contains("targetPos") || src.contains("targetCFrame") || src.contains("pos"))
         {
-            findings.push(Finding {
-                rule_id: "ARB-012".into(),
-                title: "Unvalidated CFrame/Vector3 NaN propagation".into(),
-                category: "Physics".into(),
-                severity: Severity::High,
-            confidence: Confidence::HighStatic,
-            script_id: script.id.clone(),
-            roblox_path: script.roblox_path.clone(),
-                disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
-                line: idx + 1,
-                code_excerpt: lines[idx].trim().to_string(),
-            target_param: None,
-                message: "Client-supplied Vector3/CFrame is applied to server transforms without verifying all components are finite (non-NaN, non-Inf).".into(),
-                remediation: "Validate typeof(pos) == \"Vector3\" and pos == pos and math.abs(pos.X) < 1e4 before applying transforms.".into(),
-                remaining_taint: mask_to_labels(TaintMask::MAY_BE_NAN | TaintMask::MAY_BE_INF),
+            findings.push(taint_rule_finding(
+                "ARB-012",
+                script,
+                lines,
+                idx + 1,
+                None,
+                mask_to_labels(TaintMask::MAY_BE_NAN | TaintMask::MAY_BE_INF),
                 ast_verified,
-            });
+            ));
         }
     }
 }
@@ -2212,5 +2445,101 @@ end)
         assert!(stripped.contains("`a -- b {x}`"));
         assert!(!stripped.contains("real comment"));
         assert_eq!(stripped.lines().count(), 2);
+    }
+
+    #[test]
+    fn ledger_attributes_findings_to_the_handler_that_contains_them() {
+        let src = r#"local Remotes = game.ReplicatedStorage.Remotes
+local buy = Remotes:WaitForChild("BuyItem")
+buy.OnServerEvent:Connect(function(player, qty)
+    profile.Data.Coins -= qty
+end)
+Remotes.Ping.OnServerEvent:Connect(function(player, n)
+    print("ping")
+end)
+Remotes.Sell.OnServerEvent:Connect(function(player, amount)
+    -- arbiter-ignore ARB-001: amount is validated by the anti-cheat middleware expires=2999-01-01
+    profile.Data.Coins += amount
+end)
+"#;
+        let mut graph = graph_of(vec![server_script("shop", "SSS/Shop", src)]);
+        for name in ["BuyItem", "Ping", "Sell", "Orphan"] {
+            graph.remotes.push(arbiter_dom::RemoteNode {
+                name: name.into(),
+                class_name: "RemoteEvent".into(),
+                roblox_path: format!("ReplicatedStorage/Remotes/{name}"),
+            });
+        }
+        graph.blink_files.push(arbiter_dom::BlinkFile {
+            path: "net/x.blink".into(),
+            source: "event Unused {\n  from: Client,\n  data: u8\n}\n".into(),
+        });
+        let report = scan_project(&graph);
+        let ledger = &report.coverage_ledger;
+        let status = |name: &str| {
+            ledger
+                .entries
+                .iter()
+                .find(|e| e.name == name)
+                .map(|e| e.status)
+                .unwrap_or_else(|| panic!("no entry {name}: {:#?}", ledger.entries))
+        };
+        assert_eq!(status("BuyItem"), SurfaceStatus::Vulnerable);
+        assert_eq!(
+            status("Ping"),
+            SurfaceStatus::VerifiedSafe,
+            "same file, different handler"
+        );
+        assert_eq!(status("Sell"), SurfaceStatus::Waived);
+        assert_eq!(status("Orphan"), SurfaceStatus::NoHandlerFound);
+        assert_eq!(status("Unused"), SurfaceStatus::NoHandlerFound);
+        assert_eq!(
+            (
+                ledger.vulnerable,
+                ledger.verified_safe,
+                ledger.waived,
+                ledger.no_handler
+            ),
+            (1, 1, 1, 2)
+        );
+        assert_eq!(ledger.unattributed_findings, 0);
+        assert!(!ledger.all_resolved);
+        let buy = ledger.entries.iter().find(|e| e.name == "BuyItem").unwrap();
+        assert_eq!(buy.handler_lines, Some((3, 5)));
+    }
+
+    #[test]
+    fn ledger_counts_findings_outside_handlers_as_unattributed() {
+        let src = "local ok = Check:InvokeClient(somePlayer)\n\
+                   Remotes.Ping.OnServerEvent:Connect(function(player)\n\
+                   end)\n";
+        let report = scan_project(&graph_of(vec![server_script("m", "SSS/M", src)]));
+        let ledger = &report.coverage_ledger;
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "ARB-007" && f.line == 1));
+        assert_eq!(ledger.vulnerable, 0);
+        assert_eq!(ledger.unattributed_findings, 1);
+        assert!(
+            !ledger.all_resolved,
+            "an unattributed finding keeps the ledger open"
+        );
+    }
+
+    #[test]
+    fn heuristics_still_run_when_the_script_does_not_parse() {
+        let src = "Remote.OnServerEvent:Connect(function(player, qty)\n\
+                   \x20   if qty <= 0 then return end\n\
+                   \x20   profile.Data.Coins -= qty\n\
+                   end) )) broken";
+        let report = scan_project(&graph_of(vec![server_script("b", "SSS/B", src)]));
+        let f = report
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "ARB-001")
+            .expect("heuristic fallback");
+        assert!(!f.ast_verified);
+        assert_eq!(report.coverage_ledger.vulnerable, 1);
     }
 }

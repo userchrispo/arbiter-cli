@@ -27,21 +27,35 @@ const PARSER_THREAD_STACK: usize = 256 * 1024 * 1024;
 ///
 /// Never overflows the stack: over-deep sources return `false`.
 pub fn luau_parses(src: &str) -> bool {
+    with_parsed_ast(src, |_| ()).is_some()
+}
+
+/// Parses `src` and runs `analyze` on the AST, both on a stack large enough for the
+/// estimated nesting depth. Returns `None` when the source does not parse (or is too
+/// deep to parse safely).
+///
+/// `analyze` may recurse over the tree freely: its depth is bounded by the same
+/// estimate, and the AST is dropped (which is recursive too) on the same thread.
+pub(crate) fn with_parsed_ast<R: Send>(
+    src: &str,
+    analyze: impl FnOnce(&full_moon::ast::Ast) -> R + Send,
+) -> Option<R> {
     let depth = estimate_nesting_depth(src);
     if depth > MAX_PARSE_NESTING {
-        return false;
+        return None;
     }
+    let run = move || full_moon::parse(src).ok().map(|ast| analyze(&ast));
     if depth <= INLINE_PARSE_NESTING {
-        return full_moon::parse(src).is_ok();
+        return run();
     }
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("arbiter-luau-parse".into())
             .stack_size(PARSER_THREAD_STACK)
-            .spawn_scoped(scope, || full_moon::parse(src).is_ok())
+            .spawn_scoped(scope, run)
             .ok()
             .and_then(|handle| handle.join().ok())
-            .unwrap_or(false)
+            .flatten()
     })
 }
 

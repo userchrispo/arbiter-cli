@@ -1,0 +1,2587 @@
+//! AST-based taint analysis for client-triggerable server handlers.
+//!
+//! The line heuristics in `lib.rs` look for guard *text* anywhere in a file, so a
+//! `typeof(x) == "number"` check in one handler silences a finding in another, and a
+//! comparison like `if qty <= 0 then return end` counts as a NaN check even though
+//! `NaN <= 0` is false. This module parses the script with `full_moon` and, for each
+//! handler, tracks every client-controlled parameter through local assignments,
+//! arithmetic, field reads and calls to functions defined in the same script, and
+//! records which guards actually hold on the path to each sink:
+//!
+//! - **Guard polarity.** `if C then return end` and `assert(C)` establish `not C` /
+//!   `C` for the code after them; the then/else blocks of an `if` see `C` / `not C`.
+//!   Comparisons are evaluated with IEEE semantics, so `if x <= 0 then return end`
+//!   bounds `x` from below but lets NaN through, while `if x > 0 then ... end` does not.
+//! - **Validators.** `if not isValid(x) then return end` uses the facts that the
+//!   local function `isValid` establishes about its parameter.
+//! - **Sanitizers.** Functions listed under `sanitizers` in `arbiter.toml` fully
+//!   sanitize the values they are called with (and the values they return).
+//!
+//! Rules computed here: ARB-001 (economy NaN/type), ARB-002 (UTF-8 to DataStore),
+//! ARB-011 (unchecked buffer reads) and ARB-012 (non-finite transforms). The caller
+//! falls back to the line heuristics when the script does not parse or a handler
+//! cannot be resolved to a function body.
+
+use full_moon::ast::{
+    self, Ast, BinOp, Block, Call, Expression, Field, FunctionArgs, FunctionBody, Index, LastStmt,
+    Parameter, Prefix, Stmt, Suffix, UnOp, Var,
+};
+use full_moon::node::Node;
+use full_moon::tokenizer::{TokenReference, TokenType};
+use std::collections::{BTreeMap, HashMap};
+
+bitflags::bitflags! {
+    /// Properties proven about a value on the current path.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct G: u16 {
+        const TYPE_NUM = 1 << 0;
+        const NAN      = 1 << 1;
+        const INF      = 1 << 2;
+        const LOWER    = 1 << 3;
+        const UPPER    = 1 << 4;
+        const INT      = 1 << 5;
+        const UTF8     = 1 << 6;
+        const LEN      = 1 << 7;
+        const BUFLEN   = 1 << 8;
+        const TYPE_STR = 1 << 9;
+        const TYPE_VEC = 1 << 10;
+    }
+}
+
+const NUMERIC: u8 = 1;
+const STRING: u8 = 2;
+
+/// Maximum depth of calls into same-script functions followed from a handler.
+const MAX_CALL_DEPTH: usize = 3;
+
+/// Statements walked per handler (helpers are re-walked at each call site). A handler
+/// that exceeds it is left to the line heuristics.
+const STATEMENT_BUDGET: usize = 50_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum AstRule {
+    /// ARB-001
+    Economy,
+    /// ARB-002
+    Utf8DataStore,
+    /// ARB-011
+    BufferRead,
+    /// ARB-012
+    Transform,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AstFinding {
+    pub rule: AstRule,
+    /// 1-based line of a statement in the handler body (a valid guard insertion point).
+    pub line: usize,
+    /// The handler parameter the tainted value derives from.
+    pub target: String,
+    pub remaining_taint: Vec<String>,
+}
+
+/// A client-triggerable handler and the source lines its code occupies.
+#[derive(Debug, Clone)]
+pub(crate) struct HandlerSpan {
+    /// Line of the registration (`Connect`, `OnServerInvoke =`, Knit method header).
+    pub anchor_line: usize,
+    pub start_line: usize,
+    pub end_line: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AstAnalysis {
+    pub handlers: Vec<HandlerSpan>,
+    /// `false` when some registration's callback could not be resolved to a function
+    /// body in this script; the caller then falls back to the line heuristics.
+    pub complete: bool,
+    pub findings: Vec<AstFinding>,
+}
+
+/// Parses and analyzes `src`. Returns `None` when it does not parse.
+pub(crate) fn analyze(src: &str, sanitizers: &[String]) -> Option<AstAnalysis> {
+    let sanitizers = sanitizers.to_vec();
+    crate::parse_guard::with_parsed_ast(src, move |ast| analyze_ast(ast, &sanitizers))
+}
+
+fn analyze_ast(ast: &Ast, sanitizers: &[String]) -> AstAnalysis {
+    let block = ast.nodes();
+    let mut index = ScriptIndex::default();
+    index.collect(block);
+
+    let mut handlers = Vec::new();
+    let mut findings: Vec<AstFinding> = Vec::new();
+    let mut complete = true;
+    for site in &index.sites {
+        let Some(body) = site.body else {
+            complete = false;
+            handlers.push(HandlerSpan {
+                anchor_line: site.anchor_line,
+                start_line: site.anchor_line,
+                end_line: site.anchor_line,
+            });
+            continue;
+        };
+        // A named handler's span is its definition, which may sit away from the
+        // registration line.
+        let (start_line, end_line) = body_span(body);
+        handlers.push(HandlerSpan {
+            anchor_line: site.anchor_line,
+            start_line,
+            end_line,
+        });
+        let mut analyzer = Analyzer::new(&index, sanitizers);
+        let handler_findings = analyzer.run_handler(site, body);
+        if analyzer.exhausted() {
+            complete = false;
+            continue;
+        }
+        for f in handler_findings {
+            let dup = findings
+                .iter()
+                .any(|e| e.rule == f.rule && e.line == f.line && e.target == f.target);
+            if !dup {
+                findings.push(f);
+            }
+        }
+    }
+    findings.sort_by_key(|f| (f.line, f.rule));
+    AstAnalysis {
+        handlers,
+        complete,
+        findings,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small AST helpers
+// ---------------------------------------------------------------------------
+
+fn line_of(node: &impl Node) -> usize {
+    node.start_position().map(|p| p.line()).unwrap_or(0)
+}
+
+fn body_span(body: &FunctionBody) -> (usize, usize) {
+    let start = line_of(body.parameters_parentheses());
+    let end = body
+        .end_token()
+        .start_position()
+        .map(|p| p.line())
+        .unwrap_or(start);
+    (start, end)
+}
+
+fn ident(tok: &TokenReference) -> String {
+    match tok.token_type() {
+        TokenType::Identifier { identifier } => identifier.to_string(),
+        _ => tok.token().to_string(),
+    }
+}
+
+fn string_literal(e: &Expression) -> Option<String> {
+    match strip(e) {
+        Expression::String(tok) => match tok.token_type() {
+            TokenType::StringLiteral { literal, .. } => Some(literal.to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn number_literal(e: &Expression) -> Option<f64> {
+    match strip(e) {
+        Expression::Number(tok) => match tok.token_type() {
+            TokenType::Number { text } => text.replace('_', "").parse::<f64>().ok(),
+            _ => None,
+        },
+        Expression::UnaryOperator {
+            unop: UnOp::Minus(_),
+            expression,
+        } => number_literal(expression).map(|n| -n),
+        _ => None,
+    }
+}
+
+fn is_symbol(e: &Expression, sym: &str) -> bool {
+    matches!(strip(e), Expression::Symbol(tok) if tok.token().to_string() == sym)
+}
+
+/// Removes parentheses and type assertions.
+fn strip(mut e: &Expression) -> &Expression {
+    loop {
+        match e {
+            Expression::Parentheses { expression, .. } => e = expression,
+            Expression::TypeAssertion { expression, .. } => e = expression,
+            _ => return e,
+        }
+    }
+}
+
+fn args_of(args: &FunctionArgs) -> Vec<&Expression> {
+    match args {
+        FunctionArgs::Parentheses { arguments, .. } => arguments.iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Dotted path of a plain variable reference (`a`, `a.b`, `a["b"]`).
+fn path_of(e: &Expression) -> Option<String> {
+    match strip(e) {
+        Expression::Var(v) => var_path(v),
+        _ => None,
+    }
+}
+
+fn var_path(v: &Var) -> Option<String> {
+    match v {
+        Var::Name(n) => Some(ident(n)),
+        Var::Expression(ve) => {
+            let Prefix::Name(n) = ve.prefix() else {
+                return None;
+            };
+            let mut path = ident(n);
+            for s in ve.suffixes() {
+                path.push('.');
+                path.push_str(&index_key(s)?);
+            }
+            Some(path)
+        }
+        _ => None,
+    }
+}
+
+fn index_key(s: &Suffix) -> Option<String> {
+    match s {
+        Suffix::Index(Index::Dot { name, .. }) => Some(ident(name)),
+        Suffix::Index(Index::Brackets { expression, .. }) => string_literal(expression),
+        _ => None,
+    }
+}
+
+/// Textual name of a callee: `Inventory.Grant`, `math.floor`, `buffer.readu8`.
+fn callee_text(prefix: &Prefix, suffixes: &[&Suffix]) -> Option<String> {
+    let Prefix::Name(n) = prefix else {
+        return None;
+    };
+    let mut text = ident(n);
+    for s in suffixes {
+        text.push('.');
+        text.push_str(&index_key(s)?);
+    }
+    Some(text)
+}
+
+fn last_segment(text: &str) -> &str {
+    text.rsplit(['.', ':']).next().unwrap_or(text)
+}
+
+/// Splits `addCoins`, `Add_Coins`, `IncrementAsync` into lowercase words.
+fn words(name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for ch in name.chars() {
+        if ch == '_' || !ch.is_alphanumeric() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if ch.is_uppercase() && prev_lower && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+        prev_lower = ch.is_lowercase() || ch.is_ascii_digit();
+        cur.extend(ch.to_lowercase());
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+const CURRENCY_WORDS: [&str; 14] = [
+    "coin", "gem", "cash", "gold", "money", "balance", "currency", "buck", "diamond", "crystal",
+    "credit", "point", "token", "robux",
+];
+
+fn is_currency_target(name: &str) -> bool {
+    words(name)
+        .iter()
+        .any(|w| CURRENCY_WORDS.iter().any(|c| w.starts_with(c)))
+}
+
+/// Calls that move currency or items: `Inventory.Grant`, `giveItem`, `AddCoins`,
+/// `IncrementAsync`.
+fn is_economy_call(name: &str) -> bool {
+    const VERBS: [&str; 16] = [
+        "grant",
+        "give",
+        "award",
+        "reward",
+        "deposit",
+        "withdraw",
+        "spend",
+        "purchase",
+        "buy",
+        "sell",
+        "increment",
+        "charge",
+        "pay",
+        "refund",
+        "credit",
+        "debit",
+    ];
+    const QUALIFIED: [&str; 11] = [
+        "add", "remove", "set", "take", "increase", "decrease", "subtract", "deduct", "update",
+        "change", "modify",
+    ];
+    let ws = words(name);
+    let Some(first) = ws.first() else {
+        return false;
+    };
+    if VERBS.contains(&first.as_str()) {
+        return true;
+    }
+    QUALIFIED.contains(&first.as_str())
+        && ws[1..].iter().any(|w| {
+            CURRENCY_WORDS.iter().any(|c| w.starts_with(c))
+                || w.starts_with("item")
+                || w.starts_with("inventor")
+                || w.starts_with("stock")
+        })
+}
+
+fn name_hint(name: &str) -> u8 {
+    const NUM: [&str; 18] = [
+        "qty", "quantity", "amount", "amt", "count", "num", "number", "price", "cost", "value",
+        "delta", "bet", "wager", "stake", "bid", "offer", "coins", "gems",
+    ];
+    const STR: [&str; 14] = [
+        "name", "bio", "title", "label", "text", "msg", "message", "desc", "note", "str", "chat",
+        "tag", "nick", "pet",
+    ];
+    let mut hint = 0;
+    let ws = words(name);
+    if name == "n" || ws.iter().any(|w| NUM.iter().any(|k| w.starts_with(k))) {
+        hint |= NUMERIC;
+    }
+    if ws.iter().any(|w| STR.iter().any(|k| w.starts_with(k))) {
+        hint |= STRING;
+    }
+    hint
+}
+
+// ---------------------------------------------------------------------------
+// Script index: functions, aliases and handler registrations
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParamLayout {
+    /// `function(player, a, b)`: remotes, Knit, Zap.
+    PlayerFirst,
+    /// `function(data, player)`: ByteNet `listen`.
+    PlayerLast,
+    /// Prompts and click/drag detectors: only the player is passed.
+    NoClientParams,
+}
+
+struct HandlerSite<'a> {
+    anchor_line: usize,
+    body: Option<&'a FunctionBody>,
+    layout: ParamLayout,
+}
+
+#[derive(Default)]
+struct ScriptIndex<'a> {
+    functions: HashMap<String, &'a FunctionBody>,
+    sites: Vec<HandlerSite<'a>>,
+    pending: Vec<(usize, PendingCallback<'a>, ParamLayout)>,
+}
+
+enum PendingCallback<'a> {
+    Body(&'a FunctionBody),
+    Named(String),
+    Unknown,
+}
+
+impl<'a> ScriptIndex<'a> {
+    fn collect(&mut self, block: &'a Block) {
+        self.walk_block(block);
+        for (anchor_line, cb, layout) in std::mem::take(&mut self.pending) {
+            let body = match cb {
+                PendingCallback::Body(b) => Some(b),
+                PendingCallback::Named(n) => self.functions.get(&n).copied(),
+                PendingCallback::Unknown => None,
+            };
+            self.sites.push(HandlerSite {
+                anchor_line,
+                body,
+                layout,
+            });
+        }
+        self.sites.sort_by_key(|s| s.anchor_line);
+    }
+
+    fn walk_block(&mut self, block: &'a Block) {
+        for stmt in block.stmts() {
+            self.walk_stmt(stmt);
+        }
+        if let Some(LastStmt::Return(r)) = block.last_stmt() {
+            for e in r.returns() {
+                self.walk_expr(e);
+            }
+        }
+    }
+
+    fn walk_stmt(&mut self, stmt: &'a Stmt) {
+        match stmt {
+            Stmt::LocalFunction(lf) => {
+                self.functions.insert(ident(lf.name()), lf.body());
+                self.walk_block(lf.body().block());
+            }
+            Stmt::FunctionDeclaration(fd) => {
+                let names: Vec<String> = fd.name().names().iter().map(ident).collect();
+                let mut full = names.join(".");
+                if let Some(m) = fd.name().method_name() {
+                    let method = ident(m);
+                    // Knit: `function Service.Client:Method(player, ...)`
+                    if names.last().map(String::as_str) == Some("Client") {
+                        self.pending.push((
+                            line_of(stmt),
+                            PendingCallback::Body(fd.body()),
+                            ParamLayout::PlayerFirst,
+                        ));
+                    }
+                    self.functions.insert(format!("{full}:{method}"), fd.body());
+                    full = format!("{full}.{method}");
+                }
+                self.functions.insert(full, fd.body());
+                self.walk_block(fd.body().block());
+            }
+            Stmt::LocalAssignment(la) => {
+                for (name, e) in la.names().iter().zip(la.expressions().iter()) {
+                    if let Expression::Function(f) = strip(e) {
+                        self.functions.insert(ident(name), f.body());
+                    }
+                }
+                for e in la.expressions() {
+                    self.walk_expr(e);
+                }
+            }
+            Stmt::Assignment(a) => {
+                for (v, e) in a.variables().iter().zip(a.expressions().iter()) {
+                    let path = var_path(v);
+                    if let (Some(p), Expression::Function(f)) = (&path, strip(e)) {
+                        self.functions.insert(p.clone(), f.body());
+                    }
+                    if path
+                        .as_deref()
+                        .is_some_and(|p| last_segment(p) == "OnServerInvoke")
+                        || var_ends_with(v, "OnServerInvoke")
+                    {
+                        let cb = callback_of(e);
+                        self.pending
+                            .push((line_of(stmt), cb, ParamLayout::PlayerFirst));
+                    }
+                }
+                for e in a.expressions() {
+                    self.walk_expr(e);
+                }
+            }
+            Stmt::FunctionCall(call) => {
+                self.check_registration(call.suffixes().collect(), line_of(stmt));
+                self.walk_call_args(call.suffixes().collect());
+            }
+            Stmt::Do(d) => self.walk_block(d.block()),
+            Stmt::If(i) => {
+                self.walk_expr(i.condition());
+                self.walk_block(i.block());
+                for ei in i.else_if().into_iter().flatten() {
+                    self.walk_expr(ei.condition());
+                    self.walk_block(ei.block());
+                }
+                if let Some(b) = i.else_block() {
+                    self.walk_block(b);
+                }
+            }
+            Stmt::While(w) => {
+                self.walk_expr(w.condition());
+                self.walk_block(w.block());
+            }
+            Stmt::Repeat(r) => self.walk_block(r.block()),
+            Stmt::NumericFor(f) => self.walk_block(f.block()),
+            Stmt::GenericFor(f) => {
+                for e in f.expressions() {
+                    self.walk_expr(e);
+                }
+                self.walk_block(f.block());
+            }
+            Stmt::CompoundAssignment(c) => self.walk_expr(c.rhs()),
+            _ => {}
+        }
+    }
+
+    /// Finds functions nested in expressions (callbacks, IIFEs, table methods).
+    fn walk_expr(&mut self, e: &'a Expression) {
+        match e {
+            Expression::Function(f) => self.walk_block(f.body().block()),
+            Expression::FunctionCall(call) => {
+                self.check_registration(call.suffixes().collect(), line_of(e));
+                if let Prefix::Expression(inner) = call.prefix() {
+                    self.walk_expr(inner);
+                }
+                self.walk_call_args(call.suffixes().collect());
+            }
+            Expression::Parentheses { expression, .. }
+            | Expression::TypeAssertion { expression, .. }
+            | Expression::UnaryOperator { expression, .. } => self.walk_expr(expression),
+            Expression::BinaryOperator { lhs, rhs, .. } => {
+                self.walk_expr(lhs);
+                self.walk_expr(rhs);
+            }
+            Expression::TableConstructor(t) => {
+                for field in t.fields() {
+                    match field {
+                        Field::ExpressionKey { value, .. } | Field::NameKey { value, .. } => {
+                            self.walk_expr(value)
+                        }
+                        Field::NoKey(value) => self.walk_expr(value),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn walk_call_args(&mut self, suffixes: Vec<&'a Suffix>) {
+        for s in suffixes {
+            let args = match s {
+                Suffix::Call(Call::AnonymousCall(a)) => args_of(a),
+                Suffix::Call(Call::MethodCall(m)) => args_of(m.args()),
+                _ => continue,
+            };
+            for a in args {
+                self.walk_expr(a);
+            }
+        }
+    }
+
+    fn check_registration(&mut self, suffixes: Vec<&'a Suffix>, line: usize) {
+        let n = suffixes.len();
+        if n < 2 {
+            return;
+        }
+        let last = suffixes[n - 1];
+        let before = index_key(suffixes[n - 2]);
+        let (layout, args) = match last {
+            Suffix::Call(Call::MethodCall(m)) => {
+                let method = ident(m.name());
+                if !matches!(method.as_str(), "Connect" | "Once" | "ConnectParallel") {
+                    return;
+                }
+                let layout = match before.as_deref() {
+                    Some("OnServerEvent") => ParamLayout::PlayerFirst,
+                    Some("Triggered" | "MouseClick" | "DragStart" | "DragContinue" | "DragEnd") => {
+                        ParamLayout::NoClientParams
+                    }
+                    _ => return,
+                };
+                (layout, args_of(m.args()))
+            }
+            Suffix::Call(Call::AnonymousCall(a)) => {
+                let layout = match before.as_deref() {
+                    Some("listen") => ParamLayout::PlayerLast,
+                    Some("SetCallback") => ParamLayout::PlayerFirst,
+                    _ => return,
+                };
+                (layout, args_of(a))
+            }
+            _ => return,
+        };
+        let cb = args
+            .first()
+            .map(|e| callback_of(e))
+            .unwrap_or(PendingCallback::Unknown);
+        self.pending.push((line, cb, layout));
+    }
+}
+
+fn var_ends_with(v: &Var, name: &str) -> bool {
+    match v {
+        Var::Expression(ve) => ve.suffixes().last().is_some_and(
+            |s| matches!(s, Suffix::Index(Index::Dot { name: n, .. }) if ident(n) == name),
+        ),
+        _ => false,
+    }
+}
+
+fn callback_of(e: &Expression) -> PendingCallback<'_> {
+    match strip(e) {
+        Expression::Function(f) => PendingCallback::Body(f.body()),
+        other => match path_of(other) {
+            Some(p) => PendingCallback::Named(p),
+            None => PendingCallback::Unknown,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Taint state
+// ---------------------------------------------------------------------------
+
+/// How a root (handler parameter) reaches a value.
+#[derive(Debug, Clone, Copy)]
+struct Flow {
+    /// Reached only through operations that preserve the client's value (arithmetic,
+    /// field reads, concatenation, known constructors). Results of unknown functions
+    /// are not transparent: their value is usually computed server-side.
+    transparent: bool,
+    guards: G,
+}
+
+type Roots = BTreeMap<String, Flow>;
+
+fn join(into: &mut Roots, from: Roots) {
+    for (r, f) in from {
+        into.entry(r)
+            .and_modify(|e| {
+                e.transparent |= f.transparent;
+                e.guards &= f.guards;
+            })
+            .or_insert(f);
+    }
+}
+
+fn with_guards(mut roots: Roots, add: G) -> Roots {
+    for f in roots.values_mut() {
+        f.guards |= add;
+    }
+    roots
+}
+
+fn opaque(mut roots: Roots) -> Roots {
+    for f in roots.values_mut() {
+        f.transparent = false;
+    }
+    roots
+}
+
+fn fresh(mut roots: Roots) -> Roots {
+    for f in roots.values_mut() {
+        f.guards = G::empty();
+    }
+    roots
+}
+
+#[derive(Debug, Clone)]
+struct VarState {
+    roots: Roots,
+    own: G,
+    /// Guards proven on the X, Y and Z components separately.
+    comps: [G; 3],
+}
+
+impl VarState {
+    fn guards(&self) -> G {
+        self.own | (self.comps[0] & self.comps[1] & self.comps[2])
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct State {
+    vars: HashMap<String, VarState>,
+}
+
+impl State {
+    fn lookup(&self, path: &str) -> Roots {
+        if let Some(v) = self.vars.get(path) {
+            let mut out = Roots::new();
+            for (r, f) in &v.roots {
+                let root_now = if r != path {
+                    self.vars.get(r).map(VarState::guards).unwrap_or(G::empty())
+                } else {
+                    G::empty()
+                };
+                out.insert(
+                    r.clone(),
+                    Flow {
+                        transparent: f.transparent,
+                        guards: f.guards | v.guards() | root_now,
+                    },
+                );
+            }
+            return out;
+        }
+        // A field of a tainted table is client data too, with no guards of its own.
+        // Fields of a handler parameter become roots of their own (`data.qty`), so
+        // findings name the exact value and guards are never generated for the table.
+        let mut prefix = path;
+        while let Some(pos) = prefix.rfind('.') {
+            prefix = &prefix[..pos];
+            if let Some(v) = self.vars.get(prefix) {
+                let is_param = v.roots.len() == 1 && v.roots.contains_key(prefix);
+                if is_param {
+                    let mut roots = Roots::new();
+                    roots.insert(
+                        path.to_string(),
+                        Flow {
+                            transparent: true,
+                            guards: G::empty(),
+                        },
+                    );
+                    return roots;
+                }
+                return fresh(self.lookup(prefix));
+            }
+        }
+        Roots::new()
+    }
+
+    fn assign(&mut self, path: &str, roots: Roots) {
+        let child = format!("{path}.");
+        self.vars.retain(|k, _| !k.starts_with(&child));
+        if roots.is_empty() {
+            self.vars.remove(path);
+        } else {
+            self.vars.insert(
+                path.to_string(),
+                VarState {
+                    roots,
+                    own: G::empty(),
+                    comps: [G::empty(); 3],
+                },
+            );
+        }
+    }
+
+    fn apply(&mut self, fact: &Fact) {
+        if !self.vars.contains_key(&fact.path) {
+            let roots = self.lookup(&fact.path);
+            if roots.is_empty() {
+                return;
+            }
+            self.vars.insert(
+                fact.path.clone(),
+                VarState {
+                    roots: fresh(roots),
+                    own: G::empty(),
+                    comps: [G::empty(); 3],
+                },
+            );
+        }
+        let v = self.vars.get_mut(&fact.path).expect("inserted above");
+        match fact.comp {
+            Some(c) => v.comps[c] |= fact.bits,
+            None => v.own |= fact.bits,
+        }
+    }
+
+    /// State after control flow from several paths meets.
+    fn merge(states: Vec<State>) -> State {
+        let mut iter = states.into_iter();
+        let Some(mut acc) = iter.next() else {
+            return State::default();
+        };
+        for s in iter {
+            for (k, v) in s.vars {
+                match acc.vars.get_mut(&k) {
+                    Some(a) => {
+                        join(&mut a.roots, v.roots);
+                        a.own &= v.own;
+                        for i in 0..3 {
+                            a.comps[i] &= v.comps[i];
+                        }
+                    }
+                    None => {
+                        acc.vars.insert(k, v);
+                    }
+                }
+            }
+        }
+        acc
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Fact {
+    path: String,
+    comp: Option<usize>,
+    bits: G,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cmp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl Cmp {
+    fn of(op: &BinOp) -> Option<Cmp> {
+        Some(match op {
+            BinOp::TwoEqual(_) => Cmp::Eq,
+            BinOp::TildeEqual(_) => Cmp::Ne,
+            BinOp::LessThan(_) => Cmp::Lt,
+            BinOp::LessThanEqual(_) => Cmp::Le,
+            BinOp::GreaterThan(_) => Cmp::Gt,
+            BinOp::GreaterThanEqual(_) => Cmp::Ge,
+            _ => return None,
+        })
+    }
+    fn flip(self) -> Cmp {
+        match self {
+            Cmp::Lt => Cmp::Gt,
+            Cmp::Le => Cmp::Ge,
+            Cmp::Gt => Cmp::Lt,
+            Cmp::Ge => Cmp::Le,
+            c => c,
+        }
+    }
+    fn negate(self) -> Cmp {
+        match self {
+            Cmp::Eq => Cmp::Ne,
+            Cmp::Ne => Cmp::Eq,
+            Cmp::Lt => Cmp::Ge,
+            Cmp::Le => Cmp::Gt,
+            Cmp::Gt => Cmp::Le,
+            Cmp::Ge => Cmp::Lt,
+        }
+    }
+}
+
+/// The value a guard constrains: `x`, `x.Y` (component), `x.Magnitude`, `math.abs(x)`,
+/// `(x - origin).Magnitude`.
+struct Subject {
+    path: String,
+    comp: Option<usize>,
+    abs: bool,
+}
+
+fn subject(e: &Expression) -> Option<Subject> {
+    let e = strip(e);
+    if let Some(p) = path_of(e) {
+        let (base, last) = match p.rfind('.') {
+            Some(pos) => (&p[..pos], &p[pos + 1..]),
+            None => ("", p.as_str()),
+        };
+        let comp = match last {
+            "X" => Some(Some(0)),
+            "Y" => Some(Some(1)),
+            "Z" => Some(Some(2)),
+            "Magnitude" => Some(None),
+            _ => None,
+        };
+        return Some(match comp {
+            Some(comp) if !base.is_empty() => Subject {
+                path: base.to_string(),
+                comp,
+                abs: comp.is_none(),
+            },
+            _ => Subject {
+                path: p,
+                comp: None,
+                abs: false,
+            },
+        });
+    }
+    match e {
+        // (x - origin).Magnitude
+        Expression::Var(Var::Expression(ve)) => {
+            let suffixes: Vec<&Suffix> = ve.suffixes().collect();
+            let Prefix::Expression(inner) = ve.prefix() else {
+                return None;
+            };
+            if suffixes.len() != 1 || index_key(suffixes[0]).as_deref() != Some("Magnitude") {
+                return None;
+            }
+            let inner = strip(inner);
+            let base = match inner {
+                Expression::BinaryOperator { lhs, rhs, .. } => {
+                    subject(lhs).or_else(|| subject(rhs))?
+                }
+                other => subject(other)?,
+            };
+            Some(Subject {
+                path: base.path,
+                comp: None,
+                abs: true,
+            })
+        }
+        Expression::FunctionCall(call) => {
+            let suffixes: Vec<&Suffix> = call.suffixes().collect();
+            let (text, args) = split_call(call.prefix(), &suffixes)?;
+            if text == "math.abs" {
+                let s = subject(args.first()?)?;
+                return Some(Subject { abs: true, ..s });
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// `prefix.a.b(args)` -> (`prefix.a.b`, args) for plain (non-method) calls.
+fn split_call<'a>(
+    prefix: &'a Prefix,
+    suffixes: &[&'a Suffix],
+) -> Option<(String, Vec<&'a Expression>)> {
+    let (last, rest) = suffixes.split_last()?;
+    let Suffix::Call(Call::AnonymousCall(a)) = last else {
+        return None;
+    };
+    Some((callee_text(prefix, rest)?, args_of(a)))
+}
+
+/// Recognises `typeof(e)`/`type(e)`, `math.floor(e)`, `#e`, `utf8.len(e)`, ... and
+/// returns (function, argument).
+fn unary_call(e: &Expression) -> Option<(String, &Expression)> {
+    match strip(e) {
+        Expression::UnaryOperator {
+            unop: UnOp::Hash(_),
+            expression,
+        } => Some(("#".to_string(), expression)),
+        Expression::FunctionCall(call) => {
+            let suffixes: Vec<&Suffix> = call.suffixes().collect();
+            let (text, args) = split_call(call.prefix(), &suffixes)?;
+            Some((text, *args.first()?))
+        }
+        _ => None,
+    }
+}
+
+fn type_bits(type_name: &str) -> G {
+    match type_name {
+        "number" => G::TYPE_NUM,
+        "string" => G::TYPE_STR,
+        "Vector3" | "Vector2" | "CFrame" | "vector" => G::TYPE_VEC,
+        _ => G::empty(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handler analysis
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SinkKind {
+    Economy,
+    DataStore,
+    Buffer,
+    Transform,
+}
+
+struct SinkEvent {
+    kind: SinkKind,
+    top_line: usize,
+    stmt_line: usize,
+    roots: Roots,
+}
+
+struct Analyzer<'a, 's> {
+    index: &'s ScriptIndex<'a>,
+    sanitizers: &'s [String],
+    hints: HashMap<String, u8>,
+    events: Vec<SinkEvent>,
+    /// (root, line) of top-level `if` statements whose condition mentions the root.
+    guard_lines: Vec<(String, usize)>,
+    top_line: usize,
+    stmt_line: usize,
+    call_depth: usize,
+    call_stack: Vec<*const FunctionBody>,
+    /// One entry per function being walked: whether its `return` values are persisted
+    /// (the transform function of `UpdateAsync`).
+    return_sinks: Vec<bool>,
+    budget: usize,
+}
+
+impl<'a, 's> Analyzer<'a, 's> {
+    fn new(index: &'s ScriptIndex<'a>, sanitizers: &'s [String]) -> Self {
+        Analyzer {
+            index,
+            sanitizers,
+            hints: HashMap::new(),
+            events: Vec::new(),
+            guard_lines: Vec::new(),
+            top_line: 0,
+            stmt_line: 0,
+            call_depth: 0,
+            call_stack: Vec::new(),
+            return_sinks: Vec::new(),
+            budget: STATEMENT_BUDGET,
+        }
+    }
+
+    fn exhausted(&self) -> bool {
+        self.budget == 0
+    }
+
+    fn run_handler(&mut self, site: &HandlerSite<'a>, body: &'a FunctionBody) -> Vec<AstFinding> {
+        let mut params: Vec<(String, Option<String>)> = body
+            .parameters()
+            .iter()
+            .zip(body.type_specifiers())
+            .map(|(p, t)| match p {
+                Parameter::Name(n) => (
+                    ident(n),
+                    t.map(|t| t.type_info().to_string().trim().to_string()),
+                ),
+                _ => (String::new(), None),
+            })
+            .collect();
+        match site.layout {
+            ParamLayout::PlayerFirst => {
+                if !params.is_empty() {
+                    params.remove(0);
+                }
+            }
+            ParamLayout::PlayerLast => {
+                params.pop();
+            }
+            ParamLayout::NoClientParams => params.clear(),
+        }
+
+        let mut state = State::default();
+        let mut roots_in_order = Vec::new();
+        for (name, ty) in params {
+            if name.is_empty() {
+                continue;
+            }
+            let mut hint = name_hint(&name);
+            match ty.as_deref() {
+                Some("number") => hint |= NUMERIC,
+                Some("string") => hint |= STRING,
+                _ => {}
+            }
+            *self.hints.entry(name.clone()).or_default() |= hint;
+            let mut roots = Roots::new();
+            roots.insert(
+                name.clone(),
+                Flow {
+                    transparent: true,
+                    guards: G::empty(),
+                },
+            );
+            state.assign(&name, roots);
+            roots_in_order.push(name);
+        }
+        if roots_in_order.is_empty() {
+            return Vec::new();
+        }
+        self.call_stack.push(body as *const _);
+        self.return_sinks.push(false);
+        self.block(body.block(), &mut state, true);
+        self.return_sinks.pop();
+        self.call_stack.pop();
+        self.findings(&roots_in_order)
+    }
+
+    fn findings(&self, params: &[String]) -> Vec<AstFinding> {
+        // Parameters first, then parameter fields in the order they reached a sink.
+        let mut roots_in_order: Vec<&String> = params.iter().collect();
+        for ev in &self.events {
+            for r in ev.roots.keys() {
+                if !roots_in_order.contains(&r) {
+                    roots_in_order.push(r);
+                }
+            }
+        }
+        let mut out: Vec<AstFinding> = Vec::new();
+        for root in roots_in_order {
+            let field = root.rsplit('.').next().unwrap_or(root);
+            let hint = self.hints.get(root).copied().unwrap_or(0) | name_hint(field);
+            for rule in [
+                AstRule::Economy,
+                AstRule::Utf8DataStore,
+                AstRule::BufferRead,
+                AstRule::Transform,
+            ] {
+                let mut first: Option<&SinkEvent> = None;
+                let mut labels: Vec<&'static str> = Vec::new();
+                for ev in &self.events {
+                    let Some(flow) = ev.roots.get(root) else {
+                        continue;
+                    };
+                    if !flow.transparent {
+                        continue;
+                    }
+                    let g = flow.guards;
+                    let missing: Vec<&'static str> = match (rule, ev.kind) {
+                        (AstRule::Economy, SinkKind::Economy) if hint & NUMERIC != 0 => {
+                            if g.contains(G::TYPE_NUM) && g.contains(G::NAN) {
+                                continue;
+                            }
+                            let mut m = Vec::new();
+                            if !g.contains(G::TYPE_NUM) {
+                                m.push("UNTRUSTED_TYPE");
+                            }
+                            if !g.contains(G::NAN) {
+                                m.push("MAY_BE_NAN");
+                            }
+                            if !g.intersects(G::INF | G::UPPER) {
+                                m.push("MAY_BE_INF");
+                            }
+                            if !g.contains(G::LOWER) {
+                                m.push("MAY_BE_NEGATIVE");
+                            }
+                            if !g.contains(G::INT) {
+                                m.push("MAY_BE_FRACTIONAL");
+                            }
+                            m
+                        }
+                        (AstRule::Utf8DataStore, SinkKind::DataStore)
+                            if hint & STRING != 0 || g.contains(G::TYPE_STR) =>
+                        {
+                            if g.contains(G::UTF8) {
+                                continue;
+                            }
+                            let mut m = vec!["INVALID_UTF8"];
+                            if !g.contains(G::LEN) {
+                                m.push("UNBOUNDED_LEN");
+                            }
+                            m
+                        }
+                        (AstRule::BufferRead, SinkKind::Buffer) => {
+                            if g.contains(G::BUFLEN) {
+                                continue;
+                            }
+                            vec!["UNBOUNDED_BUFFER"]
+                        }
+                        (AstRule::Transform, SinkKind::Transform) => {
+                            let mut m = Vec::new();
+                            if !g.contains(G::NAN) {
+                                m.push("MAY_BE_NAN");
+                            }
+                            if !g.intersects(G::INF | G::UPPER) {
+                                m.push("MAY_BE_INF");
+                            }
+                            if m.is_empty() {
+                                continue;
+                            }
+                            m
+                        }
+                        _ => continue,
+                    };
+                    first.get_or_insert(ev);
+                    for l in missing {
+                        if !labels.contains(&l) {
+                            labels.push(l);
+                        }
+                    }
+                }
+                let Some(ev) = first else { continue };
+                let line = match rule {
+                    // Insert the full guard before the first top-level statement that
+                    // inspects the value (the incomplete guard) or leads to the sink.
+                    AstRule::Economy => self
+                        .guard_lines
+                        .iter()
+                        .filter(|(r, _)| r == root)
+                        .map(|(_, l)| *l)
+                        .chain(std::iter::once(ev.top_line))
+                        .min()
+                        .unwrap_or(ev.top_line),
+                    _ => ev.stmt_line,
+                };
+                const ORDER: [&str; 8] = [
+                    "UNTRUSTED_TYPE",
+                    "MAY_BE_NAN",
+                    "MAY_BE_INF",
+                    "MAY_BE_NEGATIVE",
+                    "MAY_BE_FRACTIONAL",
+                    "INVALID_UTF8",
+                    "UNBOUNDED_LEN",
+                    "UNBOUNDED_BUFFER",
+                ];
+                labels.sort_by_key(|l| ORDER.iter().position(|o| o == l));
+                out.push(AstFinding {
+                    rule,
+                    line,
+                    target: root.clone(),
+                    remaining_taint: labels.into_iter().map(str::to_string).collect(),
+                });
+            }
+        }
+        out
+    }
+
+    fn hint(&mut self, roots: &Roots, bits: u8) {
+        for r in roots.keys() {
+            *self.hints.entry(r.clone()).or_default() |= bits;
+        }
+    }
+
+    fn sink(&mut self, kind: SinkKind, roots: Roots) {
+        if roots.is_empty() {
+            return;
+        }
+        self.events.push(SinkEvent {
+            kind,
+            top_line: self.top_line,
+            stmt_line: self.stmt_line,
+            roots,
+        });
+    }
+
+    // -- statements ---------------------------------------------------------
+
+    /// Walks `block`; returns `true` when it always leaves the enclosing function
+    /// (or loop iteration).
+    fn block(&mut self, block: &'a Block, st: &mut State, top: bool) -> bool {
+        for stmt in block.stmts() {
+            if self.budget == 0 {
+                return true;
+            }
+            self.budget -= 1;
+            if self.call_depth == 0 {
+                let line = line_of(stmt);
+                if top {
+                    self.top_line = line;
+                }
+                self.stmt_line = line;
+            }
+            if self.stmt(stmt, st, top) {
+                return true;
+            }
+        }
+        match block.last_stmt() {
+            Some(LastStmt::Return(r)) => {
+                if self.call_depth == 0 {
+                    let line = line_of(r.token());
+                    if top {
+                        self.top_line = line;
+                    }
+                    self.stmt_line = line;
+                }
+                let persisted = self.return_sinks.last().copied().unwrap_or(false);
+                for e in r.returns() {
+                    let roots = self.eval(e, st);
+                    if persisted {
+                        self.sink(SinkKind::DataStore, roots);
+                    }
+                }
+                true
+            }
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    fn stmt(&mut self, stmt: &'a Stmt, st: &mut State, top: bool) -> bool {
+        match stmt {
+            Stmt::LocalAssignment(la) => {
+                let exprs: Vec<&Expression> = la.expressions().iter().collect();
+                let values: Vec<Roots> = exprs.iter().map(|e| self.eval(e, st)).collect();
+                for (i, name) in la.names().iter().enumerate() {
+                    let roots = values.get(i).cloned().unwrap_or_default();
+                    st.assign(&ident(name), roots);
+                }
+                false
+            }
+            Stmt::Assignment(a) => {
+                let values: Vec<Roots> = a.expressions().iter().map(|e| self.eval(e, st)).collect();
+                for (i, v) in a.variables().iter().enumerate() {
+                    let roots = values.get(i).cloned().unwrap_or_default();
+                    self.eval_var_prefix(v, st);
+                    self.assignment_sink(v, &roots);
+                    if let Some(p) = var_path(v) {
+                        st.assign(&p, roots);
+                    }
+                }
+                false
+            }
+            Stmt::CompoundAssignment(c) => {
+                let rhs = self.eval(c.rhs(), st);
+                let is_concat = matches!(c.compound_operator(), ast::CompoundOp::TwoDotsEqual(_));
+                self.hint(&rhs, if is_concat { STRING } else { NUMERIC });
+                self.eval_var_prefix(c.lhs(), st);
+                self.assignment_sink(c.lhs(), &rhs);
+                if let Some(p) = var_path(c.lhs()) {
+                    let mut roots = st.lookup(&p);
+                    join(&mut roots, rhs);
+                    st.assign(&p, roots);
+                }
+                false
+            }
+            Stmt::FunctionCall(call) => {
+                let suffixes: Vec<&Suffix> = call.suffixes().collect();
+                let is_error = matches!(call.prefix(), Prefix::Name(n) if ident(n) == "error")
+                    && suffixes.len() == 1;
+                self.eval_chain(call.prefix(), &suffixes, st);
+                is_error
+            }
+            Stmt::If(i) => self.if_stmt(i, st, top),
+            Stmt::Do(d) => self.block(d.block(), st, false),
+            Stmt::While(w) => {
+                self.eval(w.condition(), st);
+                let mut body = st.clone();
+                self.apply_facts(w.condition(), true, &mut body);
+                self.block(w.block(), &mut body, false);
+                *st = State::merge(vec![st.clone(), body]);
+                false
+            }
+            Stmt::Repeat(r) => {
+                let mut body = st.clone();
+                self.block(r.block(), &mut body, false);
+                self.eval(r.until(), &mut body);
+                *st = State::merge(vec![st.clone(), body]);
+                false
+            }
+            Stmt::NumericFor(f) => {
+                self.eval(f.start(), st);
+                self.eval(f.end(), st);
+                if let Some(step) = f.step() {
+                    self.eval(step, st);
+                }
+                let mut body = st.clone();
+                body.assign(&ident(f.index_variable()), Roots::new());
+                self.block(f.block(), &mut body, false);
+                *st = State::merge(vec![st.clone(), body]);
+                false
+            }
+            Stmt::GenericFor(f) => {
+                let mut roots = Roots::new();
+                for e in f.expressions() {
+                    join(&mut roots, self.eval(e, st));
+                }
+                let mut body = st.clone();
+                for n in f.names() {
+                    body.assign(&ident(n), fresh(roots.clone()));
+                }
+                self.block(f.block(), &mut body, false);
+                *st = State::merge(vec![st.clone(), body]);
+                false
+            }
+            // Nested function definitions run only when called; calls to them are
+            // followed at the call site.
+            _ => false,
+        }
+    }
+
+    fn if_stmt(&mut self, i: &'a ast::If, st: &mut State, top: bool) -> bool {
+        let mut arms: Vec<(&'a Expression, &'a Block)> = vec![(i.condition(), i.block())];
+        for ei in i.else_if().into_iter().flatten() {
+            arms.push((ei.condition(), ei.block()));
+        }
+        let mut outs = Vec::new();
+        let mut previous: Vec<&'a Expression> = Vec::new();
+        for (cond, block) in arms {
+            self.eval(cond, st);
+            if top && self.call_depth == 0 {
+                // `top_line` is this `if` statement's own line here.
+                for root in self.mentioned_roots(cond, st) {
+                    self.guard_lines.push((root, self.top_line));
+                }
+            }
+            let mut branch = st.clone();
+            for p in &previous {
+                self.apply_facts(p, false, &mut branch);
+            }
+            self.apply_facts(cond, true, &mut branch);
+            if !self.block(block, &mut branch, false) {
+                outs.push(branch);
+            }
+            previous.push(cond);
+        }
+        let mut rest = st.clone();
+        for p in &previous {
+            self.apply_facts(p, false, &mut rest);
+        }
+        match i.else_block() {
+            Some(b) => {
+                if !self.block(b, &mut rest, false) {
+                    outs.push(rest);
+                }
+            }
+            None => outs.push(rest),
+        }
+        if outs.is_empty() {
+            return true;
+        }
+        *st = State::merge(outs);
+        false
+    }
+
+    fn mentioned_roots(&self, e: &Expression, st: &State) -> Vec<String> {
+        let mut paths = Vec::new();
+        collect_paths(e, &mut paths);
+        let mut out: Vec<String> = Vec::new();
+        for p in paths {
+            for r in st.lookup(&p).into_keys() {
+                if !out.contains(&r) {
+                    out.push(r);
+                }
+            }
+        }
+        out
+    }
+
+    fn assignment_sink(&mut self, target: &Var, value: &Roots) {
+        if value.is_empty() {
+            return;
+        }
+        let text = var_text(target);
+        let last = last_segment(&text).to_string();
+        if is_currency_target(&last) {
+            self.sink(SinkKind::Economy, value.clone());
+        }
+        if text.split('.').any(|seg| seg == "Data") {
+            self.sink(SinkKind::DataStore, value.clone());
+        }
+        if matches!(
+            last.as_str(),
+            "CFrame" | "Position" | "Orientation" | "WorldPivot" | "Size"
+        ) {
+            self.sink(SinkKind::Transform, value.clone());
+        }
+    }
+
+    /// Evaluates bracket keys and call arguments inside an assignment target.
+    fn eval_var_prefix(&mut self, v: &'a Var, st: &mut State) {
+        if let Var::Expression(ve) = v {
+            if let Prefix::Expression(e) = ve.prefix() {
+                self.eval(e, st);
+            }
+            for s in ve.suffixes() {
+                if let Suffix::Index(Index::Brackets { expression, .. }) = s {
+                    self.eval(expression, st);
+                }
+            }
+        }
+    }
+
+    // -- expressions --------------------------------------------------------
+
+    fn eval(&mut self, e: &'a Expression, st: &mut State) -> Roots {
+        match e {
+            Expression::BinaryOperator { lhs, binop, rhs } => {
+                let a = self.eval(lhs, st);
+                let b = self.eval(rhs, st);
+                match binop {
+                    BinOp::Plus(_)
+                    | BinOp::Minus(_)
+                    | BinOp::Star(_)
+                    | BinOp::Slash(_)
+                    | BinOp::DoubleSlash(_)
+                    | BinOp::Percent(_)
+                    | BinOp::Caret(_) => {
+                        self.hint(&a, NUMERIC);
+                        self.hint(&b, NUMERIC);
+                        let mut out = a;
+                        join(&mut out, b);
+                        out
+                    }
+                    BinOp::TwoDots(_) => {
+                        self.hint(&a, STRING);
+                        self.hint(&b, STRING);
+                        let mut out = a;
+                        join(&mut out, b);
+                        out
+                    }
+                    BinOp::LessThan(_)
+                    | BinOp::LessThanEqual(_)
+                    | BinOp::GreaterThan(_)
+                    | BinOp::GreaterThanEqual(_) => {
+                        let numeric_other =
+                            number_literal(lhs).is_some() || number_literal(rhs).is_some();
+                        if numeric_other
+                            || string_literal(lhs).is_none() && string_literal(rhs).is_none()
+                        {
+                            self.hint(&a, NUMERIC);
+                            self.hint(&b, NUMERIC);
+                        }
+                        Roots::new()
+                    }
+                    BinOp::And(_) | BinOp::Or(_) => {
+                        let mut out = a;
+                        join(&mut out, b);
+                        out
+                    }
+                    _ => Roots::new(),
+                }
+            }
+            Expression::UnaryOperator { unop, expression } => {
+                let inner = self.eval(expression, st);
+                match unop {
+                    UnOp::Minus(_) => {
+                        self.hint(&inner, NUMERIC);
+                        inner
+                    }
+                    UnOp::Hash(_) => Roots::new(),
+                    _ => Roots::new(),
+                }
+            }
+            Expression::Parentheses { expression, .. }
+            | Expression::TypeAssertion { expression, .. } => self.eval(expression, st),
+            Expression::Function(f) => {
+                self.nested_function(f.body(), st, false);
+                Roots::new()
+            }
+            Expression::FunctionCall(call) => {
+                let suffixes: Vec<&Suffix> = call.suffixes().collect();
+                self.eval_chain(call.prefix(), &suffixes, st)
+            }
+            Expression::IfExpression(ie) => {
+                self.eval(ie.condition(), st);
+                let mut then_state = st.clone();
+                self.apply_facts(ie.condition(), true, &mut then_state);
+                let mut out = self.eval(ie.if_expression(), &mut then_state);
+                for ei in ie.else_if_expressions().into_iter().flatten() {
+                    self.eval(ei.condition(), st);
+                    join(&mut out, self.eval(ei.expression(), st));
+                }
+                let mut else_state = st.clone();
+                self.apply_facts(ie.condition(), false, &mut else_state);
+                join(&mut out, self.eval(ie.else_expression(), &mut else_state));
+                out
+            }
+            Expression::InterpolatedString(s) => {
+                let mut out = Roots::new();
+                for e in s.expressions() {
+                    join(&mut out, self.eval(e, st));
+                }
+                self.hint(&out, STRING);
+                out
+            }
+            Expression::TableConstructor(t) => {
+                let mut out = Roots::new();
+                for field in t.fields() {
+                    match field {
+                        Field::ExpressionKey { key, value, .. } => {
+                            self.eval(key, st);
+                            join(&mut out, fresh(self.eval(value, st)));
+                        }
+                        Field::NameKey { value, .. } => join(&mut out, fresh(self.eval(value, st))),
+                        Field::NoKey(value) => join(&mut out, fresh(self.eval(value, st))),
+                        _ => {}
+                    }
+                }
+                out
+            }
+            Expression::Var(v) => match v {
+                Var::Name(n) => st.lookup(&ident(n)),
+                Var::Expression(ve) => {
+                    let suffixes: Vec<&Suffix> = ve.suffixes().collect();
+                    self.eval_chain(ve.prefix(), &suffixes, st)
+                }
+                _ => Roots::new(),
+            },
+            _ => Roots::new(),
+        }
+    }
+
+    /// Evaluates `prefix.a[b]:c(d)(e)` left to right.
+    fn eval_chain(&mut self, prefix: &'a Prefix, suffixes: &[&'a Suffix], st: &mut State) -> Roots {
+        let (mut cur, mut path) = match prefix {
+            Prefix::Name(n) => {
+                let p = ident(n);
+                (st.lookup(&p), Some(p))
+            }
+            Prefix::Expression(e) => (self.eval(e, st), None),
+            _ => (Roots::new(), None),
+        };
+        for (i, s) in suffixes.iter().enumerate() {
+            match s {
+                Suffix::Index(Index::Dot { name, .. }) => {
+                    let key = ident(name);
+                    path = path.map(|p| format!("{p}.{key}"));
+                    cur = match &path {
+                        Some(p) => st.lookup(p),
+                        None => fresh(cur),
+                    };
+                }
+                Suffix::Index(Index::Brackets { expression, .. }) => {
+                    // A server table indexed by a client key yields server data.
+                    self.eval(expression, st);
+                    path = match (path, string_literal(expression)) {
+                        (Some(p), Some(k)) => Some(format!("{p}.{k}")),
+                        _ => None,
+                    };
+                    cur = match &path {
+                        Some(p) => st.lookup(p),
+                        None => fresh(cur),
+                    };
+                }
+                Suffix::Call(Call::AnonymousCall(a)) => {
+                    let text = callee_text(prefix, &suffixes[..i]);
+                    cur = self.call(text.as_deref(), &args_of(a), st);
+                    path = None;
+                }
+                Suffix::Call(Call::MethodCall(m)) => {
+                    let receiver_text = callee_text(prefix, &suffixes[..i]);
+                    cur = self.method_call(
+                        receiver_text.as_deref(),
+                        cur,
+                        &ident(m.name()),
+                        &args_of(m.args()),
+                        st,
+                    );
+                    path = None;
+                }
+                _ => {}
+            }
+        }
+        cur
+    }
+
+    fn eval_args(&mut self, args: &[&'a Expression], st: &mut State) -> Vec<Roots> {
+        args.iter().map(|a| self.eval(a, st)).collect()
+    }
+
+    fn is_sanitizer(&self, text: &str) -> bool {
+        self.sanitizers
+            .iter()
+            .any(|s| !s.is_empty() && (s == text || s == last_segment(text)))
+    }
+
+    fn call(&mut self, text: Option<&str>, args: &[&'a Expression], st: &mut State) -> Roots {
+        let Some(text) = text else {
+            return opaque(joined(self.eval_args(args, st)));
+        };
+        if self.is_sanitizer(text) {
+            for a in args {
+                if let Some(s) = subject(a) {
+                    st.apply(&Fact {
+                        path: s.path,
+                        comp: None,
+                        bits: G::all(),
+                    });
+                }
+            }
+            return with_guards(joined(self.eval_args(args, st)), G::all());
+        }
+        match text {
+            "assert" => {
+                self.eval_args(args, st);
+                if let Some(c) = args.first() {
+                    self.apply_facts(c, true, st);
+                }
+                return Roots::new();
+            }
+            "typeof" | "type" | "print" | "warn" | "error" | "require" => {
+                self.eval_args(args, st);
+                return Roots::new();
+            }
+            _ => {}
+        }
+        let vals = self.eval_args(args, st);
+        let arg0 = vals.first().cloned().unwrap_or_default();
+        match text {
+            "tonumber" => {
+                self.hint(&arg0, NUMERIC);
+                return with_guards(arg0, G::TYPE_NUM);
+            }
+            "tostring" => {
+                self.hint(&arg0, STRING);
+                return with_guards(arg0, G::TYPE_STR);
+            }
+            "math.floor" | "math.ceil" | "math.round" => {
+                self.hint(&arg0, NUMERIC);
+                return with_guards(arg0, G::TYPE_NUM | G::INT);
+            }
+            "math.clamp" => {
+                self.hint(&arg0, NUMERIC);
+                return with_guards(arg0, G::TYPE_NUM | G::LOWER | G::UPPER | G::INF);
+            }
+            "math.min" | "math.max" => {
+                let bound = if text == "math.min" {
+                    G::UPPER | G::INF
+                } else {
+                    G::LOWER
+                };
+                let constant_arg = vals.iter().any(Roots::is_empty);
+                let mut out = joined(vals);
+                self.hint(&out, NUMERIC);
+                if constant_arg {
+                    out = with_guards(out, G::TYPE_NUM | bound);
+                }
+                return out;
+            }
+            "math.abs" => {
+                self.hint(&arg0, NUMERIC);
+                return with_guards(arg0, G::TYPE_NUM | G::LOWER);
+            }
+            "utf8.len" => {
+                self.hint(&arg0, STRING);
+                if let Some(s) = args.first().and_then(|a| subject(a)) {
+                    st.apply(&Fact {
+                        path: s.path,
+                        comp: None,
+                        bits: G::UTF8,
+                    });
+                }
+                return Roots::new();
+            }
+            "buffer.len" => {
+                if let Some(s) = args.first().and_then(|a| subject(a)) {
+                    st.apply(&Fact {
+                        path: s.path,
+                        comp: None,
+                        bits: G::BUFLEN,
+                    });
+                }
+                return Roots::new();
+            }
+            // Elements of a client table: client data with no guards of their own.
+            "pairs" | "ipairs" | "next" | "select" | "unpack" | "table.unpack" | "table.clone" => {
+                return fresh(joined(vals))
+            }
+            // Constructors carry their components' properties (NaN in, NaN out).
+            "Vector3.new"
+            | "Vector2.new"
+            | "vector.create"
+            | "CFrame.new"
+            | "CFrame.lookAt"
+            | "CFrame.fromMatrix"
+            | "CFrame.Angles"
+            | "CFrame.fromEulerAnglesXYZ"
+            | "CFrame.fromOrientation"
+            | "CFrame.fromAxisAngle" => return joined(vals),
+            "pcall" | "xpcall" | "task.spawn" | "task.defer" | "task.delay" | "spawn"
+            | "coroutine.wrap" => {
+                // Calls a function value with the remaining arguments.
+                let skip = if text == "task.delay" { 2 } else { 1 };
+                let fn_idx = skip - 1;
+                if let Some(target) = args.get(fn_idx).and_then(|a| path_of(a)) {
+                    let rest: Vec<Roots> = vals.iter().skip(skip).cloned().collect();
+                    if let Some(body) = self.index.functions.get(&target).copied() {
+                        self.callee(body, rest, st, false);
+                    } else if target.ends_with(".SetAsync") {
+                        // pcall(store.SetAsync, store, key, value)
+                        if let Some(v) = vals.get(skip + 2) {
+                            self.sink(SinkKind::DataStore, v.clone());
+                        }
+                    }
+                }
+                return opaque(joined(vals));
+            }
+            _ => {}
+        }
+        if text.starts_with("string.") {
+            self.hint(&arg0, STRING);
+            return match last_segment(text) {
+                "len" | "byte" | "find" => Roots::new(),
+                _ => fresh(joined(vals)),
+            };
+        }
+        if text.starts_with("math.") {
+            let out = joined(vals);
+            self.hint(&out, NUMERIC);
+            return fresh(out);
+        }
+        if let Some(read) = text.strip_prefix("buffer.") {
+            if read.starts_with("read") {
+                self.sink(SinkKind::Buffer, arg0.clone());
+                return fresh(arg0);
+            }
+            return opaque(joined(vals));
+        }
+        if let Some(body) = self.index.functions.get(text).copied() {
+            self.callee(body, vals.clone(), st, false);
+            return opaque(joined(vals));
+        }
+        if is_economy_call(last_segment(text)) {
+            self.sink(SinkKind::Economy, joined(vals.clone()));
+        }
+        opaque(joined(vals))
+    }
+
+    fn method_call(
+        &mut self,
+        receiver_text: Option<&str>,
+        receiver: Roots,
+        method: &str,
+        args: &[&'a Expression],
+        st: &mut State,
+    ) -> Roots {
+        if method == "UpdateAsync" {
+            if let Some(Expression::Function(f)) = args.get(1).map(|a| strip(a)) {
+                if let Some(k) = args.first() {
+                    self.eval(k, st);
+                }
+                self.nested_function(f.body(), st, true);
+                return Roots::new();
+            }
+        }
+        let vals = self.eval_args(args, st);
+        match method {
+            "SetAsync" => {
+                if let Some(v) = vals.get(1) {
+                    self.sink(SinkKind::DataStore, v.clone());
+                }
+                return Roots::new();
+            }
+            "UpdateAsync" => {
+                // Transform passed by name: analyze it like an inline function.
+                if let Some(body) = args
+                    .get(1)
+                    .and_then(|a| path_of(a))
+                    .and_then(|p| self.index.functions.get(&p).copied())
+                {
+                    self.callee(body, Vec::new(), st, true);
+                }
+                return Roots::new();
+            }
+            "IncrementAsync" => {
+                if let Some(v) = vals.get(1) {
+                    self.sink(SinkKind::Economy, v.clone());
+                }
+                return Roots::new();
+            }
+            "PivotTo" | "MoveTo" | "SetPrimaryPartCFrame" | "TranslateBy" => {
+                if let Some(v) = vals.first() {
+                    self.sink(SinkKind::Transform, v.clone());
+                }
+                return Roots::new();
+            }
+            // Derived strings carry no guards: `s:sub()` can cut a multi-byte
+            // character in half, so a UTF-8 check on `s` does not cover the result.
+            "sub" | "lower" | "upper" | "gsub" | "rep" | "reverse" | "format" | "match"
+                if !receiver.is_empty() =>
+            {
+                self.hint(&receiver, STRING);
+                return fresh(receiver);
+            }
+            "len" | "byte" | "find" | "split" if !receiver.is_empty() => {
+                self.hint(&receiver, STRING);
+                return Roots::new();
+            }
+            _ => {}
+        }
+        if let Some(rt) = receiver_text {
+            let qualified = format!("{rt}:{method}");
+            if let Some(body) = self.index.functions.get(&qualified).copied() {
+                self.callee(body, vals.clone(), st, false);
+                return opaque(joined(vals));
+            }
+        }
+        if is_economy_call(method) {
+            self.sink(SinkKind::Economy, joined(vals.clone()));
+        }
+        let mut out = joined(vals);
+        join(&mut out, receiver);
+        opaque(out)
+    }
+
+    /// Follows a call into a function defined in the same script.
+    fn callee(
+        &mut self,
+        body: &'a FunctionBody,
+        args: Vec<Roots>,
+        st: &mut State,
+        returns_persisted: bool,
+    ) {
+        let ptr = body as *const _;
+        if self.call_depth >= MAX_CALL_DEPTH || self.call_stack.contains(&ptr) {
+            return;
+        }
+        let mut inner = st.clone();
+        let mut args = args.into_iter();
+        for p in body.parameters() {
+            if let Parameter::Name(n) = p {
+                inner.assign(&ident(n), args.next().unwrap_or_default());
+            }
+        }
+        self.call_depth += 1;
+        self.call_stack.push(ptr);
+        self.return_sinks.push(returns_persisted);
+        self.block(body.block(), &mut inner, false);
+        self.return_sinks.pop();
+        self.call_stack.pop();
+        self.call_depth -= 1;
+    }
+
+    /// Walks a function literal inside the handler (callbacks, `pcall` bodies).
+    fn nested_function(&mut self, body: &'a FunctionBody, st: &State, returns_persisted: bool) {
+        let ptr = body as *const _;
+        if self.call_stack.contains(&ptr) {
+            return;
+        }
+        let mut inner = st.clone();
+        for p in body.parameters() {
+            if let Parameter::Name(n) = p {
+                inner.assign(&ident(n), Roots::new());
+            }
+        }
+        let saved = (self.top_line, self.stmt_line);
+        self.call_stack.push(ptr);
+        self.return_sinks.push(returns_persisted);
+        self.block(body.block(), &mut inner, false);
+        self.return_sinks.pop();
+        self.call_stack.pop();
+        (self.top_line, self.stmt_line) = saved;
+    }
+
+    // -- guards -------------------------------------------------------------
+
+    fn apply_facts(&self, cond: &Expression, positive: bool, st: &mut State) {
+        let mut facts = Vec::new();
+        self.facts(cond, positive, &mut facts, 0);
+        for f in &facts {
+            st.apply(f);
+        }
+    }
+
+    /// Facts that hold when `e` evaluates truthy (`positive`) or falsy.
+    fn facts(&self, e: &Expression, positive: bool, out: &mut Vec<Fact>, depth: usize) {
+        match strip(e) {
+            Expression::UnaryOperator {
+                unop: UnOp::Not(_),
+                expression,
+            } => self.facts(expression, !positive, out, depth),
+            Expression::BinaryOperator { lhs, binop, rhs } => match binop {
+                BinOp::And(_) if positive => {
+                    self.facts(lhs, true, out, depth);
+                    self.facts(rhs, true, out, depth);
+                }
+                BinOp::Or(_) if !positive => {
+                    self.facts(lhs, false, out, depth);
+                    self.facts(rhs, false, out, depth);
+                }
+                op => {
+                    if let Some(cmp) = Cmp::of(op) {
+                        compare_facts(lhs, cmp, rhs, positive, out);
+                    }
+                }
+            },
+            Expression::FunctionCall(call) => {
+                let suffixes: Vec<&Suffix> = call.suffixes().collect();
+                let Some((text, args)) = split_call(call.prefix(), &suffixes) else {
+                    return;
+                };
+                let arg_subject = args.first().and_then(|a| subject(a));
+                match (text.as_str(), arg_subject) {
+                    ("math.isnan", Some(s)) if !positive => out.push(Fact {
+                        path: s.path,
+                        comp: s.comp,
+                        bits: G::NAN,
+                    }),
+                    ("math.isfinite", Some(s)) if positive => out.push(Fact {
+                        path: s.path,
+                        comp: s.comp,
+                        bits: G::NAN | G::INF,
+                    }),
+                    ("tonumber", Some(s)) if positive => out.push(Fact {
+                        path: s.path,
+                        comp: None,
+                        bits: G::TYPE_NUM,
+                    }),
+                    _ if positive && depth < MAX_CALL_DEPTH => {
+                        if let Some(body) = self.index.functions.get(&text).copied() {
+                            self.validator_facts(body, &args, out, depth + 1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Facts a local validator (`local function isValid(x) ... end`) establishes about
+    /// its arguments when it returns truthy.
+    fn validator_facts(
+        &self,
+        body: &FunctionBody,
+        args: &[&Expression],
+        out: &mut Vec<Fact>,
+        depth: usize,
+    ) {
+        let params: Vec<String> = body
+            .parameters()
+            .iter()
+            .map(|p| match p {
+                Parameter::Name(n) => ident(n),
+                _ => String::new(),
+            })
+            .collect();
+        let mut local = Vec::new();
+        for stmt in body.block().stmts() {
+            if let Stmt::If(i) = stmt {
+                if i.else_if().is_none() && i.else_block().is_none() && returns_falsy(i.block()) {
+                    self.facts(i.condition(), false, &mut local, depth);
+                }
+            }
+        }
+        if let Some(LastStmt::Return(r)) = body.block().last_stmt() {
+            if let Some(e) = r.returns().iter().next() {
+                if !is_symbol(e, "true") {
+                    self.facts(e, true, &mut local, depth);
+                }
+            }
+        }
+        for f in local {
+            let (head, tail) = match f.path.find('.') {
+                Some(pos) => (&f.path[..pos], &f.path[pos..]),
+                None => (f.path.as_str(), ""),
+            };
+            let Some(i) = params.iter().position(|p| p == head) else {
+                continue;
+            };
+            let Some(arg_path) = args.get(i).and_then(|a| path_of(a)) else {
+                continue;
+            };
+            out.push(Fact {
+                path: format!("{arg_path}{tail}"),
+                comp: f.comp,
+                bits: f.bits,
+            });
+        }
+    }
+}
+
+fn returns_falsy(block: &Block) -> bool {
+    if block.stmts().next().is_some() {
+        return false;
+    }
+    match block.last_stmt() {
+        Some(LastStmt::Return(r)) => r
+            .returns()
+            .iter()
+            .all(|e| is_symbol(e, "false") || is_symbol(e, "nil")),
+        _ => false,
+    }
+}
+
+fn joined(vals: Vec<Roots>) -> Roots {
+    let mut out = Roots::new();
+    for v in vals {
+        join(&mut out, v);
+    }
+    out
+}
+
+fn var_text(v: &Var) -> String {
+    match v {
+        Var::Name(n) => ident(n),
+        Var::Expression(ve) => {
+            let mut text = match ve.prefix() {
+                Prefix::Name(n) => ident(n),
+                _ => "(expr)".to_string(),
+            };
+            for s in ve.suffixes() {
+                match s {
+                    Suffix::Index(Index::Dot { name, .. }) => {
+                        text.push('.');
+                        text.push_str(&ident(name));
+                    }
+                    Suffix::Index(Index::Brackets { expression, .. }) => {
+                        text.push('.');
+                        text.push_str(&string_literal(expression).unwrap_or_else(|| "[]".into()));
+                    }
+                    _ => text.push_str(".()"),
+                }
+            }
+            text
+        }
+        _ => String::new(),
+    }
+}
+
+fn collect_paths(e: &Expression, out: &mut Vec<String>) {
+    if let Some(p) = path_of(e) {
+        out.push(p);
+        return;
+    }
+    match e {
+        Expression::BinaryOperator { lhs, rhs, .. } => {
+            collect_paths(lhs, out);
+            collect_paths(rhs, out);
+        }
+        Expression::UnaryOperator { expression, .. }
+        | Expression::Parentheses { expression, .. }
+        | Expression::TypeAssertion { expression, .. } => collect_paths(expression, out),
+        Expression::FunctionCall(call) => {
+            if let Prefix::Expression(inner) = call.prefix() {
+                collect_paths(inner, out);
+            }
+            for s in call.suffixes() {
+                let args = match s {
+                    Suffix::Call(Call::AnonymousCall(a)) => args_of(a),
+                    Suffix::Call(Call::MethodCall(m)) => args_of(m.args()),
+                    _ => continue,
+                };
+                for a in args {
+                    collect_paths(a, out);
+                }
+            }
+            if let Prefix::Name(n) = call.prefix() {
+                // `name:len()` style receivers.
+                out.push(ident(n));
+            }
+        }
+        Expression::Var(Var::Expression(ve)) => {
+            if let Prefix::Expression(inner) = ve.prefix() {
+                collect_paths(inner, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Facts from `lhs <cmp> rhs` being true (`positive`) or false.
+fn compare_facts(
+    lhs: &Expression,
+    cmp: Cmp,
+    rhs: &Expression,
+    positive: bool,
+    out: &mut Vec<Fact>,
+) {
+    // typeof(x) == "number"
+    for (call_side, lit_side) in [(lhs, rhs), (rhs, lhs)] {
+        if let (Some((f, arg)), Some(ty)) = (unary_call(call_side), string_literal(lit_side)) {
+            if f == "typeof" || f == "type" {
+                let holds = matches!((cmp, positive), (Cmp::Eq, true) | (Cmp::Ne, false));
+                if let (true, Some(s)) = (holds, subject(arg)) {
+                    out.push(Fact {
+                        path: s.path,
+                        comp: None,
+                        bits: type_bits(&ty),
+                    });
+                }
+                return;
+            }
+        }
+    }
+
+    // Polarity-independent shape checks.
+    for (a, b) in [(lhs, rhs), (rhs, lhs)] {
+        if let Some((f, arg)) = unary_call(a) {
+            let Some(s) = subject(arg) else { continue };
+            let bits = match f.as_str() {
+                "math.floor" | "math.ceil" | "math.round"
+                    if subject(b).is_some_and(|t| t.path == s.path) =>
+                {
+                    G::INT
+                }
+                "#" | "string.len" => G::LEN,
+                "utf8.len" => G::LEN | G::UTF8,
+                "buffer.len" => G::BUFLEN,
+                _ => continue,
+            };
+            out.push(Fact {
+                path: s.path,
+                comp: None,
+                bits,
+            });
+            return;
+        }
+        // x % 1 == 0
+        if let Expression::BinaryOperator {
+            lhs: l,
+            binop: BinOp::Percent(_),
+            rhs: r,
+        } = strip(a)
+        {
+            if number_literal(r) == Some(1.0) && number_literal(b) == Some(0.0) {
+                if let Some(s) = subject(l) {
+                    out.push(Fact {
+                        path: s.path,
+                        comp: None,
+                        bits: G::INT,
+                    });
+                }
+            }
+            return;
+        }
+    }
+
+    let (ls, rs) = (subject(lhs), subject(rhs));
+    // x ~= x (NaN self-comparison)
+    if let (Some(l), Some(r)) = (&ls, &rs) {
+        if l.path == r.path && l.comp == r.comp && !l.abs && !r.abs {
+            if matches!((cmp, positive), (Cmp::Ne, false) | (Cmp::Eq, true)) {
+                out.push(Fact {
+                    path: l.path.clone(),
+                    comp: l.comp,
+                    bits: G::NAN,
+                });
+            }
+            return;
+        }
+    }
+
+    // Orient as `subject <op> other`.
+    let (s, other, cmp) = match (ls, rs) {
+        (Some(s), _) => (s, rhs, cmp),
+        (None, Some(s)) => (s, lhs, cmp.flip()),
+        (None, None) => return,
+    };
+    let huge = is_math_huge(other);
+    let mut bits = G::empty();
+    // Every ordering/equality comparison with NaN is false, so requiring one to hold
+    // (or `~=` to fail) excludes NaN.
+    let nan_excluded = match (cmp, positive) {
+        (Cmp::Ne, false) => true,
+        (Cmp::Ne, true) => false,
+        (_, true) => true,
+        (_, false) => false,
+    };
+    if nan_excluded {
+        bits |= G::NAN;
+    }
+    if huge && matches!((cmp, positive), (Cmp::Eq, false) | (Cmp::Ne, true)) {
+        bits |= G::INF;
+    }
+    let effective = if positive { cmp } else { cmp.negate() };
+    let literal = number_literal(other);
+    match effective {
+        Cmp::Lt | Cmp::Le => {
+            bits |= G::UPPER;
+            if s.abs {
+                bits |= G::LOWER;
+            }
+        }
+        Cmp::Gt | Cmp::Ge if !huge => {
+            if literal.is_none_or(|c| c >= 0.0) {
+                bits |= G::LOWER;
+            }
+        }
+        Cmp::Eq if literal.is_some() => bits |= G::LOWER | G::UPPER,
+        _ => {}
+    }
+    if !bits.is_empty() {
+        out.push(Fact {
+            path: s.path,
+            comp: s.comp,
+            bits,
+        });
+    }
+}
+
+fn is_math_huge(e: &Expression) -> bool {
+    match strip(e) {
+        Expression::UnaryOperator {
+            unop: UnOp::Minus(_),
+            expression,
+        } => is_math_huge(expression),
+        other => path_of(other).as_deref() == Some("math.huge"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(src: &str) -> AstAnalysis {
+        analyze(src, &[]).expect("parses")
+    }
+
+    fn rules(src: &str) -> Vec<(AstRule, usize, String, Vec<String>)> {
+        run(src)
+            .findings
+            .into_iter()
+            .map(|f| (f.rule, f.line, f.target, f.remaining_taint))
+            .collect()
+    }
+
+    const DEMO_SHOP: &str = r#"local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local BuyItem = ReplicatedStorage.Remotes.BuyItem
+
+BuyItem.OnServerEvent:Connect(function(player, itemId, qty)
+    local item = Catalog[itemId]
+    if not item or qty <= 0 then return end
+    local cost = item.Price * qty
+    if profile.Data.Coins >= cost then
+        profile.Data.Coins -= cost
+        Inventory.Grant(player, itemId, qty)
+    end
+end)
+"#;
+
+    #[test]
+    fn demo_shop_reports_naive_guard_line_with_heuristic_labels() {
+        let r = rules(DEMO_SHOP);
+        assert_eq!(r.len(), 1, "{r:?}");
+        let (rule, line, target, labels) = &r[0];
+        assert_eq!(
+            (*rule, *line, target.as_str()),
+            (AstRule::Economy, 6, "qty")
+        );
+        assert_eq!(
+            labels,
+            &[
+                "UNTRUSTED_TYPE",
+                "MAY_BE_NAN",
+                "MAY_BE_INF",
+                "MAY_BE_FRACTIONAL"
+            ]
+        );
+        let a = run(DEMO_SHOP);
+        assert!(a.complete);
+        assert_eq!(
+            (
+                a.handlers[0].anchor_line,
+                a.handlers[0].start_line,
+                a.handlers[0].end_line
+            ),
+            (4, 4, 12)
+        );
+    }
+
+    #[test]
+    fn full_guard_clears_economy_finding() {
+        let src = r#"
+Remote.OnServerEvent:Connect(function(player, qty)
+    if typeof(qty) ~= "number" or qty ~= qty or qty <= 0 or qty == math.huge or math.floor(qty) ~= qty then return end
+    profile.Data.Coins -= qty * 10
+end)
+"#;
+        assert!(rules(src).is_empty(), "{:?}", rules(src));
+    }
+
+    #[test]
+    fn guard_in_another_handler_does_not_protect_this_one() {
+        let src = r#"
+A.OnServerEvent:Connect(function(player, amount)
+    if typeof(amount) ~= "number" or amount ~= amount then return end
+    profile.Data.Coins += amount
+end)
+B.OnServerEvent:Connect(function(player, amount)
+    profile.Data.Gems += amount
+end)
+"#;
+        let r = rules(src);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(r[0].1, 7);
+    }
+
+    #[test]
+    fn positive_form_condition_excludes_nan_but_refutation_does_not() {
+        // `if qty > 0 then <sink>` is false for NaN; `if qty <= 0 then return end` is not.
+        let positive = r#"
+R.OnServerEvent:Connect(function(player, qty)
+    if typeof(qty) == "number" and qty > 0 and qty < 100 then
+        profile.Data.Coins -= qty
+    end
+end)
+"#;
+        assert!(rules(positive).is_empty(), "{:?}", rules(positive));
+        let negative = r#"
+R.OnServerEvent:Connect(function(player, qty)
+    if typeof(qty) ~= "number" then return end
+    if qty <= 0 or qty > 100 then return end
+    profile.Data.Coins -= qty
+end)
+"#;
+        let r = rules(negative);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].3, ["MAY_BE_NAN", "MAY_BE_FRACTIONAL"]);
+    }
+
+    #[test]
+    fn local_validator_and_configured_sanitizer_are_honoured() {
+        let src = r#"
+local function isValidQty(n)
+    if typeof(n) ~= "number" then return false end
+    return n == n and n > 0 and n <= 99 and math.floor(n) == n
+end
+R.OnServerEvent:Connect(function(player, qty)
+    if not isValidQty(qty) then return end
+    profile.Data.Coins -= qty
+end)
+S.OnServerEvent:Connect(function(player, amount)
+    local clean = Sanitize.amount(amount)
+    profile.Data.Coins += clean
+end)
+"#;
+        let a = analyze(src, &["Sanitize.amount".to_string()]).unwrap();
+        assert!(a.findings.is_empty(), "{:?}", a.findings);
+    }
+
+    #[test]
+    fn taint_is_followed_into_same_script_helpers_and_reported_at_the_call() {
+        let src = r#"
+local function grant(player, amount)
+    profile.Data.Coins += amount
+end
+R.OnServerEvent:Connect(function(player, qty)
+    if qty <= 0 then return end
+    grant(player, qty)
+end)
+"#;
+        let r = rules(src);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!((r[0].1, r[0].2.as_str()), (6, "qty"));
+    }
+
+    #[test]
+    fn named_handler_and_alias_spans() {
+        let src = r#"local buy = Remotes:WaitForChild("BuyItem")
+local function onBuy(player, qty)
+    profile.Data.Coins -= qty
+end
+buy.OnServerEvent:Connect(onBuy)
+"#;
+        let a = run(src);
+        assert!(a.complete);
+        assert_eq!(a.handlers.len(), 1);
+        let h = &a.handlers[0];
+        assert_eq!((h.anchor_line, h.start_line, h.end_line), (5, 2, 4));
+        assert_eq!(a.findings[0].line, 3);
+    }
+
+    #[test]
+    fn fields_of_parameters_are_reported_by_their_own_path() {
+        let src = r#"
+packets.buy.listen(function(data, player)
+    if typeof(data.qty) ~= "number" then return end
+    profile.Data.Coins -= data.qty
+    local n = buffer.readu8(data.payload, 0)
+end)
+"#;
+        let r = rules(src);
+        let targets: Vec<(AstRule, &str)> = r.iter().map(|f| (f.0, f.2.as_str())).collect();
+        assert_eq!(
+            targets,
+            [
+                (AstRule::Economy, "data.qty"),
+                (AstRule::BufferRead, "data.payload")
+            ]
+        );
+        assert_eq!(
+            r[0].3,
+            [
+                "MAY_BE_NAN",
+                "MAY_BE_INF",
+                "MAY_BE_NEGATIVE",
+                "MAY_BE_FRACTIONAL"
+            ]
+        );
+    }
+
+    #[test]
+    fn unresolvable_callback_marks_analysis_incomplete() {
+        let a = run("R.OnServerEvent:Connect(Shop.onBuy)\n");
+        assert!(!a.complete);
+    }
+
+    #[test]
+    fn server_lookups_by_client_key_are_not_client_values() {
+        let src = r#"
+R.OnServerEvent:Connect(function(player, itemId)
+    local price = Prices[itemId]
+    profile.Data.Coins -= price
+    Inventory.Grant(player, itemId, 1)
+end)
+"#;
+        assert!(rules(src).is_empty(), "{:?}", rules(src));
+    }
+
+    #[test]
+    fn utf8_rule_tracks_the_persisted_value() {
+        let src = r#"
+RenamePet.OnServerEvent:Connect(function(player, petId, newName)
+    if typeof(newName) ~= "string" then return end
+    DataStore:SetAsync(player.UserId .. "_" .. petId, newName)
+end)
+Rename2.OnServerEvent:Connect(function(player, newName)
+    if typeof(newName) ~= "string" or not utf8.len(newName) or #newName > 20 then return end
+    DataStore:SetAsync(player.UserId, newName)
+end)
+Rename3.OnServerEvent:Connect(function(player, bio)
+    store:UpdateAsync(player.UserId, function(old)
+        return { bio = bio }
+    end)
+end)
+"#;
+        let r = rules(src);
+        assert_eq!(r.len(), 2, "{r:?}");
+        assert_eq!(
+            (r[0].0, r[0].1, r[0].2.as_str()),
+            (AstRule::Utf8DataStore, 4, "newName")
+        );
+        assert_eq!(
+            (r[1].0, r[1].1, r[1].2.as_str()),
+            (AstRule::Utf8DataStore, 12, "bio")
+        );
+    }
+
+    #[test]
+    fn buffer_and_transform_rules() {
+        let src = r#"
+Move.OnServerEvent:Connect(function(player, targetPos)
+    local root = player.Character.HumanoidRootPart
+    if (targetPos - root.Position).Magnitude > 50 then return end
+    root.CFrame = CFrame.new(targetPos)
+end)
+Safe.OnServerEvent:Connect(function(player, targetPos)
+    if typeof(targetPos) ~= "Vector3" or targetPos ~= targetPos then return end
+    if (targetPos - root.Position).Magnitude > 50 then return end
+    player.Character:PivotTo(CFrame.new(targetPos))
+end)
+Packet.OnServerEvent:Connect(function(player, buf)
+    local id = buffer.readu16(buf, 0)
+end)
+SafePacket.OnServerEvent:Connect(function(player, buf)
+    if typeof(buf) ~= "buffer" or buffer.len(buf) < 2 then return end
+    local id = buffer.readu16(buf, 0)
+end)
+"#;
+        let r = rules(src);
+        assert_eq!(r.len(), 2, "{r:?}");
+        assert_eq!((r[0].0, r[0].1), (AstRule::Transform, 5));
+        assert_eq!(r[0].3, ["MAY_BE_NAN"]);
+        assert_eq!(
+            (r[1].0, r[1].1, r[1].2.as_str()),
+            (AstRule::BufferRead, 13, "buf")
+        );
+    }
+
+    #[test]
+    fn knit_bytenet_and_zap_parameter_layouts() {
+        let src = r#"
+function ShopService.Client:Buy(player, amount)
+    profile.Data.Coins -= amount
+end
+packets.buy.listen(function(amount, player)
+    profile.Data.Coins -= amount
+end)
+Zap.Buy.SetCallback(function(player, amount)
+    profile.Data.Coins -= amount
+end)
+Prompt.Triggered:Connect(function(player)
+    profile.Data.Coins += 5
+end)
+"#;
+        let a = run(src);
+        assert_eq!(a.handlers.len(), 4);
+        let lines: Vec<usize> = a.findings.iter().map(|f| f.line).collect();
+        assert_eq!(lines, [3, 6, 9]);
+        assert!(a.findings.iter().all(|f| f.target == "amount"));
+    }
+
+    #[test]
+    fn call_fan_out_is_bounded_and_falls_back() {
+        // 4 levels x 40 calls each would walk 40^4 statements without a budget.
+        let mut src = String::from("local function f0(x) profile.Data.Coins += x end\n");
+        for level in 1..4 {
+            src.push_str(&format!("local function f{level}(x)\n"));
+            for _ in 0..40 {
+                src.push_str(&format!("    f{}(x)\n", level - 1));
+            }
+            src.push_str("end\n");
+        }
+        src.push_str("R.OnServerEvent:Connect(function(player, amount)\n");
+        for _ in 0..40 {
+            src.push_str("    f3(amount)\n");
+        }
+        src.push_str("end)\n");
+        let started = std::time::Instant::now();
+        let a = run(&src);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(
+            !a.complete,
+            "an exhausted handler must fall back to heuristics"
+        );
+    }
+
+    #[test]
+    fn unparseable_source_returns_none() {
+        assert!(analyze("local = = =", &[]).is_none());
+    }
+}
