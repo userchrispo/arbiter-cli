@@ -8,6 +8,8 @@
 local host = ...
 local R = {} -- shared between the prelude files (passed along by the Rust loader)
 R.host = host
+-- Real time spent in each thread, by where its function was defined (tuning only).
+R.profile = host.profiling() and {} or nil
 
 ---------------------------------------------------------------------------- registries
 
@@ -127,7 +129,12 @@ local function resume(co, ...)
 		return
 	end
 	resumeDepth += 1
+	local t0 = R.profile and host.wallclock()
 	local ok, err = coroutine.resume(co, ...)
+	if t0 and resumeDepth == 1 then
+		local k = S.threadOrigin and S.threadOrigin[co] or "?"
+		R.profile[k] = (R.profile[k] or 0) + (host.wallclock() - t0)
+	end
 	resumeDepth -= 1
 	if not ok then
 		report(err, "thread")
@@ -144,6 +151,11 @@ local function newThread(fn)
 		end
 	end)
 	S.threads[co] = true
+	if R.profile then
+		S.threadOrigin = S.threadOrigin or setmetatable({}, { __mode = "k" })
+		local src, line = debug.info(fn, "sl")
+		S.threadOrigin[co] = tostring(src) .. ":" .. tostring(line)
+	end
 	return co
 end
 R.newThread = newThread

@@ -3,7 +3,7 @@
 //! fresh one for every sequence it tries so runs never leak into each other.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -99,6 +99,9 @@ pub struct HostState {
     pub unmodelled: BTreeSet<(String, String)>,
     pub choices: Vec<Choice>,
     scripted: Vec<u32>,
+    /// Picks for the next choices of a kind (`"*"`: any kind), used before `scripted`
+    /// (see [`World::script_next_choices`]).
+    pending: HashMap<String, VecDeque<u32>>,
     pub now: f64,
 }
 
@@ -143,7 +146,15 @@ impl World {
         {
             let deadline = deadline.clone();
             let timed_out = timed_out.clone();
-            lua.set_interrupt(move |_| {
+            let sampling = std::env::var_os("ARBITER_RUNTIME_PROFILE").is_some();
+            let ticks = Cell::new(0u64);
+            lua.set_interrupt(move |lua| {
+                if sampling {
+                    ticks.set(ticks.get() + 1);
+                    if ticks.get().is_multiple_of(16) {
+                        sample_stack(lua);
+                    }
+                }
                 if let Some(d) = deadline.get() {
                     if Instant::now() > d {
                         timed_out.set(true);
@@ -397,8 +408,19 @@ impl World {
                     .unwrap_or_default()
                     .to_string(),
                 listeners: h.get("count").and_then(Val::as_f64).unwrap_or(0.0) as u32,
+                origin: h.get("origin").and_then(|o| {
+                    Some((
+                        o.get("src")?.as_str()?.to_string(),
+                        o.get("line")?.as_f64()? as u32,
+                    ))
+                }),
             })
             .collect())
+    }
+
+    /// Wall-clock seconds spent per thread origin, when ARBITER_RUNTIME_PROFILE is set.
+    pub fn profile_dump(&self) -> Result<Val, WorldError> {
+        self.val_call("profileDump", MultiValue::new())
     }
 
     pub fn datastore_dump(&self) -> Result<Val, WorldError> {
@@ -421,6 +443,16 @@ impl World {
 
     pub fn errors(&self) -> Vec<ScriptError> {
         self.state.borrow().errors.clone()
+    }
+
+    /// Makes the next `picks.len()` replayable choices of `kind` (`"latency"`,
+    /// `"datastore_fail"`, ... or `"*"` for any kind) take these options, whatever the
+    /// config's choice list says.
+    pub fn script_next_choices(&self, kind: &str, picks: &[u32]) {
+        self.state
+            .borrow_mut()
+            .pending
+            .insert(kind.to_string(), picks.iter().copied().collect());
     }
 
     pub fn choices(&self) -> Vec<Choice> {
@@ -453,6 +485,45 @@ impl PlayerState {
     pub fn number(&self, name: &str) -> Option<f64> {
         self.numbers().find(|(k, _)| *k == name).map(|(_, n)| n)
     }
+}
+
+thread_local! {
+    static SAMPLES: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
+}
+
+/// Records where Luau is running (the innermost game frames), for tuning only.
+fn sample_stack(lua: &Lua) {
+    let mut frames = Vec::new();
+    for level in 0..6 {
+        let Some(f) = lua.inspect_stack(level, |d| {
+            let src = d
+                .source()
+                .short_src
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            (src, d.current_line().unwrap_or(0))
+        }) else {
+            break;
+        };
+        if !f.0.is_empty() && !f.0.starts_with("[C]") {
+            frames.push(format!("{}:{}", f.0, f.1));
+        }
+        if frames.len() == 3 {
+            break;
+        }
+    }
+    if frames.is_empty() {
+        return;
+    }
+    SAMPLES.with(|s| *s.borrow_mut().entry(frames.join(" < ")).or_default() += 1);
+}
+
+/// Stack samples taken while ARBITER_RUNTIME_PROFILE is set, most frequent first.
+pub fn profile_samples() -> Vec<(String, u64)> {
+    let mut v: Vec<(String, u64)> =
+        SAMPLES.with(|s| s.borrow().iter().map(|(k, v)| (k.clone(), *v)).collect());
+    v.sort_by_key(|e| std::cmp::Reverse(e.1));
+    v
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -506,6 +577,8 @@ pub struct Handler {
     pub class: String,
     pub event: String,
     pub listeners: u32,
+    /// Script path and line where the first listener's function was defined.
+    pub origin: Option<(String, u32)>,
 }
 
 impl Handler {
@@ -595,13 +668,30 @@ fn make_host(
         })?,
     )?;
     host.set("tick", lua.create_function(|_, ()| Ok(()))?)?;
+    // Wall-clock seconds, for the scheduler's optional profile (never given to game code).
+    let t0 = std::time::Instant::now();
+    host.set(
+        "profiling",
+        lua.create_function(|_, ()| Ok(std::env::var_os("ARBITER_RUNTIME_PROFILE").is_some()))?,
+    )?;
+    host.set(
+        "wallclock",
+        lua.create_function(move |_, ()| Ok(t0.elapsed().as_secs_f64()))?,
+    )?;
     let st = state.clone();
     host.set(
         "choose",
         lua.create_function(move |_, (kind, n): (String, u32)| {
             let mut s = st.borrow_mut();
             let idx = s.choices.len();
-            let picked = s.scripted.get(idx).copied().unwrap_or(1).clamp(1, n.max(1));
+            let next = match s.pending.get_mut(&kind).and_then(VecDeque::pop_front) {
+                Some(p) => Some(p),
+                None => s.pending.get_mut("*").and_then(VecDeque::pop_front),
+            };
+            let picked = next
+                .or_else(|| s.scripted.get(idx).copied())
+                .unwrap_or(1)
+                .clamp(1, n.max(1));
             s.choices.push(Choice {
                 kind,
                 options: n,
@@ -648,11 +738,8 @@ fn make_host(
             let t = lua.create_table()?;
             t.raw_set("class", node.class.as_str())?;
             t.raw_set("name", node.name.as_str())?;
-            let props = lua.create_table()?;
-            for (k, v) in &node.props {
-                props.raw_set(k.as_str(), prop_to_lua(lua, v)?)?;
-            }
-            t.raw_set("props", props)?;
+            // Properties load lazily through `prop`: maps often hold tens of thousands of
+            // parts, and most of their properties are never read.
             if !node.attrs.is_empty() {
                 let attrs = lua.create_table()?;
                 for (k, v) in &node.attrs {
@@ -670,6 +757,48 @@ fn make_host(
                 t.raw_set("script", s)?;
             }
             Ok(t)
+        })?,
+    )?;
+    let p = program.clone();
+    host.set(
+        "prop",
+        lua.create_function(move |lua, (sid, key): (u32, mlua::LuaString)| {
+            let Some(node) = p.nodes.get(sid as usize) else {
+                return Ok(LuaValue::Nil);
+            };
+            let key = key.to_str()?;
+            match node.props.iter().find(|(k, _)| k.as_str() == &*key) {
+                Some((_, v)) => prop_to_lua(lua, v),
+                None => Ok(LuaValue::Nil),
+            }
+        })?,
+    )?;
+    let p = program.clone();
+    host.set(
+        "prop_names",
+        lua.create_function(move |lua, sid: Option<u32>| match sid {
+            // Every property name any node has, so misses skip the host call.
+            None => {
+                let names: BTreeSet<&str> = p
+                    .nodes
+                    .iter()
+                    .flat_map(|n| n.props.iter().map(|(k, _)| k.as_str()))
+                    .collect();
+                let t = lua.create_table()?;
+                for n in names {
+                    t.raw_set(n, true)?;
+                }
+                Ok(t)
+            }
+            Some(sid) => {
+                let t = lua.create_table()?;
+                if let Some(node) = p.nodes.get(sid as usize) {
+                    for (i, (k, _)) in node.props.iter().enumerate() {
+                        t.raw_set(i + 1, k.as_str())?;
+                    }
+                }
+                Ok(t)
+            }
         })?,
     )?;
     let p = program.clone();

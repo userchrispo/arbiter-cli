@@ -591,6 +591,7 @@ function api.boot(cfg)
 	R.players = R.getService("Players")
 	G.workspace = R.workspace
 	G.Workspace = R.workspace
+	R.lookupsFrozen = true
 	for _, path in cfg.scripts or {} do
 		local inst = R.bySidPath(path)
 		if inst then
@@ -872,6 +873,10 @@ function api.snapshot()
 	return { now = S.now, players = players }
 end
 
+function api.profileDump()
+	return R.profile or {}
+end
+
 function api.dsDump()
 	local out = {}
 	for storeKey, bucket in R.ds do
@@ -901,6 +906,15 @@ function api.inbox(userId)
 end
 
 -- Every server-side entry point a client can reach.
+-- Where a handler's function was defined, so its parameter names can be read.
+local function originOf(fn)
+	if type(fn) ~= "function" then
+		return nil
+	end
+	local src, line = debug.info(fn, "sl")
+	return { src = src, line = line }
+end
+
 function api.handlers()
 	local out = {}
 	for _, r in R.remoteList do
@@ -908,11 +922,17 @@ function api.handlers()
 		if not s.destroyed then
 			if s.ClassName == "RemoteFunction" then
 				if s.callbacks and s.callbacks.OnServerInvoke then
-					out[#out + 1] = { path = segsOf(r), class = s.ClassName, event = "OnServerInvoke", count = 1 }
+					out[#out + 1] = { path = segsOf(r), class = s.ClassName, event = "OnServerInvoke", count = 1, origin = originOf(s.callbacks.OnServerInvoke) }
 				end
 			else
 				local sig = s.sigs and s.sigs.OnServerEvent
-				out[#out + 1] = { path = segsOf(r), class = s.ClassName, event = "OnServerEvent", count = if sig then sig:_count() else 0 }
+				out[#out + 1] = {
+					path = segsOf(r),
+					class = s.ClassName,
+					event = "OnServerEvent",
+					count = if sig then sig:_count() else 0,
+					origin = sig and sig._conns[1] and originOf(sig._conns[1]._fn),
+				}
 			end
 		end
 	end

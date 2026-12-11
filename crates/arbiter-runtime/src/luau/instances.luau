@@ -13,6 +13,9 @@ R.ST = ST
 ---------------------------------------------------------------------------- classes
 
 -- class -> superclass (Instance is the root). Unlisted classes inherit Instance.
+-- Once game code runs, the class tables no longer change, so lookups are cached per
+-- (table, class, key). `false` caches a miss.
+local LOOKUP_CACHE = setmetatable({}, { __mode = "k" })
 local SUPER = {
 	PVInstance = "Instance",
 	BasePart = "PVInstance",
@@ -81,6 +84,7 @@ local function isA(class, target)
 end
 R.isA = isA
 function R.addSuper(class, super)
+	table.clear(LOOKUP_CACHE)
 	SUPER[class] = super
 end
 
@@ -88,6 +92,7 @@ end
 local METHODS, GETTERS, SETTERS, DEFAULTS, EVENTS, INIT = {}, {}, {}, {}, {}, {}
 R.METHODS, R.GETTERS, R.SETTERS, R.DEFAULTS, R.EVENTS, R.INIT = METHODS, GETTERS, SETTERS, DEFAULTS, EVENTS, INIT
 local function cls(name)
+	table.clear(LOOKUP_CACHE)
 	METHODS[name] = METHODS[name] or {}
 	GETTERS[name] = GETTERS[name] or {}
 	SETTERS[name] = SETTERS[name] or {}
@@ -97,7 +102,7 @@ local function cls(name)
 end
 R.cls = cls
 
-local function chainLookup(tbl, class, k)
+local function chainLookupRaw(tbl, class, k)
 	local c = class
 	local guard = 0
 	while c do
@@ -115,6 +120,36 @@ local function chainLookup(tbl, class, k)
 		end
 	end
 	return nil
+end
+
+local function chainLookup(tbl, class, k)
+	if not R.lookupsFrozen then
+		return chainLookupRaw(tbl, class, k)
+	end
+	local byClass = LOOKUP_CACHE[tbl]
+	if not byClass then
+		byClass = {}
+		LOOKUP_CACHE[tbl] = byClass
+	end
+	local byKey = byClass[class]
+	if not byKey then
+		byKey = {}
+		byClass[class] = byKey
+	end
+	local v = byKey[k]
+	if v == nil then
+		v = chainLookupRaw(tbl, class, k)
+		if v == nil then
+			byKey[k] = false
+		else
+			byKey[k] = v
+		end
+		return v
+	end
+	if v == false then
+		return nil
+	end
+	return v
 end
 
 ---------------------------------------------------------------------------- core state
@@ -255,15 +290,61 @@ R.decode = decode
 local bySid = {} -- static id -> proxy (strong: the tree owns them)
 R.bySid = bySid
 
+-- Static properties load on first read: props tables of static nodes fetch from the
+-- host, and only for names some node in the place actually has.
+local PROP_NAMES = host.prop_names(nil)
+local lazySid = setmetatable({}, { __mode = "k" })
+local LAZY = {
+	__index = function(t, k)
+		if not PROP_NAMES[k] then
+			return nil
+		end
+		local sid = lazySid[t]
+		if sid == nil then
+			return nil
+		end
+		local d = decode(host.prop(sid, k))
+		if d ~= nil then
+			rawset(t, k, d)
+		end
+		return d
+	end,
+}
+
+-- Reads every static property into the table (before iterating it).
+function R.loadProps(s)
+	local t = s.props
+	local sid = lazySid[t]
+	if sid == nil then
+		return t
+	end
+	for _, k in host.prop_names(sid) do
+		if rawget(t, k) == nil then
+			local d = decode(host.prop(sid, k))
+			if d ~= nil then
+				rawset(t, k, d)
+			end
+		end
+	end
+	lazySid[t] = nil
+	setmetatable(t, nil)
+	return t
+end
+
 local function fromStatic(sid, parent)
 	local info = host.node(sid)
 	local p, s = newInstance(info.class, info.name, sid)
 	s.Parent = parent
-	if info.props then
-		for k, v in info.props do
-			local d = decode(v)
+	local props = s.props
+	if next(props) == nil then
+		setmetatable(props, LAZY)
+		lazySid[props] = sid
+	else
+		-- INIT set defaults: static values still win over them.
+		for _, k in host.prop_names(sid) do
+			local d = decode(host.prop(sid, k))
 			if d ~= nil then
-				s.props[k] = d
+				props[k] = d
 			end
 		end
 	end
@@ -623,7 +704,7 @@ function IM.Clone(self)
 		return nil
 	end
 	local p, ns = newInstance(s.ClassName, s.Name)
-	for k, v in s.props do ns.props[k] = v end
+	for k, v in R.loadProps(s) do ns.props[k] = v end
 	for k, v in s.attrs do ns.attrs[k] = v end
 	if s.tags then
 		ns.tags = table.clone(s.tags)
