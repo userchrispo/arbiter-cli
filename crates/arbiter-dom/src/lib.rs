@@ -188,12 +188,34 @@ impl ProjectGraph {
             .unwrap_or("")
             .to_ascii_lowercase();
         match ext.as_str() {
-            "rbxl" | "rbxm" => load_binary_dom(path),
-            "rbxlx" | "rbxmx" => load_xml_dom(path),
+            // Studio happily saves either format under either name, so trust
+            // the file's own header over its extension.
+            "rbxl" | "rbxm" | "rbxlx" | "rbxmx" => {
+                if is_binary_roblox_file(path)? {
+                    load_binary_dom(path)
+                } else {
+                    load_xml_dom(path)
+                }
+            }
             "luau" | "lua" => load_single_script(path),
             _ => Err(DomError::Unsupported(path.to_path_buf())),
         }
     }
+}
+
+/// Binary place and model files start with `<roblox!`; XML ones don't.
+fn is_binary_roblox_file(path: &Path) -> Result<bool, DomError> {
+    use std::io::Read;
+    let mut head = [0u8; 8];
+    let mut file = File::open(path)?;
+    let mut read = 0;
+    while read < head.len() {
+        match file.read(&mut head[read..])? {
+            0 => break,
+            n => read += n,
+        }
+    }
+    Ok(&head[..read] == b"<roblox!")
 }
 
 fn load_binary_dom(path: &Path) -> Result<ProjectGraph, DomError> {
@@ -675,6 +697,17 @@ end)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn place_format_is_read_from_the_header_not_the_extension() {
+        let dir = std::env::temp_dir().join(format!("arbiter_fmt_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let misnamed = dir.join("demo.rbxlx");
+        write_demo_vulnerable_rbxl(&misnamed).expect("write demo");
+        let graph = ProjectGraph::load(&misnamed).expect("binary file named .rbxlx loads");
+        assert!(!graph.scripts.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn roundtrip_binary_rbxl_parsing() {
