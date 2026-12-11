@@ -90,30 +90,59 @@ pub fn load_arbiter_config(path: &Path) -> ArbiterConfig {
     parse_simple_toml(&raw)
 }
 
+/// Removes a `#` comment that is not inside a quoted string.
+fn strip_toml_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    for (i, c) in line.char_indices() {
+        match (quote, c) {
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            (None, '#') => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
+/// Minimal parser for the string-array keys Arbiter reads from `arbiter.toml`.
+/// Supports single- and multi-line arrays, bare strings and `#` comments; other
+/// keys and `[section]` headers are ignored.
 fn parse_simple_toml(raw: &str) -> ArbiterConfig {
     let mut cfg = ArbiterConfig::default();
-    for line in raw.lines() {
+    let mut lines = raw.lines().map(strip_toml_comment);
+    while let Some(line) = lines.next() {
         let trimmed = line.trim();
-        if trimmed.starts_with('#') || trimmed.is_empty() {
+        let Some((key, val)) = trimmed.split_once('=') else {
             continue;
-        }
-        if let Some((key, val)) = trimmed.split_once('=') {
-            let key = key.trim();
-            let items: Vec<String> = val
-                .trim()
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .split(',')
-                .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            match key {
-                "sanitizers" | "custom_sanitizers" => cfg.sanitizers.extend(items),
-                "conservation" | "conservation_invariants" => {
-                    cfg.conservation_invariants.extend(items)
+        };
+        let key = key.trim();
+        let mut value = val.trim().to_string();
+        // Multi-line array: keep reading until the closing bracket.
+        if value.starts_with('[') {
+            while !value.trim_end().ends_with(']') {
+                match lines.next() {
+                    Some(next) => {
+                        value.push(' ');
+                        value.push_str(next.trim());
+                    }
+                    None => break,
                 }
-                _ => {}
             }
+        }
+        let inner = value
+            .trim()
+            .strip_prefix('[')
+            .map(|v| v.trim_end().strip_suffix(']').unwrap_or(v))
+            .unwrap_or(&value);
+        let items: Vec<String> = inner
+            .split(',')
+            .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        match key {
+            "sanitizers" | "custom_sanitizers" => cfg.sanitizers.extend(items),
+            "conservation" | "conservation_invariants" => cfg.conservation_invariants.extend(items),
+            _ => {}
         }
     }
     cfg
@@ -214,6 +243,9 @@ fn extract_dom_graph(target_name: String, source_format: String, dom: &WeakDom) 
             "Script" | "LocalScript" | "ModuleScript" => {
                 let source = match inst.properties.get(&"Source".into()) {
                     Some(Variant::String(s)) => s.clone(),
+                    Some(Variant::BinaryString(b)) => {
+                        String::from_utf8_lossy(b.as_ref()).into_owned()
+                    }
                     _ => String::new(),
                 };
                 let disabled = match inst.properties.get(&"Disabled".into()) {
@@ -306,8 +338,11 @@ fn load_single_script(path: &Path) -> Result<ProjectGraph, DomError> {
         .and_then(|s| s.to_str())
         .unwrap_or("script.luau")
         .to_string();
-    let exec_context = infer_context_from_filename(&name, path);
-    let top_service = infer_service_from_path(path, exec_context);
+    // Infer from the project-relative location only: absolute ancestors such as
+    // `~/workspace/` or `/srv/server/` say nothing about where the script runs in Roblox.
+    let rel = project_relative(path);
+    let exec_context = infer_context_from_filename(&name, &rel);
+    let top_service = infer_service_from_path(&rel, exec_context);
     let script = ScriptUnit {
         id: "fs-1".to_string(),
         name: name.clone(),
@@ -344,6 +379,10 @@ fn load_directory(root: &Path) -> Result<ProjectGraph, DomError> {
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
+            // Never filter the root itself: scanning a folder named `Packages` is explicit.
+            if e.depth() == 0 {
+                return true;
+            }
             let name = e.file_name().to_string_lossy();
             !matches!(
                 name.as_ref(),
@@ -424,7 +463,9 @@ fn load_directory(root: &Path) -> Result<ProjectGraph, DomError> {
             .to_string();
         let exec_context = infer_context_from_filename(&name, rel);
         let top_service = infer_service_from_path(rel, exec_context);
-        let is_in_workspace = rel_str.to_ascii_lowercase().contains("workspace");
+        let is_in_workspace = rel_str
+            .split('/')
+            .any(|seg| seg.eq_ignore_ascii_case("workspace"));
 
         scripts.push(ScriptUnit {
             id: format!("fs-{}", scripts.len() + 1),
@@ -439,8 +480,10 @@ fn load_directory(root: &Path) -> Result<ProjectGraph, DomError> {
         });
     }
 
+    // `.` and `..` have no file name; name the project after the resolved directory.
+    let resolved_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     Ok(ProjectGraph {
-        target_name: root
+        target_name: resolved_root
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("project")
@@ -459,22 +502,48 @@ fn load_directory(root: &Path) -> Result<ProjectGraph, DomError> {
     })
 }
 
+/// `path` relative to the current directory when it lies beneath it, else its file name.
+fn project_relative(path: &Path) -> PathBuf {
+    let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    std::env::current_dir()
+        .ok()
+        .and_then(|cwd| fs::canonicalize(cwd).ok())
+        .and_then(|cwd| abs.strip_prefix(&cwd).ok().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from(path.file_name().unwrap_or(path.as_os_str())))
+}
+
+/// Lower-cased directory segments of `path` (the file name itself excluded).
+fn dir_segments(path: &Path) -> Vec<String> {
+    let full = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let mut segs: Vec<String> = full
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(str::to_string)
+        .collect();
+    segs.pop();
+    segs
+}
+
+fn has_segment(segs: &[String], names: &[&str]) -> bool {
+    segs.iter().any(|s| names.contains(&s.as_str()))
+}
+
 fn infer_context_from_filename(name: &str, path: &Path) -> ExecContext {
     let lower = name.to_ascii_lowercase();
-    let full = path.to_string_lossy().to_ascii_lowercase();
+    let segs = dir_segments(path);
     if lower.ends_with(".server.luau") || lower.ends_with(".server.lua") {
         ExecContext::Server
     } else if lower.ends_with(".client.luau") || lower.ends_with(".client.lua") {
         ExecContext::Client
-    } else if full.contains("serverscriptservice")
-        || full.contains("/server/")
-        || full.starts_with("server/")
-    {
+    } else if has_segment(&segs, &["serverscriptservice", "server"]) {
         ExecContext::Server
-    } else if full.contains("starterplayerscripts")
-        || full.contains("/client/")
-        || full.starts_with("client/")
-    {
+    } else if has_segment(
+        &segs,
+        &["starterplayerscripts", "startercharacterscripts", "client"],
+    ) {
         ExecContext::Client
     } else {
         ExecContext::Module
@@ -482,17 +551,16 @@ fn infer_context_from_filename(name: &str, path: &Path) -> ExecContext {
 }
 
 fn infer_service_from_path(path: &Path, ctx: ExecContext) -> String {
-    let full = path.to_string_lossy().to_ascii_lowercase();
-    if full.contains("replicatedstorage")
-        || full.contains("/shared/")
-        || full.starts_with("shared/")
-    {
+    let segs = dir_segments(path);
+    if has_segment(&segs, &["replicatedstorage", "replicatedfirst", "shared"]) {
         "ReplicatedStorage".to_string()
-    } else if full.contains("workspace") {
+    } else if has_segment(&segs, &["workspace"]) {
         "Workspace".to_string()
-    } else if full.contains("serverscriptservice") || ctx == ExecContext::Server {
+    } else if has_segment(&segs, &["serverscriptservice"]) || ctx == ExecContext::Server {
         "ServerScriptService".to_string()
-    } else if full.contains("starterplayer") || ctx == ExecContext::Client {
+    } else if has_segment(&segs, &["starterplayer", "starterplayerscripts"])
+        || ctx == ExecContext::Client
+    {
         "StarterPlayerScripts".to_string()
     } else {
         "ServerStorage".to_string()
@@ -599,5 +667,67 @@ mod tests {
             .scripts
             .iter()
             .any(|s| s.name == "qPerfectionWeld" && s.is_in_workspace));
+    }
+
+    #[test]
+    fn toml_config_supports_multiline_arrays_and_comments() {
+        let cfg = parse_simple_toml(
+            "# Arbiter config\n\
+             [arbiter]\n\
+             sanitizers = [\n\
+                 \"Validate.number\", # numeric guard\n\
+                 'Guard.string',\n\
+             ]\n\
+             conservation = [\"Coins\"] # trailing comment\n\
+             other = 5\n",
+        );
+        assert_eq!(cfg.sanitizers, vec!["Validate.number", "Guard.string"]);
+        assert_eq!(cfg.conservation_invariants, vec!["Coins"]);
+        assert_eq!(strip_toml_comment("a = \"x # y\" # z"), "a = \"x # y\" ");
+    }
+
+    #[test]
+    fn path_inference_uses_whole_segments() {
+        let p = Path::new;
+        assert_eq!(
+            infer_service_from_path(p("src/workspace_utils/A.lua"), ExecContext::Module),
+            "ServerStorage"
+        );
+        assert_eq!(
+            infer_service_from_path(p("src/Workspace/Tree/A.lua"), ExecContext::Module),
+            "Workspace"
+        );
+        assert_eq!(
+            infer_service_from_path(p("src/shared/A.lua"), ExecContext::Module),
+            "ReplicatedStorage"
+        );
+        assert_eq!(
+            infer_context_from_filename("A.lua", p("src/server/A.lua")),
+            ExecContext::Server
+        );
+        assert_eq!(
+            infer_context_from_filename("A.lua", p("src\\client\\A.lua")),
+            ExecContext::Client
+        );
+        assert_eq!(
+            infer_context_from_filename("A.lua", p("src/observer/A.lua")),
+            ExecContext::Module
+        );
+    }
+
+    #[test]
+    fn directory_named_like_an_ignored_folder_is_still_scanned() {
+        let root = std::env::temp_dir()
+            .join(format!("arbiter_dom_{}", std::process::id()))
+            .join("Packages");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        fs::write(root.join("Main.server.luau"), "print(1)\n").unwrap();
+        fs::write(root.join("Packages").join("Vendored.lua"), "print(2)\n").unwrap();
+        let graph = ProjectGraph::load(&root).unwrap();
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+        // The root is scanned; nested vendored `Packages` folders are still skipped.
+        assert_eq!(graph.scripts.len(), 1);
+        assert_eq!(graph.target_name, "Packages");
     }
 }
