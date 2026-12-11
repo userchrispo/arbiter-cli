@@ -2003,6 +2003,35 @@ fn escapes_pattern(repl: Option<&&Expression>) -> bool {
         .is_some_and(|r| r.starts_with("%%%"))
 }
 
+/// Whether the function `name` calls itself and has no depth counter: a parameter
+/// passed on as `depth + 1` (or `- 1`) and compared somewhere in the body.
+fn recursive_without_limit(name: &str, body: &FunctionBody) -> bool {
+    let callee = last_segment(name);
+    let text = body.block().to_string();
+    let calls_itself = text.match_indices(&format!("{callee}(")).any(|(i, _)| {
+        text[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+    });
+    if !calls_itself {
+        return false;
+    }
+    let compact: String = text.split_whitespace().collect();
+    let limited = body.parameters().iter().any(|p| {
+        let Parameter::Name(n) = p else { return false };
+        let p = ident(n);
+        let counted = ["+", "-"]
+            .iter()
+            .any(|op| compact.contains(&format!("{p}{op}1")));
+        let compared = [">", "<", ">=", "<="].iter().any(|op| {
+            compact.contains(&format!("{p}{op}")) || compact.contains(&format!("{op}{p}"))
+        });
+        counted && compared
+    });
+    !limited
+}
+
 fn type_bits(type_name: &str) -> G {
     match type_name {
         "number" => G::TYPE_NUM,
@@ -2029,6 +2058,8 @@ enum SinkKind {
     Allocation,
     /// A table key inside saved data (`profile.Data.Inventory[key] = ...`).
     SaveKey,
+    /// An argument of a recursive function with no depth limit (`deepCopy(t)`).
+    Recursion,
 }
 
 struct SinkEvent {
@@ -2094,6 +2125,11 @@ impl<'a, 's> Analyzer<'a, 's> {
         vals: &[Roots],
         st: &mut State,
     ) {
+        if recursive_without_limit(name, body) {
+            for v in vals {
+                self.sink(SinkKind::Recursion, v.clone());
+            }
+        }
         let before = self.events.len();
         self.callee(body, unit, vals.to_vec(), st, false);
         let reached = self.events[before..]
@@ -2297,6 +2333,16 @@ impl<'a, 's> Analyzer<'a, 's> {
                             }
                             vec!["UNESCAPED_PATTERN"]
                         }
+                        // A client table nested hundreds of levels deep makes every
+                        // walk over it slow; a depth parameter bounds it.
+                        (AstRule::Allocation, SinkKind::Recursion)
+                            if hint & (NUMERIC | STRING) == 0
+                                && !g.intersects(
+                                    G::TYPE_NUM | G::TYPE_STR | G::TYPE_BOOL | G::TYPE_VEC,
+                                ) =>
+                        {
+                            vec!["UNBOUNDED_DEPTH"]
+                        }
                         (AstRule::Allocation, SinkKind::Allocation) => {
                             if g.contains(G::UPPER) {
                                 continue;
@@ -2339,7 +2385,7 @@ impl<'a, 's> Analyzer<'a, 's> {
                         .unwrap_or(ev.top_line),
                     _ => ev.stmt_line,
                 };
-                const ORDER: [&str; 11] = [
+                const ORDER: [&str; 12] = [
                     "UNTRUSTED_TYPE",
                     "MAY_BE_NAN",
                     "MAY_BE_INF",
@@ -2350,6 +2396,7 @@ impl<'a, 's> Analyzer<'a, 's> {
                     "UNBOUNDED_BUFFER",
                     "UNESCAPED_PATTERN",
                     "UNBOUNDED_SIZE",
+                    "UNBOUNDED_DEPTH",
                     "UNTRUSTED_KEY",
                 ];
                 labels.sort_by_key(|l| ORDER.iter().position(|o| o == l));

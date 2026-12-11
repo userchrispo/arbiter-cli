@@ -349,7 +349,7 @@ pub fn all_rules() -> Vec<RuleMetadata> {
             name: "Client-sized allocation or loop",
             category: "Availability",
             severity: Severity::Medium,
-            summary: "A client number sizes string.rep, table.create, buffer.create or a numeric for loop with no upper bound, so one request can exhaust server memory or time.",
+            summary: "A client number sizes string.rep, table.create, buffer.create or a numeric for loop with no upper bound, or a client table is walked recursively with no depth limit, so one request can exhaust server memory or time.",
         },
         RuleMetadata {
             id: "ARB-022",
@@ -1564,8 +1564,8 @@ fn taint_rule_finding(
             "Client-sized allocation or loop",
             "Availability",
             Severity::Medium,
-            "Client-controlled number sets the size of string.rep / table.create / buffer.create or the limit of a numeric for loop with no upper bound; one request can allocate hundreds of megabytes or loop for minutes.",
-            "Cap the size before using it: if typeof(n) ~= \"number\" or n ~= n or n < 0 or n > MAX then return end",
+            "Client-controlled number sets the size of string.rep / table.create / buffer.create or the limit of a numeric for loop with no upper bound, or a client table is walked by a recursive function with no depth limit; one request can allocate hundreds of megabytes or keep the server busy for seconds.",
+            "Cap the size before using it: if typeof(n) ~= \"number\" or n ~= n or n < 0 or n > MAX then return end. For recursive walks, pass a depth counter and stop past a small limit.",
         ),
         "ARB-023" => (
             "Client value can break the player's save",

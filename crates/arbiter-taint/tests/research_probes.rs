@@ -377,3 +377,15 @@ fn receipts_return_granted_only_after_a_successful_save() {
     assert!(granted_after_failed_save("receipt_save_checked.server.luau").is_empty());
     assert!(granted_after_failed_save("bind_receipt_checked.server.luau").is_empty());
 }
+
+// -- ARB-021: recursive walks over client tables ------------------------------------
+
+#[test]
+fn recursive_walks_over_client_tables_need_a_depth_limit() {
+    // build = a table nested hundreds of levels deep: each call walks all of it.
+    assert_eq!(
+        availability("deep_walk.server.luau", "ARB-021"),
+        vec![("build".to_string(), vec!["UNBOUNDED_DEPTH".to_string()])]
+    );
+    assert!(availability("deep_walk_limited.server.luau", "ARB-021").is_empty());
+}
