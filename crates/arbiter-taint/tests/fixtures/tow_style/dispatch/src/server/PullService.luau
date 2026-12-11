@@ -30,11 +30,16 @@ function PullService.grabResult(player, payload)
     local entry = Catalog[payload.id]
     if not entry then return end
     local hits = math.clamp(math.floor(tonumber(payload.hits) or 0), 0, entry.maxHits)
+    if os.clock() - entry.startedAt < entry.minSeconds then
+        hits = 0
+    end
     rollFor(player, entry, hits)
 end
 
 function PullService.init()
-    PlayerService.onIntent("CommitTiming", PullService.commit)
+    PlayerService.onIntent("CommitTiming", function(p, c)
+        task.spawn(PullService.commit, p, c)
+    end)
     PlayerService.onIntent("GrabResult", PullService.grabResult)
 end
 

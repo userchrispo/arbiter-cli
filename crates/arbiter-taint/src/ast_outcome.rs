@@ -269,7 +269,13 @@ impl<'a, 'v> Flow<'a, 'v> {
         if let Some(t) = tested {
             self.context.push(t);
         }
+        // A branch may not run, so a value it overwrites (`if late then hits = 0 end`)
+        // still holds the outcome afterwards.
+        let before = fr.tainted.clone();
         self.block(block, fr);
+        for (k, v) in before {
+            fr.tainted.entry(k).or_insert(v);
+        }
         if pushed {
             self.context.pop();
         }
@@ -419,6 +425,25 @@ impl<'a, 'v> Flow<'a, 'v> {
         if !name.is_empty() {
             self.follow(&name, args, &vals, line, fr, false);
         }
+        // `task.spawn(PullService.commit, p, c)`, `pcall(save, p, v)`: the function
+        // runs with the remaining arguments.
+        let skip = match name.as_str() {
+            "task.spawn" | "task.defer" | "pcall" | "coroutine.wrap" => Some(1),
+            "task.delay" | "xpcall" => Some(2),
+            _ => None,
+        };
+        if let Some(skip) = skip {
+            let target = if name == "task.delay" {
+                args.get(1)
+            } else {
+                args.first()
+            };
+            if let Some(f) = target.and_then(|a| path_of(a)) {
+                let rest = args.get(skip..).unwrap_or(&[]);
+                let rest_vals = vals.get(skip..).unwrap_or(&[]);
+                self.follow(&f, rest, rest_vals, line, fr, false);
+            }
+        }
         first
     }
 
@@ -436,7 +461,10 @@ impl<'a, 'v> Flow<'a, 'v> {
         let Some(body) = self.view.functions.get(name).copied() else {
             return;
         };
-        if vals.iter().all(Option::is_none) && self.context.is_empty() {
+        let passes_client = args
+            .iter()
+            .any(|a| path_of(a).is_some_and(|ap| fr.client.contains(&ap)));
+        if vals.iter().all(Option::is_none) && self.context.is_empty() && !passes_client {
             return;
         }
         if self.depth >= MAX_CALL_DEPTH || self.stack.contains(&(body as *const _)) {
@@ -464,6 +492,11 @@ impl<'a, 'v> Flow<'a, 'v> {
                 .is_some_and(|ap| fr.client.contains(&ap))
             {
                 callee.client.insert(p.clone());
+                // A forwarded client value (`function(p, c) commit(p, c) end`) is an
+                // outcome when the function that receives it names it one.
+                if is_outcome_name(p) {
+                    callee.tainted.entry(p.clone()).or_insert_with(|| p.clone());
+                }
             }
         }
         let site = self.site_line;
@@ -539,6 +572,22 @@ end)
     fn tow_that_car_commit_timing_and_grab_result() {
         assert_eq!(outcome(COMMIT), vec![(12, "cursor01".to_string())]);
         assert_eq!(outcome(GRAB), vec![(15, "payload.hits".to_string())]);
+    }
+
+    #[test]
+    fn forwarded_values_and_conditional_resets_keep_the_outcome() {
+        // A wrapper with a generic name, run through task.spawn, into a function that
+        // names its parameter an outcome.
+        let wrapped = "local function commit(player, cursor01)\n    PlayerService.addCash(player, 10 * grade(cursor01))\nend\nR.OnServerEvent:Connect(function(p, c)\n    task.spawn(commit, p, c)\nend)\n";
+        assert_eq!(outcome(wrapped), vec![(5, "cursor01".to_string())]);
+
+        // Zeroing the value in a branch that may not run does not clean it.
+        let reset = "R.OnServerEvent:Connect(function(player, payload)\n    local hits = math.clamp(payload.hits, 0, 5)\n    if tooFast(player) then\n        hits = 0\n    end\n    local roll = pick(player, Drops.roll(1 + hits / 5))\nend)\n";
+        assert_eq!(outcome(reset), vec![(6, "payload.hits".to_string())]);
+
+        // A forwarded client value under a plain name is not an outcome.
+        let qty = "local function buy(player, qty)\n    PlayerService.addCash(player, -10 * qty)\nend\nR.OnServerEvent:Connect(function(p, n)\n    task.spawn(buy, p, n)\nend)\n";
+        assert!(outcome(qty).is_empty());
     }
 
     #[test]
