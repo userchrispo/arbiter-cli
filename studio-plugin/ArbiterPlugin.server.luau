@@ -18,6 +18,17 @@ local LOOPBACK_BASE = "http://127.0.0.1:49122"
 local POLL_INTERVAL_SEC = 1.5
 local MAX_TRACE_EVENTS = 250
 
+-- Headers for a loopback request. Typed explicitly because Roblox's HTTP options
+-- take `{ [string]: string | Secret }`, which an inline table literal of strings
+-- does not match.
+local function loopbackHeaders(sessionToken: string, withJsonBody: boolean): { [string]: string | Secret }
+	local headers: { [string]: string | Secret } = { Authorization = "Bearer " .. sessionToken }
+	if withJsonBody then
+		headers["Content-Type"] = "application/json"
+	end
+	return headers
+end
+
 local toolbar = plugin:CreateToolbar("Arbiter")
 local scanBtn = toolbar:CreateButton(
 	"Arbiter",
@@ -34,7 +45,7 @@ local widgetInfo = DockWidgetPluginGuiInfo.new(
 	280,
 	320
 )
-local widget = plugin:CreateDockWidgetPluginGui("ArbiterWorkbench", widgetInfo)
+local widget = plugin:CreateDockWidgetPluginGuiAsync("ArbiterWorkbench", widgetInfo)
 widget.Title = "Arbiter Local Workbench"
 
 local statusLabel = Instance.new("TextLabel")
@@ -289,10 +300,7 @@ local function stopAndUploadTrace()
 		return HttpService:RequestAsync({
 			Url = LOOPBACK_BASE .. "/api/studio/trace",
 			Method = "POST",
-			Headers = {
-				["Content-Type"] = "application/json",
-				["Authorization"] = "Bearer " .. activeToken,
-			},
+			Headers = loopbackHeaders(activeToken, true),
 			Body = HttpService:JSONEncode(payload),
 		})
 	end)
@@ -509,10 +517,7 @@ local function ackCommand(sessionToken: string, cmdId: any, applied: boolean, ms
 		HttpService:RequestAsync({
 			Url = LOOPBACK_BASE .. "/api/studio/ack",
 			Method = "POST",
-			Headers = {
-				["Content-Type"] = "application/json",
-				["Authorization"] = "Bearer " .. sessionToken,
-			},
+			Headers = loopbackHeaders(sessionToken, true),
 			Body = HttpService:JSONEncode({
 				id = cmdId,
 				applied = applied,
@@ -574,9 +579,7 @@ local function pollOnce(sessionToken: string)
 		return HttpService:RequestAsync({
 			Url = LOOPBACK_BASE .. "/api/studio/next-command",
 			Method = "GET",
-			Headers = {
-				["Authorization"] = "Bearer " .. sessionToken,
-			},
+			Headers = loopbackHeaders(sessionToken, false),
 		})
 	end)
 	if not ok then
@@ -593,11 +596,13 @@ local function pollOnce(sessionToken: string)
 		linkState = "ok"
 		statusLabel.Text = " [CONNECTED] Listening on 127.0.0.1:49122..."
 	end
-	if not resp.Success or resp.Body == "" then
+	-- Body is nil on some failures, not only an empty string.
+	local body = resp.Body
+	if not resp.Success or body == nil or body == "" then
 		return
 	end
 	local decodedOk, cmd = pcall(function()
-		return HttpService:JSONDecode(resp.Body)
+		return HttpService:JSONDecode(body)
 	end)
 	if not decodedOk or type(cmd) ~= "table" then
 		return
@@ -714,10 +719,7 @@ local logConn = LogService.MessageOut:Connect(function(message: string)
 		return HttpService:RequestAsync({
 			Url = LOOPBACK_BASE .. endpoint,
 			Method = "POST",
-			Headers = {
-				["Content-Type"] = "application/json",
-				["Authorization"] = "Bearer " .. activeToken,
-			},
+			Headers = loopbackHeaders(activeToken, true),
 			Body = jsonBody,
 		})
 	end)

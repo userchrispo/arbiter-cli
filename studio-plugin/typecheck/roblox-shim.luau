@@ -5,8 +5,9 @@
 --
 -- Only the APIs whose exact shape the plugin's logic depends on are typed
 -- (HTTP, script editing, undo recording, plugin settings, signals). GUI objects
--- and enums stay `any`. Signatures follow the Roblox engine API reference; keep
--- them in step with it when the plugin starts using something new.
+-- and enums stay `any`. Signatures follow luau-lsp's Roblox definitions
+-- (globalTypes.PluginSecurity.d.luau), which CI also checks the plugin against;
+-- keep them in step when the plugin starts using something new.
 --
 -- Rules for this file: no comment after code on the same line, and every
 -- statement ends with `;`. check.sh joins the code onto one line so the
@@ -34,10 +35,11 @@ type LuaSourceContainer = Instance;
 type Player = Instance;
 type ProximityPrompt = Instance;
 
+type Secret = { _secret: boolean };
 type HttpRequestOptions = {
 	Url: string,
-	Method: string?,
-	Headers: { [string]: string }?,
+	Method: "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "CONNECT" | "OPTIONS" | "TRACE" | "PATCH" | nil,
+	Headers: { [string]: string | Secret }?,
 	Body: string?,
 	Compress: any?,
 };
@@ -46,7 +48,7 @@ type HttpResponse = {
 	StatusCode: number,
 	StatusMessage: string,
 	Headers: { [string]: string },
-	Body: string,
+	Body: string?,
 };
 type HttpService = {
 	RequestAsync: (self: HttpService, options: HttpRequestOptions) -> HttpResponse,
@@ -118,7 +120,7 @@ type PluginToolbar = {
 };
 type Plugin = {
 	CreateToolbar: (self: Plugin, name: string) -> PluginToolbar,
-	CreateDockWidgetPluginGui: (self: Plugin, pluginGuiId: string, info: any) -> Instance,
+	CreateDockWidgetPluginGuiAsync: (self: Plugin, pluginGuiId: string, info: any) -> Instance,
 	GetSetting: (self: Plugin, key: string) -> any,
 	SetSetting: (self: Plugin, key: string, value: any) -> (),
 	Unloading: RBXScriptSignal<>,

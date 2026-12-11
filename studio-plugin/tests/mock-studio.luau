@@ -260,7 +260,7 @@ function Mock.newStudio(opts)
 			end,
 		}
 	end
-	function pluginObj:CreateDockWidgetPluginGui(_id, _info)
+	function pluginObj:CreateDockWidgetPluginGuiAsync(_id, _info)
 		return widget
 	end
 	function pluginObj:GetSetting(key)
