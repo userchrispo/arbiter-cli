@@ -58,11 +58,13 @@ Exit codes: `0` success, `1` policy failure (`--fail-on-critical`, `ledger --str
 
 ## How the input-validation rules work
 
-ARB-001 (economy NaN/type), ARB-002 (UTF-8 to DataStore), ARB-011 (buffer reads) and ARB-012 (non-finite transforms) are computed by an AST taint engine (`crates/arbiter-taint/src/ast_taint.rs`). For every handler (`OnServerEvent`/`OnServerInvoke`, Knit `.Client` methods, ByteNet `listen`, Zap `SetCallback`, prompts and detectors, including callbacks passed by name) it follows each client parameter through locals, arithmetic, field reads, constructors and calls to functions in the same script, and records which guards hold on the path to each sink:
+ARB-001 (economy NaN/type), ARB-002 (UTF-8 to DataStore), ARB-011 (buffer reads) and ARB-012 (non-finite transforms) are computed by an AST taint engine (`crates/arbiter-taint/src/ast_taint.rs`). For every handler (`OnServerEvent`/`OnServerInvoke`, Knit `.Client` methods, ByteNet `listen`, Zap `SetCallback`, prompts and detectors, including callbacks passed by name) it follows each client parameter through locals, arithmetic, field reads, constructors, calls to functions in the same script and calls into the ModuleScripts it `require`s, and records which guards hold on the path to each sink:
 
 - Guards are scoped to the handler. A check in one handler does not cover another.
 - Branch polarity and IEEE comparisons are respected. `if qty <= 0 then return end` bounds `qty` below but lets NaN through (`NaN <= 0` is false). `if qty > 0 then ... end` does not let NaN through.
-- Local validators (`if not isValidQty(qty) then return end`) and configured `sanitizers` count for the values they are called with.
+- Local validators (`if not isValidQty(qty) then return end`), validators exported by a required module, and configured `sanitizers` count for the values they are called with.
+- Guards on a value derived from a parameter count for the parameter when the derivation preserves NaN and infinity (`+`, `-`, `*`, unary minus, `math.floor`/`ceil`/`round`/`abs`, the dividend of `/`, `//` and `%`). With `local cost = item.Price * qty`, a check that rejects a NaN `cost` also rejects a NaN `qty`; a NaN check plus finite lower and upper bounds on `cost` also rule out an infinite `qty`. A comparison between two values (`coins < cost`) constrains both.
+- `require` targets are resolved from instance paths (`game:GetService("ServerStorage").Modules.Shop`, `WaitForChild`/`FindFirstChild`, `script.Parent`, and locals bound to any of these). Up to 16 modules and 3 require hops are followed per script. Rojo and folder projects key scripts by file path, so a `require` there is matched by module name when exactly one ModuleScript has that name. A module call whose name reads like an economy call (`Inventory.Grant`) still counts as a sink when its body reaches none.
 - Values looked up on the server with a client key (`Catalog[itemId]`) are not treated as client data.
 - Findings point at a statement inside the handler, and `target_param` names the exact value (`qty`, `data.qty`).
 
