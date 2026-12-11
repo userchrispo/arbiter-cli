@@ -274,7 +274,8 @@ end
 --- Applies a full_moon-verified patch inside Studio wrapped in ChangeHistoryService
 --- so Ctrl+Z cleanly reverts the edit. When the command carries the source Arbiter
 --- scanned (`expectedSource`), the patch only lands on a script whose current source
---- still matches it: never on an edited script or a same-named sibling.
+--- still matches it: never on an edited script or a same-named sibling. Without it
+--- the patch is "unverified": see studio-plugin/PROTOCOL.md.
 local function applyVerifiedPatch(robloxPath: string, patchedSource: string, expectedSource: string?): (boolean, string)
 	local candidates = findScriptsByPath(robloxPath)
 	if #candidates == 0 then
@@ -323,7 +324,13 @@ local function applyVerifiedPatch(robloxPath: string, patchedSource: string, exp
 	end
 
 	if applied then
-		return true, "Patched " .. robloxPath .. " (Ctrl+Z undoable)"
+		if expected then
+			return true, "Patched " .. robloxPath .. " (Ctrl+Z undoable)"
+		end
+		return true,
+			"Patched "
+				.. robloxPath
+				.. " UNVERIFIED: host sent no original_source, so edits since the scan were not checked (Ctrl+Z undoable)"
 	elseif stale then
 		return false, "Script changed while patching: " .. robloxPath .. " (re-scan before patching)"
 	end
@@ -389,7 +396,7 @@ local function installCollusionHarness(harnessSource: string): (boolean, string)
 	return installHarnessScript(ServerScriptService, "ArbiterCollusionHarness", "Script", harnessSource, "Install Arbiter 2-Client Collusion harness")
 end
 
-local function ackCommand(sessionToken: string, cmdId: any, applied: boolean, msg: string)
+local function ackCommand(sessionToken: string, cmdId: any, applied: boolean, msg: string, verified: boolean?)
 	pcall(function()
 		HttpService:RequestAsync({
 			Url = LOOPBACK_BASE .. "/api/studio/ack",
@@ -401,6 +408,7 @@ local function ackCommand(sessionToken: string, cmdId: any, applied: boolean, ms
 			Body = HttpService:JSONEncode({
 				id = cmdId,
 				applied = applied,
+				verified = verified,
 				message = msg,
 			}),
 		})
@@ -440,8 +448,10 @@ local function pollOnce(sessionToken: string)
 	if cmd.action == "apply_patch" and type(cmd.roblox_path) == "string" and type(cmd.patched_source) == "string" then
 		local expectedSource = if type(cmd.original_source) == "string" then cmd.original_source else nil
 		local applied, msg = applyVerifiedPatch(cmd.roblox_path, cmd.patched_source, expectedSource)
-		statusLabel.Text = (if applied then " [OK] " else " [ERR] ") .. msg
-		ackCommand(sessionToken, cmd.id, applied, msg)
+		local verified = applied and expectedSource ~= nil
+		statusLabel.Text = (if not applied then " [ERR] " elseif verified then " [OK] " else " [OK, UNVERIFIED] ")
+			.. msg
+		ackCommand(sessionToken, cmd.id, applied, msg, verified)
 	elseif cmd.action == "run_redteam_harness" and type(cmd.harness_luau) == "string" then
 		local applied, msg = installRedTeamHarness(cmd.harness_luau)
 		statusLabel.Text = (if applied then " [REDTEAM] " else " [ERR] ") .. msg
