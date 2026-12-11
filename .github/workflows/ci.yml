@@ -43,3 +43,21 @@ jobs:
           code=$?
           set -e
           test "$code" -eq 1
+
+  plugin:
+    name: Studio plugin type check
+    runs-on: ubuntu-latest
+    env:
+      LUAU_VERSION: "0.749"
+      LUAU_SHA256: f568cabf32f3ab69ce164de023cc0a089027092395b03ac66ec7093570f11bc4
+    steps:
+      - uses: actions/checkout@v4
+      - name: install luau-analyze
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/luau.zip" \
+            "https://github.com/luau-lang/luau/releases/download/${LUAU_VERSION}/luau-ubuntu.zip"
+          echo "${LUAU_SHA256}  $RUNNER_TEMP/luau.zip" | sha256sum --check -
+          unzip -q "$RUNNER_TEMP/luau.zip" -d "$RUNNER_TEMP/luau"
+          chmod +x "$RUNNER_TEMP/luau/luau-analyze"
+      - name: luau-analyze (strict, both solvers)
+        run: studio-plugin/typecheck/check.sh "$RUNNER_TEMP/luau/luau-analyze"

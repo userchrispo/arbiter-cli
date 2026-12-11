@@ -179,6 +179,10 @@ local function pushTraceEvent(kind: string, targetPath: string, remoteName: stri
 	end)
 end
 
+local function trackConnection(conn: RBXScriptConnection)
+	table.insert(traceConns, conn)
+end
+
 local function clearTraceConns()
 	for _, c in ipairs(traceConns) do
 		c:Disconnect()
@@ -197,35 +201,26 @@ local function startTraceRecording()
 	statusLabel.Text = " [REC] Recording Phase-1 Playtest trace..."
 
 	-- Hook ProximityPrompts
-	table.insert(
-		traceConns,
-		ProximityPromptService.PromptTriggered:Connect(function(prompt: ProximityPrompt, _player: Player)
-			pushTraceEvent("proximity_prompt", prompt:GetFullName(), prompt.Name, { prompt.ActionText })
-		end)
-	)
+	trackConnection(ProximityPromptService.PromptTriggered:Connect(function(prompt: ProximityPrompt, _player: Player)
+		pushTraceEvent("proximity_prompt", prompt:GetFullName(), prompt.Name, { prompt.ActionText })
+	end))
 
 	-- Hook server-side RemoteEvents & ClickDetectors during Studio Play Solo
 	if RunService:IsServer() then
 		for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
 			if desc:IsA("RemoteEvent") then
-				table.insert(
-					traceConns,
-					desc.OnServerEvent:Connect(function(_player: Player, ...: any)
-						pushTraceEvent("remote_event", desc:GetFullName(), desc.Name, { ... })
-					end)
-				)
+				trackConnection(desc.OnServerEvent:Connect(function(_player: Player, ...: any)
+					pushTraceEvent("remote_event", desc:GetFullName(), desc.Name, { ... })
+				end))
 			end
 		end
 	end
 
 	for _, desc in ipairs(workspace:GetDescendants()) do
 		if desc:IsA("ClickDetector") then
-			table.insert(
-				traceConns,
-				desc.MouseClick:Connect(function(_player: Player)
-					pushTraceEvent("click_detector", desc:GetFullName(), desc.Name, {})
-				end)
-			)
+			trackConnection(desc.MouseClick:Connect(function(_player: Player)
+				pushTraceEvent("click_detector", desc:GetFullName(), desc.Name, {})
+			end))
 		end
 	end
 end
@@ -358,7 +353,7 @@ local function installHarnessScript(
 			created.Parent = parentInst
 			scriptInst = created
 		end
-		ScriptEditorService:UpdateSourceAsync(scriptInst, function(_old: string)
+		ScriptEditorService:UpdateSourceAsync(scriptInst, function(_old: string): string?
 			return authenticatedSource
 		end)
 	end)
@@ -523,7 +518,7 @@ scanBtn.Click:Connect(function()
 	end
 end)
 
-local logConn = LogService.MessageOut:Connect(function(message: string, _msgType: Enum.MessageType)
+local logConn = LogService.MessageOut:Connect(function(message: string)
 	if activeToken == "" or activeRedTeamNonce == "" then
 		return
 	end

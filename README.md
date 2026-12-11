@@ -17,6 +17,12 @@ Pre-release Roblox security scanner, active Studio / Open Cloud fuzzer harness g
 
 The plugin talks to a local desktop workbench over loopback; that app is not part of this repository. The wire protocol is specified in [`studio-plugin/PROTOCOL.md`](studio-plugin/PROTOCOL.md).
 
+The plugin is type-checked in strict mode with the stock [`luau-analyze`](https://github.com/luau-lang/luau/releases) (both type solvers) in CI. It has no Roblox definitions, so `studio-plugin/typecheck/roblox-shim.luau` declares the Roblox APIs the plugin uses:
+
+```bash
+studio-plugin/typecheck/check.sh path/to/luau-analyze
+```
+
 ## Quick Start
 
 ```bash
