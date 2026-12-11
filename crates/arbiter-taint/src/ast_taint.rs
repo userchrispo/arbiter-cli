@@ -638,6 +638,12 @@ struct Flow {
     /// field reads, concatenation, known constructors). Results of unknown functions
     /// are not transparent: their value is usually computed server-side.
     transparent: bool,
+    /// Reached only through `+`, `-`, `*`, unary minus, `math.floor`/`ceil`/`round`/
+    /// `abs`, or as the left operand of `/`, `//` and `%`. Every one of these turns a
+    /// NaN operand into NaN and keeps an infinite operand infinite (or NaN), so a value
+    /// derived this way that is proven non-NaN (and bounded) proves the same of the
+    /// root: a guard on `cost = price * qty` counts for `qty`.
+    relational: bool,
     guards: G,
 }
 
@@ -648,6 +654,7 @@ fn join(into: &mut Roots, from: Roots) {
         into.entry(r)
             .and_modify(|e| {
                 e.transparent |= f.transparent;
+                e.relational &= f.relational;
                 e.guards &= f.guards;
             })
             .or_insert(f);
@@ -664,6 +671,7 @@ fn with_guards(mut roots: Roots, add: G) -> Roots {
 fn opaque(mut roots: Roots) -> Roots {
     for f in roots.values_mut() {
         f.transparent = false;
+        f.relational = false;
     }
     roots
 }
@@ -671,8 +679,31 @@ fn opaque(mut roots: Roots) -> Roots {
 fn fresh(mut roots: Roots) -> Roots {
     for f in roots.values_mut() {
         f.guards = G::empty();
+        f.relational = false;
     }
     roots
+}
+
+/// The value no longer determines whether its roots are NaN or infinite.
+fn non_relational(mut roots: Roots) -> Roots {
+    for f in roots.values_mut() {
+        f.relational = false;
+    }
+    roots
+}
+
+/// Guards that carry over from a value derived relationally (see [`Flow::relational`])
+/// to the roots it came from.
+fn relational_transfer(derived: G) -> G {
+    let mut out = G::empty();
+    if derived.contains(G::NAN) {
+        out |= G::NAN;
+        // Finite on both sides: an infinite root yields an infinite (or NaN) result.
+        if derived.contains(G::LOWER) && derived.intersects(G::UPPER | G::INF) {
+            out |= G::INF;
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -708,6 +739,7 @@ impl State {
                     r.clone(),
                     Flow {
                         transparent: f.transparent,
+                        relational: f.relational,
                         guards: f.guards | v.guards() | root_now,
                     },
                 );
@@ -728,6 +760,7 @@ impl State {
                         path.to_string(),
                         Flow {
                             transparent: true,
+                            relational: true,
                             guards: G::empty(),
                         },
                     );
@@ -775,6 +808,33 @@ impl State {
         match fact.comp {
             Some(c) => v.comps[c] |= fact.bits,
             None => v.own |= fact.bits,
+        }
+    }
+
+    /// Carries guards proven on relationally derived values (see [`Flow::relational`])
+    /// over to the roots they came from.
+    fn propagate(&mut self, paths: &[&str]) {
+        let mut pending = Vec::new();
+        for p in paths {
+            let Some(v) = self.vars.get(*p) else {
+                continue;
+            };
+            let bits = relational_transfer(v.guards());
+            if bits.is_empty() {
+                continue;
+            }
+            for (r, f) in &v.roots {
+                if f.relational && r != p {
+                    pending.push(Fact {
+                        path: r.clone(),
+                        comp: None,
+                        bits,
+                    });
+                }
+            }
+        }
+        for f in &pending {
+            self.apply(f);
         }
     }
 
@@ -1063,6 +1123,7 @@ impl<'a, 's> Analyzer<'a, 's> {
                 name.clone(),
                 Flow {
                     transparent: true,
+                    relational: true,
                     guards: G::empty(),
                 },
             );
@@ -1471,6 +1532,15 @@ impl<'a, 's> Analyzer<'a, 's> {
                     | BinOp::Caret(_) => {
                         self.hint(&a, NUMERIC);
                         self.hint(&b, NUMERIC);
+                        // `k / inf` and `k // inf` are finite and `NaN ^ 0` is 1, so a
+                        // divisor or an exponent operand is not relational.
+                        let (a, b) = match binop {
+                            BinOp::Slash(_) | BinOp::DoubleSlash(_) | BinOp::Percent(_) => {
+                                (a, non_relational(b))
+                            }
+                            BinOp::Caret(_) => (non_relational(a), non_relational(b)),
+                            _ => (a, b),
+                        };
                         let mut out = a;
                         join(&mut out, b);
                         out
@@ -1478,8 +1548,8 @@ impl<'a, 's> Analyzer<'a, 's> {
                     BinOp::TwoDots(_) => {
                         self.hint(&a, STRING);
                         self.hint(&b, STRING);
-                        let mut out = a;
-                        join(&mut out, b);
+                        let mut out = non_relational(a);
+                        join(&mut out, non_relational(b));
                         out
                     }
                     BinOp::LessThan(_)
@@ -1497,8 +1567,8 @@ impl<'a, 's> Analyzer<'a, 's> {
                         Roots::new()
                     }
                     BinOp::And(_) | BinOp::Or(_) => {
-                        let mut out = a;
-                        join(&mut out, b);
+                        let mut out = non_relational(a);
+                        join(&mut out, non_relational(b));
                         out
                     }
                     _ => Roots::new(),
@@ -1537,7 +1607,7 @@ impl<'a, 's> Analyzer<'a, 's> {
                 let mut else_state = st.clone();
                 self.apply_facts(ie.condition(), false, &mut else_state);
                 join(&mut out, self.eval(ie.else_expression(), &mut else_state));
-                out
+                non_relational(out)
             }
             Expression::InterpolatedString(s) => {
                 let mut out = Roots::new();
@@ -1545,7 +1615,7 @@ impl<'a, 's> Analyzer<'a, 's> {
                     join(&mut out, self.eval(e, st));
                 }
                 self.hint(&out, STRING);
-                out
+                non_relational(out)
             }
             Expression::TableConstructor(t) => {
                 let mut out = Roots::new();
@@ -1673,11 +1743,11 @@ impl<'a, 's> Analyzer<'a, 's> {
         match text {
             "tonumber" => {
                 self.hint(&arg0, NUMERIC);
-                return with_guards(arg0, G::TYPE_NUM);
+                return with_guards(non_relational(arg0), G::TYPE_NUM);
             }
             "tostring" => {
                 self.hint(&arg0, STRING);
-                return with_guards(arg0, G::TYPE_STR);
+                return with_guards(non_relational(arg0), G::TYPE_STR);
             }
             "math.floor" | "math.ceil" | "math.round" => {
                 self.hint(&arg0, NUMERIC);
@@ -1685,7 +1755,10 @@ impl<'a, 's> Analyzer<'a, 's> {
             }
             "math.clamp" => {
                 self.hint(&arg0, NUMERIC);
-                return with_guards(arg0, G::TYPE_NUM | G::LOWER | G::UPPER | G::INF);
+                return with_guards(
+                    non_relational(arg0),
+                    G::TYPE_NUM | G::LOWER | G::UPPER | G::INF,
+                );
             }
             "math.min" | "math.max" => {
                 let bound = if text == "math.min" {
@@ -1694,7 +1767,7 @@ impl<'a, 's> Analyzer<'a, 's> {
                     G::LOWER
                 };
                 let constant_arg = vals.iter().any(Roots::is_empty);
-                let mut out = joined(vals);
+                let mut out = non_relational(joined(vals));
                 self.hint(&out, NUMERIC);
                 if constant_arg {
                     out = with_guards(out, G::TYPE_NUM | bound);
@@ -1740,7 +1813,7 @@ impl<'a, 's> Analyzer<'a, 's> {
             | "CFrame.Angles"
             | "CFrame.fromEulerAnglesXYZ"
             | "CFrame.fromOrientation"
-            | "CFrame.fromAxisAngle" => return joined(vals),
+            | "CFrame.fromAxisAngle" => return non_relational(joined(vals)),
             "pcall" | "xpcall" | "task.spawn" | "task.defer" | "task.delay" | "spawn"
             | "coroutine.wrap" => {
                 // Calls a function value with the remaining arguments.
@@ -1924,6 +1997,12 @@ impl<'a, 's> Analyzer<'a, 's> {
         for f in &facts {
             st.apply(f);
         }
+        let derived: Vec<&str> = facts
+            .iter()
+            .filter(|f| f.comp.is_none())
+            .map(|f| f.path.as_str())
+            .collect();
+        st.propagate(&derived);
     }
 
     /// Facts that hold when `e` evaluates truthy (`positive`) or falsy.
@@ -2205,12 +2284,18 @@ fn compare_facts(
         }
     }
 
-    // Orient as `subject <op> other`.
-    let (s, other, cmp) = match (ls, rs) {
-        (Some(s), _) => (s, rhs, cmp),
-        (None, Some(s)) => (s, lhs, cmp.flip()),
-        (None, None) => return,
-    };
+    // Orient as `subject <op> other`. When both sides are values (`coins < cost`),
+    // the comparison constrains both of them.
+    if let Some(s) = ls {
+        bound_facts(s, rhs, cmp, positive, out);
+    }
+    if let Some(s) = rs {
+        bound_facts(s, lhs, cmp.flip(), positive, out);
+    }
+}
+
+/// Facts about `s` from `s <cmp> other` being true (`positive`) or false.
+fn bound_facts(s: Subject, other: &Expression, cmp: Cmp, positive: bool, out: &mut Vec<Fact>) {
     let huge = is_math_huge(other);
     let mut bits = G::empty();
     // Every ordering/equality comparison with NaN is false, so requiring one to hold
@@ -2302,14 +2387,11 @@ end)
             (*rule, *line, target.as_str()),
             (AstRule::Economy, 6, "qty")
         );
+        // `Coins >= cost` is false for a NaN `cost = item.Price * qty`, so the grant
+        // only runs for a non-NaN `qty`; type, infinity and fractions stay open.
         assert_eq!(
             labels,
-            &[
-                "UNTRUSTED_TYPE",
-                "MAY_BE_NAN",
-                "MAY_BE_INF",
-                "MAY_BE_FRACTIONAL"
-            ]
+            &["UNTRUSTED_TYPE", "MAY_BE_INF", "MAY_BE_FRACTIONAL"]
         );
         let a = run(DEMO_SHOP);
         assert!(a.complete);
@@ -2578,6 +2660,85 @@ end)
             !a.complete,
             "an exhausted handler must fall back to heuristics"
         );
+    }
+
+    #[test]
+    fn guards_on_a_derived_cost_count_for_the_quantity() {
+        // The balance check rejects a NaN or infinite cost, and `cost` is `qty` times a
+        // server price, so `qty` cannot be NaN or infinite when it reaches the grant.
+        let src = r#"
+Remote.OnServerEvent:Connect(function(player, itemId, qty)
+    if typeof(qty) ~= "number" then return end
+    local cost = Catalog[itemId].Price * qty
+    if cost ~= cost or cost <= 0 or player.Coins < cost then return end
+    player.Coins -= cost
+    Inventory.Grant(player, itemId, qty)
+end)
+"#;
+        assert!(rules(src).is_empty(), "{:?}", rules(src));
+
+        // Only a NaN check on `cost`: NaN is ruled out for `qty`, infinity is not.
+        let src = r#"
+Remote.OnServerEvent:Connect(function(player, itemId, qty)
+    local cost = Catalog[itemId].Price * qty
+    if cost ~= cost then return end
+    Inventory.Grant(player, itemId, qty)
+end)
+"#;
+        let r = rules(src);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(
+            r[0].3,
+            [
+                "UNTRUSTED_TYPE",
+                "MAY_BE_INF",
+                "MAY_BE_NEGATIVE",
+                "MAY_BE_FRACTIONAL"
+            ]
+        );
+    }
+
+    #[test]
+    fn non_relational_derivations_do_not_carry_guards_back() {
+        // `total / qty` is 0 for an infinite `qty`, `qty ^ 0` is 1 for NaN, and a
+        // string or a function result says nothing about `qty`.
+        for derived in [
+            "100 / qty",
+            "qty ^ 0",
+            "tostring(qty)",
+            "lookupPrice(qty)",
+            "qty .. \"\"",
+        ] {
+            let src = format!(
+                r#"
+Remote.OnServerEvent:Connect(function(player, qty)
+    local d = {derived}
+    if d ~= d or d <= 0 or d > 1000 then return end
+    Inventory.Grant(player, qty)
+end)
+"#
+            );
+            let r = rules(&src);
+            assert_eq!(r.len(), 1, "{derived}: {r:?}");
+            assert!(
+                r[0].3.iter().any(|l| l == "MAY_BE_NAN"),
+                "{derived}: {:?}",
+                r[0].3
+            );
+        }
+    }
+
+    #[test]
+    fn comparison_between_two_values_constrains_both() {
+        // `qty <= stock` rules out NaN for `qty` even though `stock` is on the right.
+        let src = r#"
+Remote.OnServerEvent:Connect(function(player, qty)
+    if typeof(qty) ~= "number" then return end
+    if not (stock >= qty) then return end
+    Inventory.Grant(player, qty)
+end)
+"#;
+        assert!(rules(src).is_empty(), "{:?}", rules(src));
     }
 
     #[test]
