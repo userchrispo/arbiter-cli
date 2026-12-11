@@ -56,6 +56,7 @@ enum Commands {
     Scan {
         /// Path to .rbxl/.rbxlx place file, Rojo folder, or .luau script
         path: PathBuf,
+        /// Output format: human-readable text, a JSON report, or SARIF 2.1.0
         #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
         format: OutputFormat,
         /// Only report findings in files changed since <base-ref> (git diff blast radius)
@@ -67,7 +68,9 @@ enum Commands {
     },
     /// Emit the parser-enforced Coverage Ledger for all discovered client-triggerable surfaces
     Ledger {
+        /// Path to .rbxl/.rbxlx place file, Rojo folder, or .luau script
         path: PathBuf,
+        /// Print the ledger as JSON
         #[arg(long)]
         json: bool,
         /// Exit with code 1 if any attack surface remains Vulnerable or a finding in
@@ -81,15 +84,18 @@ enum Commands {
     },
     /// Preview or apply lossless full_moon-verified Luau patches
     Patch {
+        /// Path to .rbxl/.rbxlx place file, Rojo folder, or .luau script
         path: PathBuf,
         /// Write verified patches directly to disk (Rojo / .luau files)
         #[arg(long)]
         apply: bool,
+        /// Print the patch proposals as JSON
         #[arg(long)]
         json: bool,
     },
     /// Generate a batched Roblox Studio / Open Cloud Luau fuzzer harness
     Fuzz {
+        /// Path to .rbxl/.rbxlx place file, Rojo folder, or .luau script
         path: PathBuf,
         /// Execution runtime: studio (LocalScript Playtest) or open-cloud (server-side)
         #[arg(long, value_enum, default_value_t = CliFuzzMode::Studio)]
@@ -100,12 +106,15 @@ enum Commands {
     },
     /// Run a single-pass combined scan + patch preview + fuzzer synthesis (JSON output)
     Analyze {
+        /// Path to .rbxl/.rbxlx place file, Rojo folder, or .luau script
         path: PathBuf,
+        /// Execution runtime for the generated fuzzer harness
         #[arg(long, value_enum, default_value_t = CliFuzzMode::Studio)]
         mode: CliFuzzMode,
     },
     /// Run Phase-2 deterministic Red-Team attack synthesis from a Studio trace & Coverage Ledger
     Redteam {
+        /// Path to .rbxl/.rbxlx place file, Rojo folder, or .luau script
         path: PathBuf,
         /// Optional Phase-1 Studio Playtest trace.json recorded by ArbiterPlugin
         #[arg(long)]
@@ -122,6 +131,7 @@ enum Commands {
         /// Number of simulated Studio clients (1 for Play Solo, 2 for Local Server collusion)
         #[arg(long, default_value_t = 1)]
         clients: u8,
+        /// Field report format
         #[arg(long, value_enum, default_value_t = RedTeamFormat::Markdown)]
         format: RedTeamFormat,
         /// Optional output path for the Red-Team Field Report (Markdown or JSON)
@@ -150,11 +160,13 @@ enum Commands {
     Mcp,
     /// List all built-in Arbiter exploit detection rules
     Rules {
+        /// Print the rule catalog as JSON
         #[arg(long)]
         json: bool,
     },
     /// Generate a demo binary .rbxl place file with realistic Roblox vulnerabilities for testing
     InitDemo {
+        /// Where to write the demo place file
         #[arg(default_value = "PetPlaza_Demo.rbxl")]
         out: PathBuf,
     },
