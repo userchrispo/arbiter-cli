@@ -1027,7 +1027,9 @@ fn analyze_script(
         &graph.config.sanitizers,
         &modules,
     );
-    let ast_verified = ast.is_some();
+    // `ast_verified` marks findings computed by the AST engine. The line heuristics
+    // below report with `false` even when the script parses.
+    let ast_verified = false;
     let marker_lines: Vec<usize> = (0..lines.len())
         .filter(|&i| is_handler_line(lines[i]))
         .map(|i| i + 1)
@@ -2621,5 +2623,18 @@ end)
             .expect("heuristic fallback");
         assert!(!f.ast_verified);
         assert_eq!(report.coverage_ledger.vulnerable, 1);
+    }
+
+    #[test]
+    fn only_ast_engine_findings_are_marked_ast_verified() {
+        let src = "local DataStore = game:GetService(\"DataStoreService\"):GetDataStore(\"d\")\n\
+                   Remote.OnServerEvent:Connect(function(player, newName)\n\
+                   \x20   DataStore:SetAsync(player.UserId, newName)\n\
+                   end)\n";
+        let report = scan_project(&graph_of(vec![server_script("a", "SSS/A", src)]));
+        let utf8 = report.findings.iter().find(|f| f.rule_id == "ARB-002").unwrap();
+        let pcall = report.findings.iter().find(|f| f.rule_id == "ARB-015").unwrap();
+        assert!(utf8.ast_verified, "ARB-002 comes from the AST engine");
+        assert!(!pcall.ast_verified, "ARB-015 is a line heuristic");
     }
 }

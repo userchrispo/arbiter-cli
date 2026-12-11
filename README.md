@@ -68,7 +68,7 @@ ARB-001 (economy NaN/type), ARB-002 (UTF-8 to DataStore), ARB-011 (buffer reads)
 - Values looked up on the server with a client key (`Catalog[itemId]`) are not treated as client data.
 - Findings point at a statement inside the handler, and `target_param` names the exact value (`qty`, `data.qty`).
 
-When a script does not parse, a handler's callback cannot be resolved, or a handler is too expensive to analyze, that script falls back to the line heuristics. Those findings have `ast_verified: false`.
+When a script does not parse, a handler's callback cannot be resolved, or a handler is too expensive to analyze, that script falls back to the line heuristics. `ast_verified` is `true` only on findings the AST engine computed; heuristic findings, including every rule other than ARB-001/002/011/012, have `ast_verified: false`.
 
 ## Coverage Ledger
 
