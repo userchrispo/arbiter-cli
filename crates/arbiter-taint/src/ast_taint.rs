@@ -1751,7 +1751,12 @@ impl<'a, 's> Analyzer<'a, 's> {
         }
         let text = var_text(target);
         let last = last_segment(&text).to_string();
-        if is_currency_target(&last) {
+        // `leaderstats.Coins.Value`: the currency is the value object's name.
+        let named = match text.rsplit('.').nth(1) {
+            Some(owner) if last == "Value" => owner.to_string(),
+            _ => last.clone(),
+        };
+        if is_currency_target(&named) {
             self.sink(SinkKind::Economy, value.clone());
         }
         if text.split('.').any(|seg| seg == "Data") {
@@ -2164,6 +2169,18 @@ impl<'a, 's> Analyzer<'a, 's> {
                 return Roots::new();
             }
             "IncrementAsync" => {
+                if let Some(v) = vals.get(1) {
+                    self.sink(SinkKind::Economy, v.clone());
+                }
+                return Roots::new();
+            }
+            // player:SetAttribute("Coins", value)
+            "SetAttribute"
+                if args
+                    .first()
+                    .and_then(|a| string_literal(a))
+                    .is_some_and(|k| is_currency_target(&k)) =>
+            {
                 if let Some(v) = vals.get(1) {
                     self.sink(SinkKind::Economy, v.clone());
                 }
@@ -3208,6 +3225,24 @@ return B
         let r = with_modules(handler, &[("ServerStorage/A", a), ("ServerStorage/B", b)]);
         assert_eq!(r.len(), 1, "{r:?}");
         assert_eq!((r[0].0, r[0].1), (AstRule::Economy, 3));
+    }
+
+    #[test]
+    fn leaderstats_values_and_currency_attributes_are_economy_sinks() {
+        for sink in [
+            "player.leaderstats.Coins.Value -= qty * 10",
+            "player.leaderstats.Gems.Value = player.leaderstats.Gems.Value + qty",
+            "player:SetAttribute(\"Cash\", player:GetAttribute(\"Cash\") + qty)",
+        ] {
+            let src =
+                format!("Remote.OnServerEvent:Connect(function(player, qty)\n    {sink}\nend)\n");
+            let r = rules(&src);
+            assert_eq!(r.len(), 1, "{sink}: {r:?}");
+            assert_eq!((r[0].0, r[0].2.as_str()), (AstRule::Economy, "qty"));
+        }
+        // A non-currency value object is not a sink.
+        let src = "Remote.OnServerEvent:Connect(function(player, qty)\n    player.Settings.Volume.Value = qty\nend)\n";
+        assert!(rules(src).is_empty());
     }
 
     #[test]
