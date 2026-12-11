@@ -923,7 +923,7 @@ fn var_ends_with(v: &Var, name: &str) -> bool {
 
 /// Roblox path of the instance `e` names: `game:GetService("ServerStorage").Modules`,
 /// `RS:WaitForChild("Shop")`, `script.Parent.Config`.
-fn instance_path(
+pub(crate) fn instance_path(
     e: &Expression,
     instances: &HashMap<String, String>,
     script_path: &str,

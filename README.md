@@ -78,6 +78,16 @@ ARB-003, ARB-004, ARB-006 and ARB-015 are decided per handler by `crates/arbiter
 
 When a script does not parse, a handler's callback cannot be resolved, or a handler is too expensive to analyze, that script falls back to the line heuristics (for ARB-006, when a `ProcessReceipt` callback cannot be resolved). `ast_verified` is `true` only on findings the AST engine or `ast_rules` computed; heuristic findings, including every other rule, have `ast_verified: false`. `arbiter patch` labels each patch with both facts, for example `[findings: AST-confirmed, patched Luau parses: yes]`; in `--json` output these are `findings_ast_verified` and `ast_verified`.
 
+### ARB-005 and `InsertService:LoadAsset`
+
+ARB-005 flags obfuscated loaders (`getfenv`/`setfenv`, `loadstring`, byte-escaped `require`), `require(<numeric asset id>)` and `InsertService:LoadAsset`. Games also use `LoadAsset` to load their own models, so for a `LoadAsset` call Arbiter (`crates/arbiter-taint/src/asset_provenance.rs`) traces every value the id can take, through locals, `for k, v in t` loops, function parameters (to every call site in the script, and for a ModuleScript to `Module.fn(...)` calls in every script that names it), `require`d module return values and table fields:
+
+- Every value is a literal in the game's own scripts (a number, or a field of a table of literals that is frozen with `table.freeze` or never written to): the finding is `Info` with `Advisory` confidence. A client-chosen key into such a table (`Ids[color]`) still only picks one of the game's ids, so it counts too. `Info` findings never mark a surface vulnerable, never keep the ledger open, never fail `--fail-on-critical`, are reported to SARIF as `note`, and are never patched.
+- Some value comes from a remote handler's arguments (`OnServerEvent`, `OnServerInvoke`, Knit `Client` methods): `Critical`, with `CLIENT_ASSET_ID` in `remaining_taint`.
+- Anything else (an attribute, a callback nobody visibly calls, a module required by scripts that were not analyzed, an unfrozen table a script writes to): `Critical`, as before.
+
+Scripts under `Workspace` (free models) and scripts that also contain an obfuscated loader always get `Critical`.
+
 ## Coverage Ledger
 
 `arbiter ledger` lists every client-triggerable surface with a status:
@@ -89,7 +99,7 @@ When a script does not parse, a handler's callback cannot be resolved, or a hand
 | `VerifiedSafe` | A handler was found and analyzed, and nothing was reported inside it |
 | `NoHandlerFound` | The remote, prompt, IDL event or packet definition exists, but no server handler for it was found in the scanned sources, so nothing about it was verified |
 
-Findings are attributed to the handler whose lines contain them, not to every surface in the same file. Packet and IDL definitions and place instances take the status of the handler with the same name. `unattributed_findings` counts findings in handler scripts that sit outside every handler (module-level code, for example). `all_resolved` requires zero vulnerable surfaces and zero unattributed findings. `--strict` fails when `all_resolved` is false, and `--require-handlers` fails on any `NoHandlerFound` surface.
+Findings are attributed to the handler whose lines contain them, not to every surface in the same file. Packet and IDL definitions and place instances take the status of the handler with the same name. `unattributed_findings` counts findings in handler scripts that sit outside every handler (module-level code, for example). `all_resolved` requires zero vulnerable surfaces and zero unattributed findings. `Info` findings count toward neither. `--strict` fails when `all_resolved` is false, and `--require-handlers` fails on any `NoHandlerFound` surface.
 
 ## CI usage
 

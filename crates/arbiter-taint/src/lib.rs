@@ -1,5 +1,6 @@
 use arbiter_adapters::{discover_remotes, DiscoveredRemote, SurfaceOrigin};
 use arbiter_dom::{ExecContext, ProjectGraph, ScriptUnit};
+mod asset_provenance;
 mod ast_taint;
 use ast_rules::{Receipt, StructRule};
 use ast_taint::{AstRule, HandlerSpan};
@@ -35,6 +36,11 @@ pub enum Severity {
     Critical,
     High,
     Medium,
+    /// Worth a look but not a vulnerability: for example ARB-005 on an
+    /// `InsertService:LoadAsset` whose ids are all the game's own constants. Info
+    /// findings never mark a surface vulnerable, never fail `--fail-on-critical`, and
+    /// are never auto-patched.
+    Info,
 }
 
 impl Severity {
@@ -43,6 +49,7 @@ impl Severity {
             Severity::Critical => "Critical",
             Severity::High => "High",
             Severity::Medium => "Medium",
+            Severity::Info => "Info",
         }
     }
 
@@ -50,6 +57,7 @@ impl Severity {
         match self {
             Severity::Critical | Severity::High => "error",
             Severity::Medium => "warning",
+            Severity::Info => "note",
         }
     }
 }
@@ -622,7 +630,7 @@ fn build_coverage_ledger(
                     .get(r.script_id.as_str())
                     .into_iter()
                     .flatten()
-                    .filter(|f| covers(span, f.line))
+                    .filter(|f| f.severity != Severity::Info && covers(span, f.line))
                     .map(|f| f.rule_id.clone())
                     .collect();
                 let any_waived = waived_by_script
@@ -691,6 +699,7 @@ fn build_coverage_ledger(
     }
     let unattributed_findings = findings
         .iter()
+        .filter(|f| f.severity != Severity::Info)
         .filter(|f| {
             spans_by_script
                 .get(f.script_id.as_str())
@@ -1016,21 +1025,30 @@ fn caps_param_above(src: &str, p: &str) -> bool {
 /// Rojo and folder projects key scripts by file path, so when no module has that exact
 /// path, a module whose name matches the last segment is used if it is the only one.
 fn module_source(graph: &ProjectGraph, path: &str) -> Option<String> {
-    let modules = || {
-        graph
-            .scripts
-            .iter()
-            .filter(|s| s.exec_context == ExecContext::Module)
-    };
+    module_script(graph, path).map(|m| m.source.clone())
+}
+
+/// The ModuleScript a `require` of `path` resolves to; see [`module_source`].
+fn module_script<'g>(graph: &'g ProjectGraph, path: &str) -> Option<&'g ScriptUnit> {
+    module_script_where(graph, path, |s| s.exec_context == ExecContext::Module)
+}
+
+/// Like [`module_script`] over the scripts `is_module` accepts.
+fn module_script_where<'g>(
+    graph: &'g ProjectGraph,
+    path: &str,
+    is_module: impl Fn(&ScriptUnit) -> bool,
+) -> Option<&'g ScriptUnit> {
+    let modules = || graph.scripts.iter().filter(|s| is_module(s));
     if let Some(m) = modules().find(|s| s.roblox_path == path) {
-        return Some(m.source.clone());
+        return Some(m);
     }
     let wanted = path.rsplit('/').next()?;
     let named: Vec<&ScriptUnit> = modules()
         .filter(|s| module_name(&s.roblox_path) == wanted)
         .collect();
     if let [m] = named.as_slice() {
-        return Some(m.source.clone());
+        return Some(m);
     }
     // Several modules share the name (`src/server/Shop.luau`, `src/shared/Shop.luau`):
     // prefer the one whose folders match the required path's (`ReplicatedStorage/
@@ -1045,7 +1063,60 @@ fn module_source(graph: &ProjectGraph, path: &str) -> Option<String> {
     let best = named.iter().map(|s| score(s)).max()?;
     let mut top = named.iter().filter(|s| score(s) == best);
     let m = top.next()?;
-    (best > 0 && top.next().is_none()).then(|| m.source.clone())
+    (best > 0 && top.next().is_none()).then_some(*m)
+}
+
+/// Project lookups for the ARB-005 asset id tracer.
+struct GraphProject<'g>(&'g ProjectGraph);
+
+fn unit_src(s: &ScriptUnit) -> asset_provenance::UnitSrc {
+    asset_provenance::UnitSrc {
+        id: s.id.clone(),
+        path: s.roblox_path.clone(),
+        source: s.source.clone(),
+    }
+}
+
+impl asset_provenance::Project for GraphProject<'_> {
+    fn module(&self, required_path: &str) -> Option<asset_provenance::UnitSrc> {
+        // Folder projects guess a script's class from its folder, so a ModuleScript in
+        // `src/server/` can be labelled a server script. A file whose name doesn't say
+        // `.server` / `.client` is still a ModuleScript to Rojo, and only those can be
+        // required.
+        let folder_mode = matches!(
+            self.0.source_format.as_str(),
+            "Rojo project" | "Luau directory"
+        );
+        let requirable = |s: &ScriptUnit| {
+            if s.exec_context == ExecContext::Module {
+                return true;
+            }
+            let file = s
+                .roblox_path
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            folder_mode
+                && !file.contains(".server.")
+                && !file.contains(".client.")
+                && (file.ends_with(".luau") || file.ends_with(".lua"))
+        };
+        module_script_where(self.0, required_path, requirable).map(unit_src)
+    }
+
+    fn callers_of(&self, own: &asset_provenance::UnitSrc) -> Vec<asset_provenance::UnitSrc> {
+        let name = module_name(&own.path);
+        if name.is_empty() {
+            return Vec::new();
+        }
+        self.0
+            .scripts
+            .iter()
+            .filter(|s| s.id != own.id && s.source.contains(name))
+            .map(unit_src)
+            .collect()
+    }
 }
 
 /// Folders a ModuleScript sits in, innermost first: `src/shared/Shop.luau` ->
@@ -1145,7 +1216,7 @@ fn analyze_script(
     });
 
     // ARB-005: Backdoors (checked in ALL scripts, especially Workspace free models)
-    check_backdoors(&clean_script, &lines, ast_verified, findings);
+    check_backdoors(&clean_script, graph, &lines, ast_verified, findings);
 
     // ARB-010: Secrets leaked in ReplicatedStorage or Client scripts
     if clean_script
@@ -1644,10 +1715,20 @@ fn check_missing_distance(
 
 fn check_backdoors(
     script: &ScriptUnit,
+    graph: &ProjectGraph,
     lines: &[&str],
     ast_verified: bool,
     findings: &mut Vec<Finding>,
 ) {
+    struct Hit {
+        idx: usize,
+        getfenv: bool,
+        loadstring: bool,
+        byte_escape: bool,
+        insert: bool,
+        numeric_require: bool,
+    }
+    let mut hits = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         if trimmed.starts_with("--") {
@@ -1657,51 +1738,127 @@ fn check_backdoors(
         let code_compact: String = code_only.chars().filter(|c| !c.is_whitespace()).collect();
         let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
         let low = compact.to_ascii_lowercase();
-        let suspicious_getfenv = code_compact.contains("getfenv(")
-            || code_compact.contains("setfenv(")
-            || low.contains("[\"getfenv\"]")
-            || low.contains("['getfenv']");
-        let suspicious_loadstring = code_compact.contains("loadstring(");
-        let suspicious_byte_escape = trimmed.contains("\\114\\101\\113")
-            || low.contains("\\x72\\x65\\x71")
-            || code_compact.contains("string.char(114,101,113");
-        let suspicious_insert = code_compact.contains("InsertService:LoadAsset(")
-            || code_compact.contains(":LoadAsset(");
-        let suspicious_numeric_require = has_numeric_require(&code_only);
-
-        if suspicious_getfenv
-            || suspicious_loadstring
-            || suspicious_byte_escape
-            || suspicious_insert
-            || suspicious_numeric_require
-        {
-            let reason = if suspicious_byte_escape || suspicious_getfenv {
-                "Obfuscated getfenv/byte-escape dynamic loader detected (classic Roblox free-model backdoor)."
-            } else if suspicious_numeric_require {
-                "Dynamic require(<numericAssetId>) loads external third-party code at runtime."
-            } else if suspicious_loadstring {
-                "Dynamic loadstring() execution detected."
-            } else {
-                "Dynamic InsertService:LoadAsset() detected."
-            };
-            findings.push(Finding {
-                rule_id: "ARB-005".into(),
-                title: "Obfuscated backdoor or external asset loader".into(),
-                category: "Supply Chain".into(),
-                severity: Severity::Critical,
-                confidence: Confidence::HighStatic,
-                script_id: script.id.clone(),
-                roblox_path: script.roblox_path.clone(),
-                disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
-                line: idx + 1,
-                target_param: None,
-                code_excerpt: trimmed.to_string(),
-                message: reason.into(),
-                remediation: "Quarantine and remove the script or replace external numeric require() with a vendored ModuleScript.".into(),
-                remaining_taint: vec!["UNTRUSTED_CODE_EXEC".into()],
-                ast_verified,
-            });
+        let hit = Hit {
+            idx,
+            getfenv: code_compact.contains("getfenv(")
+                || code_compact.contains("setfenv(")
+                || low.contains("[\"getfenv\"]")
+                || low.contains("['getfenv']"),
+            loadstring: code_compact.contains("loadstring("),
+            byte_escape: trimmed.contains("\\114\\101\\113")
+                || low.contains("\\x72\\x65\\x71")
+                || code_compact.contains("string.char(114,101,113"),
+            insert: code_compact.contains("InsertService:LoadAsset(")
+                || code_compact.contains(":LoadAsset("),
+            numeric_require: has_numeric_require(&code_only),
+        };
+        if hit.getfenv || hit.loadstring || hit.byte_escape || hit.insert || hit.numeric_require {
+            hits.push(hit);
         }
+    }
+    if hits.is_empty() {
+        return;
+    }
+
+    // Where each `LoadAsset` id comes from. Free models (anything under Workspace) and
+    // scripts that also use an obfuscated loader keep the Critical finding regardless.
+    let other_markers = hits
+        .iter()
+        .any(|h| h.getfenv || h.loadstring || h.byte_escape || h.numeric_require);
+    let id_sources = if hits.iter().any(|h| h.insert) && !script.is_in_workspace && !other_markers {
+        asset_provenance::trace_load_asset_ids(&unit_src(script), &GraphProject(graph))
+    } else {
+        HashMap::new()
+    };
+
+    for h in hits {
+        let only_insert =
+            h.insert && !(h.getfenv || h.loadstring || h.byte_escape || h.numeric_require);
+        let id_source = if only_insert {
+            id_sources.get(&(h.idx + 1))
+        } else {
+            None
+        };
+        let base =
+            |severity, confidence, message: String, remediation: &str, taint: Vec<String>, ast| {
+                Finding {
+                    rule_id: "ARB-005".into(),
+                    title: match id_source {
+                        Some(asset_provenance::IdSource::GameConstant { .. }) => {
+                            "Asset loader with game-owned ids"
+                        }
+                        Some(asset_provenance::IdSource::ClientSupplied) => {
+                            "Client-chosen asset loaded on the server"
+                        }
+                        _ => "Obfuscated backdoor or external asset loader",
+                    }
+                    .into(),
+                    category: "Supply Chain".into(),
+                    severity,
+                    confidence,
+                    script_id: script.id.clone(),
+                    roblox_path: script.roblox_path.clone(),
+                    disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
+                    line: h.idx + 1,
+                    target_param: None,
+                    code_excerpt: lines[h.idx].trim().to_string(),
+                    message,
+                    remediation: remediation.into(),
+                    remaining_taint: taint,
+                    ast_verified: ast,
+                }
+            };
+        let finding = match id_source {
+            Some(asset_provenance::IdSource::GameConstant { from }) => {
+                let mut from: Vec<&str> = from.iter().map(String::as_str).collect();
+                let more = from.len().saturating_sub(3);
+                from.truncate(3);
+                let mut origin = from.join(", ");
+                if more > 0 {
+                    origin.push_str(&format!(" and {more} more"));
+                }
+                base(
+                    Severity::Info,
+                    Confidence::Advisory,
+                    format!(
+                        "InsertService:LoadAsset() only loads asset ids that are constants in this game's own scripts ({origin}). Not a backdoor pattern; listed so you can confirm you own these assets."
+                    ),
+                    "No change needed if these are your own assets. Keep the id table frozen with table.freeze so no other code can swap an id at runtime.",
+                    Vec::new(),
+                    true,
+                )
+            }
+            Some(asset_provenance::IdSource::ClientSupplied) => base(
+                Severity::Critical,
+                Confidence::HighStatic,
+                "InsertService:LoadAsset() is called with an asset id that comes from a remote's arguments, so any client can make the server insert any public model, including the scripts inside it.".into(),
+                "Never take an asset id from the client. Let the client send a name or key and look the id up in a server-side table (`local id = AssetIds.Cars[carName]`), rejecting unknown keys.",
+                vec!["UNTRUSTED_CODE_EXEC".into(), "CLIENT_ASSET_ID".into()],
+                true,
+            ),
+            _ => {
+                let reason = if h.byte_escape || h.getfenv {
+                    "Obfuscated getfenv/byte-escape dynamic loader detected (classic Roblox free-model backdoor)."
+                } else if h.numeric_require {
+                    "Dynamic require(<numericAssetId>) loads external third-party code at runtime."
+                } else if h.loadstring {
+                    "Dynamic loadstring() execution detected."
+                } else if id_source.is_some() {
+                    "Dynamic InsertService:LoadAsset() detected; Arbiter could not trace the asset id to the game's own constants."
+                } else {
+                    "Dynamic InsertService:LoadAsset() detected."
+                };
+                base(
+                    Severity::Critical,
+                    Confidence::HighStatic,
+                    reason.into(),
+                    "Quarantine and remove the script or replace external numeric require() with a vendored ModuleScript.",
+                    vec!["UNTRUSTED_CODE_EXEC".into()],
+                    ast_verified,
+                )
+            }
+        };
+        findings.push(finding);
     }
 }
 
@@ -2280,6 +2437,7 @@ fn security_severity(sev: Severity) -> &'static str {
         Severity::Critical => "9.5",
         Severity::High => "8.0",
         Severity::Medium => "5.0",
+        Severity::Info => "1.0",
     }
 }
 
@@ -3028,5 +3186,212 @@ end)
             .find(|f| f.rule_id == "ARB-015")
             .unwrap();
         assert!(!f.ast_verified);
+    }
+
+    fn module(id: &str, path: &str, source: &str) -> ScriptUnit {
+        let mut m = server_script(id, path, source);
+        m.exec_context = ExecContext::Module;
+        m
+    }
+
+    fn arb005(report: &ScanReport) -> Vec<&Finding> {
+        report
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "ARB-005")
+            .collect()
+    }
+
+    /// Tow That Car's car loader: ids from a frozen table in a shared module, passed
+    /// through a module function and a loop into a local helper.
+    #[test]
+    fn arb005_load_asset_with_frozen_game_ids_is_info() {
+        let ids = module(
+            "ids",
+            "ReplicatedStorage/Shared/AssetIds",
+            "local AssetIds = {\n  Cars = table.freeze({ Wrecker = 70835900557271, Van = 125310027915121 }),\n}\nreturn table.freeze(AssetIds)\n",
+        );
+        let pack = module(
+            "pack",
+            "ServerScriptService/Server/CarPack",
+            r#"local InsertService = game:GetService("InsertService")
+local CarPack = {}
+local function build(vehicleId, assetId)
+	local ok, loaded = pcall(function()
+		return InsertService:LoadAsset(assetId)
+	end)
+	return loaded
+end
+function CarPack.preload(assetIds)
+	for vehicleId, assetId in assetIds do
+		task.spawn(function()
+			build(vehicleId, assetId)
+		end)
+	end
+end
+return CarPack
+"#,
+        );
+        let main = server_script(
+            "main",
+            "ServerScriptService/Server",
+            r#"local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local AssetIds = require(Shared:WaitForChild("AssetIds"))
+local CarPack = require(script:WaitForChild("CarPack"))
+CarPack.preload(AssetIds.Cars)
+"#,
+        );
+        let report = scan_project(&graph_of(vec![ids, pack, main]));
+        let found = arb005(&report);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let f = found[0];
+        assert_eq!((f.severity, f.line), (Severity::Info, 5));
+        assert!(
+            f.message.contains("ReplicatedStorage/Shared/AssetIds"),
+            "{}",
+            f.message
+        );
+        assert!(report.coverage_ledger.all_resolved);
+    }
+
+    #[test]
+    fn arb005_load_asset_with_client_id_stays_critical() {
+        let src = r#"local InsertService = game:GetService("InsertService")
+Remote.OnServerEvent:Connect(function(player, id)
+	InsertService:LoadAsset(tonumber(id))
+end)
+local function spawnFor(player, assetId)
+	return InsertService:LoadAsset(assetId)
+end
+Other.OnServerEvent:Connect(spawnFor)
+"#;
+        let report = scan_project(&graph_of(vec![server_script(
+            "s",
+            "ServerScriptService/Load",
+            src,
+        )]));
+        let found = arb005(&report);
+        assert_eq!(found.len(), 2, "{found:?}");
+        for f in found {
+            assert_eq!(f.severity, Severity::Critical);
+            assert!(
+                f.remaining_taint.contains(&"CLIENT_ASSET_ID".to_string()),
+                "{f:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn arb005_client_reaching_a_module_loader_stays_critical() {
+        let pack = module(
+            "pack",
+            "ServerStorage/Pack",
+            "local IS = game:GetService(\"InsertService\")\nlocal Pack = {}\nfunction Pack.load(id)\n  return IS:LoadAsset(id)\nend\nreturn Pack\n",
+        );
+        let ok_caller = server_script(
+            "a",
+            "ServerScriptService/A",
+            "local Pack = require(game:GetService(\"ServerStorage\").Pack)\nPack.load(123456789)\n",
+        );
+        let bad_caller = server_script(
+            "b",
+            "ServerScriptService/B",
+            "local Pack = require(game:GetService(\"ServerStorage\").Pack)\nR.OnServerEvent:Connect(function(p, id) Pack.load(id) end)\n",
+        );
+        let report = scan_project(&graph_of(vec![pack.clone(), ok_caller.clone()]));
+        assert_eq!(arb005(&report)[0].severity, Severity::Info);
+        let report = scan_project(&graph_of(vec![pack, ok_caller, bad_caller]));
+        assert_eq!(arb005(&report)[0].severity, Severity::Critical);
+    }
+
+    #[test]
+    fn arb005_constant_table_indexed_by_client_key_is_info() {
+        let src = r#"local IS = game:GetService("InsertService")
+local Ids = table.freeze({ Red = 111111, Blue = 222222 })
+R.OnServerEvent:Connect(function(player, color)
+	local id = Ids[color]
+	if id then IS:LoadAsset(id) end
+end)
+"#;
+        let report = scan_project(&graph_of(vec![server_script(
+            "s",
+            "ServerScriptService/S",
+            src,
+        )]));
+        assert_eq!(arb005(&report)[0].severity, Severity::Info);
+    }
+
+    #[test]
+    fn arb005_untraced_and_untrusted_shapes_stay_critical() {
+        let cases = [
+            // An attribute anyone with write access can set.
+            "local IS = game:GetService(\"InsertService\")\nIS:LoadAsset(workspace:GetAttribute(\"Car\"))\n",
+            // An unfrozen table a remote writes into.
+            "local IS = game:GetService(\"InsertService\")\nlocal Ids = { A = 1 }\nR.OnServerEvent:Connect(function(p, k, v) Ids[k] = v end)\nIS:LoadAsset(Ids.A)\n",
+            // A loader used as a callback: its callers can't be seen.
+            "local IS = game:GetService(\"InsertService\")\nlocal function load(id) IS:LoadAsset(id) end\nSignal.Event:Connect(load)\n",
+            // A loader nobody calls.
+            "local IS = game:GetService(\"InsertService\")\nlocal function load(id) IS:LoadAsset(id) end\n",
+        ];
+        for src in cases {
+            let report = scan_project(&graph_of(vec![server_script(
+                "s",
+                "ServerScriptService/S",
+                src,
+            )]));
+            let found = arb005(&report);
+            assert_eq!(found.len(), 1, "{src}");
+            assert_eq!(found[0].severity, Severity::Critical, "{src}");
+        }
+    }
+
+    #[test]
+    fn arb005_literal_ids_are_info_except_in_free_models_and_backdoors() {
+        let src = "local IS = game:GetService(\"InsertService\")\nIS:LoadAsset(1234567)\n";
+        let report = scan_project(&graph_of(vec![server_script(
+            "s",
+            "ServerScriptService/S",
+            src,
+        )]));
+        assert_eq!(arb005(&report)[0].severity, Severity::Info);
+
+        let mut free_model = server_script("w", "Workspace/Tree/Weld", src);
+        free_model.is_in_workspace = true;
+        free_model.top_service = "Workspace".into();
+        let report = scan_project(&graph_of(vec![free_model]));
+        assert_eq!(arb005(&report)[0].severity, Severity::Critical);
+
+        let backdoor = format!("{src}local _ = getfenv()\n");
+        let report = scan_project(&graph_of(vec![server_script(
+            "s",
+            "ServerScriptService/S",
+            &backdoor,
+        )]));
+        let found = arb005(&report);
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|f| f.severity == Severity::Critical));
+    }
+
+    #[test]
+    fn info_findings_do_not_open_the_ledger_or_count_as_vulnerable() {
+        let src = r#"local IS = game:GetService("InsertService")
+local IDS = { Car = 123456 }
+Remote.OnServerEvent:Connect(function(player)
+	IS:LoadAsset(IDS.Car)
+end)
+IS:LoadAsset(IDS.Car)
+"#;
+        let report = scan_project(&graph_of(vec![server_script(
+            "s",
+            "ServerScriptService/S",
+            src,
+        )]));
+        assert!(arb005(&report).iter().all(|f| f.severity == Severity::Info));
+        assert_eq!(report.coverage_ledger.vulnerable, 0);
+        assert_eq!(report.coverage_ledger.unattributed_findings, 0);
+        assert!(report.coverage_ledger.all_resolved);
+        let sarif = to_sarif_json(&report);
+        assert!(sarif.to_string().contains("\"level\":\"note\""));
     }
 }
