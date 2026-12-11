@@ -375,9 +375,29 @@ pub fn derive_game_model(graph: Option<&ProjectGraph>, remotes: &[DiscoveredRemo
     let contracts = an.collect_contracts();
     let client_calls = an.collect_client_calls();
 
+    // Adapters that follow dispatch tables also list each action as its own surface
+    // ("Intent:BuyHook") and a contracts entry as a Definition of the same remote.
+    // Those are rows of one real remote, so they are folded into it, not fired at.
+    let handler_names: std::collections::BTreeSet<&str> = remotes
+        .iter()
+        .filter(|r| r.origin == arbiter_adapters::SurfaceOrigin::Handler)
+        .map(|r| r.name.as_str())
+        .collect();
+    let mut action_rows: Vec<(&str, &str, &DiscoveredRemote)> = Vec::new();
     let mut model = GameModel::default();
     let mut seen = std::collections::BTreeSet::new();
     for r in remotes {
+        if let Some((base, action)) = r.name.split_once(':') {
+            if handler_names.contains(base) && !action.is_empty() {
+                action_rows.push((base, action, r));
+                continue;
+            }
+        }
+        if r.origin != arbiter_adapters::SurfaceOrigin::Handler
+            && handler_names.contains(r.name.as_str())
+        {
+            continue;
+        }
         if !seen.insert((
             r.name.clone(),
             format!("{:?}", r.adapter),
@@ -388,6 +408,22 @@ pub fn derive_game_model(graph: Option<&ProjectGraph>, remotes: &[DiscoveredRemo
         model
             .remotes
             .push(an.build_target(graph, r, &contracts, &client_calls));
+    }
+    for (base, action, row) in action_rows {
+        let Some(t) = model.remotes.iter_mut().find(|t| t.surface_name == base) else {
+            continue;
+        };
+        let d = t.dispatch.get_or_insert_with(Dispatch::default);
+        if d.actions.iter().any(|a| a.name == action) || !is_safe_literal(action) {
+            continue;
+        }
+        let accepted = d.allow_list.is_none();
+        d.actions.push(ActionTarget {
+            name: action.to_string(),
+            accepted,
+            handler: Some(format!("{}:{}", row.source_path, row.line)),
+            payload: ValueShape::default(),
+        });
     }
     // Two handlers for the same instance (rare) stay separate targets; identical
     // instance + dispatch duplicates collapse.
@@ -1864,7 +1900,16 @@ end)"#;
             .iter()
             .find(|t| t.instance_name == "Action")
             .expect("router remote resolved by its lookup literal");
-        assert_eq!(t.name_source, NameSource::LookupLiteral);
+        // Found from the lookup literal, or from the contracts table once the adapter
+        // already names the surface by its instance (claude/action-dispatch does).
+        assert!(
+            matches!(
+                t.name_source,
+                NameSource::LookupLiteral | NameSource::ContractTable
+            ),
+            "{:?}",
+            t.name_source
+        );
         assert_eq!(t.container.as_deref(), Some("GameNet"));
         assert_eq!(t.class_name.as_deref(), Some("RemoteEvent"));
         let d = t.dispatch.as_ref().expect("dispatcher detected");
@@ -2010,5 +2055,48 @@ end)"#;
             .find(|f| f.name == "slot")
             .unwrap();
         assert_eq!(slot.shape.kind, ValueKind::Number);
+    }
+
+    #[test]
+    fn per_action_surfaces_fold_into_their_remote() {
+        let g = dispatcher_game();
+        let mut surfaces = arbiter_adapters::discover_remotes(&g);
+        let base = surfaces
+            .iter()
+            .find(|r| r.origin == SurfaceOrigin::Handler)
+            .expect("router surface")
+            .clone();
+        let row = |name: &str, origin: SurfaceOrigin| DiscoveredRemote {
+            name: name.into(),
+            origin,
+            params: Vec::new(),
+            ..base.clone()
+        };
+        // What an adapter that follows dispatch tables lists beside the handler.
+        surfaces.push(row(&base.name, SurfaceOrigin::Definition));
+        surfaces.push(row(&format!("{}:Buy", base.name), SurfaceOrigin::Handler));
+        surfaces.push(row(
+            &format!("{}:Refund", base.name),
+            SurfaceOrigin::Handler,
+        ));
+        let m = derive_game_model(Some(&g), &surfaces);
+        assert_eq!(
+            m.remotes.len(),
+            1,
+            "{:?}",
+            m.remotes
+                .iter()
+                .map(|t| &t.surface_name)
+                .collect::<Vec<_>>()
+        );
+        let d = m.remotes[0].dispatch.as_ref().unwrap();
+        assert_eq!(d.actions.iter().filter(|a| a.name == "Buy").count(), 1);
+        let refund = d
+            .actions
+            .iter()
+            .find(|a| a.name == "Refund")
+            .expect("new action kept");
+        assert!(!refund.accepted, "not in the allow-list");
+        assert_eq!(m.accepted_action_count(), 3);
     }
 }
