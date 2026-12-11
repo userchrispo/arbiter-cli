@@ -48,6 +48,8 @@ pub(crate) enum StructRule {
     Distance,
     /// ARB-015
     DataStorePcall,
+    /// ARB-019
+    ClientOutcome,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +59,8 @@ pub(crate) struct StructFinding {
     pub line: usize,
     /// The DataStore method for ARB-015 (`SetAsync`).
     pub method: Option<String>,
+    /// The client value for ARB-019 (`cursor01`, `payload.hits`).
+    pub target: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +123,16 @@ fn analyze_ast(ast: &Ast, src: &str, script_path: &str) -> StructAnalysis {
             findings.extend(distance(&w.events, anchor_text, anchor));
         }
         findings.extend(datastore_writes(&w.events, &facts));
+        match crate::ast_outcome::client_outcome(&view, h) {
+            Ok(Some((line, target))) => findings.push(StructFinding {
+                rule: StructRule::ClientOutcome,
+                line,
+                method: None,
+                target: Some(target),
+            }),
+            Ok(None) => {}
+            Err(()) => handlers_complete = false,
+        }
     }
     findings.sort_by_key(|f| (f.line, f.rule));
     findings.dedup();
@@ -235,6 +249,7 @@ fn race(events: &[Event], anchor_text: &str) -> Option<StructFinding> {
                         rule: StructRule::Race,
                         line: e.line,
                         method: None,
+                        target: None,
                     });
                 }
             }
@@ -246,11 +261,8 @@ fn race(events: &[Event], anchor_text: &str) -> Option<StructFinding> {
 
 const PICKUP_ACTIONS: [&str; 4] = ["chest", "pickup", "collect", "harvest"];
 
-fn distance(events: &[Event], anchor_text: &str, anchor: usize) -> Option<StructFinding> {
-    if !action_text(events, anchor_text).any(|t| mentions_any(t, &PICKUP_ACTIONS)) {
-        return None;
-    }
-    let checks = events.iter().any(|e| match &e.kind {
+fn has_distance_check(events: &[Event]) -> bool {
+    events.iter().any(|e| match &e.kind {
         Kind::Index(k) => k == "Magnitude",
         Kind::Call { name, .. } => {
             let last = last_segment(name);
@@ -263,11 +275,24 @@ fn distance(events: &[Event], anchor_text: &str, anchor: usize) -> Option<Struct
                 })
         }
         _ => false,
-    });
-    (!checks).then_some(StructFinding {
-        rule: StructRule::Distance,
+    })
+}
+
+/// ARB-004: a pickup handler with no distance check.
+fn distance(events: &[Event], anchor_text: &str, anchor: usize) -> Option<StructFinding> {
+    if has_distance_check(events) {
+        return None;
+    }
+    let rule = if action_text(events, anchor_text).any(|t| mentions_any(t, &PICKUP_ACTIONS)) {
+        StructRule::Distance
+    } else {
+        return None;
+    };
+    Some(StructFinding {
+        rule,
         line: anchor,
         method: None,
+        target: None,
     })
 }
 
@@ -287,6 +312,7 @@ fn datastore_writes(events: &[Event], facts: &ScriptFacts) -> Vec<StructFinding>
                     rule: StructRule::DataStorePcall,
                     line: e.line,
                     method: Some(name.clone()),
+                    target: None,
                 })
             }
             _ => None,

@@ -407,7 +407,7 @@ const CURRENCY_WORDS: [&str; 14] = [
     "credit", "point", "token", "robux",
 ];
 
-fn is_currency_target(name: &str) -> bool {
+pub(crate) fn is_currency_target(name: &str) -> bool {
     words(name)
         .iter()
         .any(|w| CURRENCY_WORDS.iter().any(|c| w.starts_with(c)))
@@ -415,7 +415,7 @@ fn is_currency_target(name: &str) -> bool {
 
 /// Calls that move currency or items: `Inventory.Grant`, `giveItem`, `AddCoins`,
 /// `IncrementAsync`.
-fn is_economy_call(name: &str) -> bool {
+pub(crate) fn is_economy_call(name: &str) -> bool {
     const VERBS: [&str; 16] = [
         "grant",
         "give",
@@ -2820,6 +2820,8 @@ pub(crate) struct HandlerView<'a> {
     /// Prompts and click/drag detectors: Roblox enforces the activation distance and
     /// passes no client arguments.
     pub engine_bounded: bool,
+    /// Parameters that carry client data (all but the player).
+    pub client_params: Vec<String>,
 }
 
 /// Handler registrations and same-script functions of one parsed script, indexed
@@ -2839,10 +2841,33 @@ pub(crate) fn index_view<'a>(ast: &'a Ast, script_path: &str) -> IndexView<'a> {
         handlers: index
             .sites
             .iter()
-            .map(|s| HandlerView {
-                anchor_line: s.anchor_line,
-                body: s.body,
-                engine_bounded: s.layout == ParamLayout::NoClientParams,
+            .map(|s| {
+                let params: Vec<String> = s
+                    .body
+                    .map(|b| {
+                        b.parameters()
+                            .iter()
+                            .filter_map(|p| match p {
+                                Parameter::Name(n) => Some(ident(n)),
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let client_params = match s.layout {
+                    ParamLayout::PlayerFirst => params.into_iter().skip(1).collect(),
+                    ParamLayout::PlayerLast => {
+                        let n = params.len().saturating_sub(1);
+                        params.into_iter().take(n).collect()
+                    }
+                    ParamLayout::NoClientParams => Vec::new(),
+                };
+                HandlerView {
+                    anchor_line: s.anchor_line,
+                    body: s.body,
+                    engine_bounded: s.layout == ParamLayout::NoClientParams,
+                    client_params,
+                }
             })
             .collect(),
         functions: index.functions,
