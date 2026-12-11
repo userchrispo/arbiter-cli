@@ -1551,10 +1551,29 @@ fn mask_to_labels(mask: TaintMask) -> Vec<String> {
     out
 }
 
-fn has_custom_sanitizer(src: &str, custom_sanitizers: &[String]) -> bool {
+/// Whether a sanitizer from `arbiter.toml` is called on `param` (on any client value
+/// when the parameter is unknown). A sanitizer called on some other value, or only
+/// named somewhere in the script, does not protect this one. Checks from the `t`
+/// and `Guard` libraries never count as full sanitizers here: none of them proves a
+/// number finite and non-negative, or a string short and valid UTF-8 (the AST
+/// engine credits exactly what each one checks).
+fn has_custom_sanitizer(src: &str, custom_sanitizers: &[String], param: Option<&str>) -> bool {
+    let compact: String = src.chars().filter(|c| !c.is_whitespace()).collect();
     custom_sanitizers
         .iter()
-        .any(|s| !s.is_empty() && src.contains(&format!("{}(", s)))
+        .filter(|s| !s.is_empty() && !is_library_check(s))
+        .any(|s| match param {
+            Some(p) => {
+                compact.contains(&format!("{s}({p})")) || compact.contains(&format!("{s}({p},"))
+            }
+            None => compact.contains(&format!("{s}(")),
+        })
+}
+
+fn is_library_check(name: &str) -> bool {
+    let mut it = name.rsplit('.');
+    it.next();
+    matches!(it.next(), Some("t" | "Guard"))
 }
 
 fn check_economy_nan(
@@ -1565,7 +1584,7 @@ fn check_economy_nan(
     findings: &mut Vec<Finding>,
 ) {
     let src = &script.source;
-    if !has_remote_entry(src) || has_custom_sanitizer(src, custom_sanitizers) {
+    if !has_remote_entry(src) {
         return;
     }
 
@@ -1617,6 +1636,9 @@ fn check_economy_nan(
         })
         .or_else(|| cparams.last())
         .cloned();
+    if has_custom_sanitizer(src, custom_sanitizers, target_param.as_deref()) {
+        return;
+    }
 
     let mut mask = TaintMask::UNTRUSTED_TYPE
         | TaintMask::MAY_BE_NAN
@@ -1695,7 +1717,7 @@ fn check_utf8_datastore(
     findings: &mut Vec<Finding>,
 ) {
     let src = &script.source;
-    if !has_remote_entry(src) || has_custom_sanitizer(src, custom_sanitizers) {
+    if !has_remote_entry(src) {
         return;
     }
     let has_ds_write = lines.iter().position(|l| {
@@ -1738,6 +1760,9 @@ fn check_utf8_datastore(
 
     // Require an actual client parameter on the persistence line: string-ish *file*
     // contents alone (e.g. any `player.Name`) say nothing about taint reaching the sink.
+    if has_custom_sanitizer(src, custom_sanitizers, target_param.as_deref()) {
+        return;
+    }
     let client_param_on_sink = cparams.iter().any(|p| contains_ident(lines[idx], p));
     let declares_string = src.contains("\"string\"") || src.contains(": string");
     let handles_string = target_param.is_some() || (client_param_on_sink && declares_string);
@@ -2670,6 +2695,27 @@ pub fn to_sarif_json(report: &ScanReport) -> serde_json::Value {
 mod tests {
     use super::*;
     use arbiter_dom::write_demo_vulnerable_rbxl;
+
+    #[test]
+    fn a_sanitizer_only_protects_the_value_it_is_called_on() {
+        let src = "local a = Validate(other)\nprofile.Data.Coins -= qty\n";
+        let names = vec!["Validate".to_string()];
+        assert!(!has_custom_sanitizer(src, &names, Some("qty")));
+        assert!(has_custom_sanitizer(
+            "local q = Validate( qty )\n",
+            &names,
+            Some("qty")
+        ));
+        assert!(has_custom_sanitizer(
+            "Validate(qty, 5)",
+            &names,
+            Some("qty")
+        ));
+        // Library checks prove less than a full sanitizer, so they never skip.
+        let lib = vec!["t.number".to_string(), "Guard.String".to_string()];
+        assert!(!has_custom_sanitizer("t.number(qty)", &lib, Some("qty")));
+        assert!(!has_custom_sanitizer("Guard.String(name)", &lib, None));
+    }
 
     #[test]
     fn detects_all_three_demo_rbxl_exploits() {

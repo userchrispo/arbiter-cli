@@ -16,6 +16,10 @@
 //!   local function `isValid` establishes about its parameter.
 //! - **Sanitizers.** Functions listed under `sanitizers` in `arbiter.toml` fully
 //!   sanitize the values they are called with (and the values they return).
+//! - **Validation libraries.** `t.*` and `Guard.*` checks prove exactly what their
+//!   source checks (`t.number` rejects NaN but not ±inf, `t.string` checks neither
+//!   length nor UTF-8), even when listed as sanitizers; a `t` check counts only when
+//!   its result guards the branch, a `Guard` check (which errors) from its call on.
 //!
 //! Rules computed here: ARB-001 (economy NaN/type), ARB-002 (UTF-8 to DataStore),
 //! ARB-011 (unchecked buffer reads) and ARB-012 (non-finite transforms). The caller
@@ -1827,6 +1831,113 @@ fn split_call<'a>(
     Some((callee_text(prefix, rest)?, args_of(a)))
 }
 
+/// A check from a widely used validation library: what it proves about its argument
+/// when it passes, and whether it errors (Guard) instead of returning a boolean (t).
+#[derive(Clone, Copy)]
+struct LibraryCheck {
+    bits: G,
+    errors: bool,
+}
+
+/// Recognises `t.number(x)`, `Guard.Integer(x)` and the curried forms
+/// `t.numberConstrained(0, 100)(x)` / `Guard.NumberMinMax(0, 100)(x)`, and returns
+/// what the check proves about `x` with the checked arguments. The bits come from
+/// the libraries' source (osyrisrblx/t `lib/init.lua`, red-blox Util `Guard.luau`):
+/// `t.number` and `Guard.Number` reject NaN but pass ±inf, the integer checks reject
+/// NaN, inf and fractions, and the string checks prove the type but neither the
+/// length nor valid UTF-8.
+fn library_check<'a>(
+    prefix: &'a Prefix,
+    suffixes: &[&'a Suffix],
+) -> Option<(LibraryCheck, Vec<&'a Expression>)> {
+    let (last, rest) = suffixes.split_last()?;
+    let Suffix::Call(Call::AnonymousCall(a)) = last else {
+        return None;
+    };
+    // Direct form: `t.number(x)`.
+    if let Some(text) = callee_text(prefix, rest) {
+        let check = direct_library_check(&text)?;
+        return Some((check, args_of(a)));
+    }
+    // Curried form: `t.numberMin(0)(x)`.
+    let (inner, base) = rest.split_last()?;
+    let Suffix::Call(Call::AnonymousCall(b)) = inner else {
+        return None;
+    };
+    let text = callee_text(prefix, base)?;
+    let check = curried_library_check(&text, &args_of(b))?;
+    Some((check, args_of(a)))
+}
+
+/// `lib.name` with the library named `t` or `Guard` (however it was required), or
+/// `TS.t` style paths ending in those two segments.
+fn library_name(text: &str) -> Option<(&str, &str)> {
+    let mut it = text.rsplit('.');
+    let name = it.next()?;
+    let lib = it.next()?;
+    match lib {
+        "t" | "Guard" => Some((lib, name)),
+        _ => None,
+    }
+}
+
+fn direct_library_check(text: &str) -> Option<LibraryCheck> {
+    let (lib, name) = library_name(text)?;
+    let num = G::TYPE_NUM | G::NAN;
+    let bits = match (lib, name) {
+        ("t", "number") | ("Guard", "Number") => num,
+        ("t", "integer") | ("Guard", "Integer") => num | G::INF | G::INT,
+        // `> 0`: +inf passes.
+        ("t", "numberPositive") => num | G::LOWER,
+        ("t", "numberNegative") => num | G::UPPER,
+        ("t", "string") | ("Guard", "String") => G::TYPE_STR,
+        _ => return None,
+    };
+    Some(LibraryCheck {
+        bits,
+        errors: lib == "Guard",
+    })
+}
+
+fn curried_library_check(text: &str, bounds: &[&Expression]) -> Option<LibraryCheck> {
+    let (lib, name) = library_name(text)?;
+    let num = G::TYPE_NUM | G::NAN;
+    let non_negative = |e: Option<&&Expression>| {
+        e.and_then(|e| number_literal(e))
+            .is_some_and(|n| n >= 0.0 && n.is_finite())
+    };
+    let finite = |e: Option<&&Expression>| {
+        e.and_then(|e| number_literal(e))
+            .is_some_and(|n| n.is_finite())
+    };
+    let mut bits = num;
+    match (lib, name) {
+        ("t", "numberMin" | "numberMinExclusive") | ("Guard", "NumberMin") => {
+            if non_negative(bounds.first()) {
+                bits |= G::LOWER;
+            }
+        }
+        ("t", "numberMax" | "numberMaxExclusive") | ("Guard", "NumberMax") => {
+            if finite(bounds.first()) {
+                bits |= G::UPPER;
+            }
+        }
+        ("t", "numberConstrained" | "numberConstrainedExclusive") | ("Guard", "NumberMinMax") => {
+            if finite(bounds.first()) && finite(bounds.get(1)) {
+                bits |= G::INF | G::UPPER;
+                if non_negative(bounds.first()) {
+                    bits |= G::LOWER;
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(LibraryCheck {
+        bits,
+        errors: lib == "Guard",
+    })
+}
+
 /// Recognises `typeof(e)`/`type(e)`, `math.floor(e)`, `#e`, `utf8.len(e)`, ... and
 /// returns (function, argument).
 fn unary_call(e: &Expression) -> Option<(String, &Expression)> {
@@ -2557,8 +2668,13 @@ impl<'a, 's> Analyzer<'a, 's> {
                     };
                 }
                 Suffix::Call(Call::AnonymousCall(a)) => {
-                    let text = callee_text(prefix, &suffixes[..i]);
-                    cur = self.call(text.as_deref(), &args_of(a), st);
+                    cur = match library_check(prefix, &suffixes[..=i]) {
+                        Some((check, args)) => self.library_call(check, &args, st),
+                        None => {
+                            let text = callee_text(prefix, &suffixes[..i]);
+                            self.call(text.as_deref(), &args_of(a), st)
+                        }
+                    };
                     path = None;
                 }
                 Suffix::Call(Call::MethodCall(m)) => {
@@ -2586,6 +2702,31 @@ impl<'a, 's> Analyzer<'a, 's> {
         self.sanitizers
             .iter()
             .any(|s| !s.is_empty() && (s == text || s == last_segment(text)))
+    }
+
+    /// `Guard.Number(x)` returns `x` or errors, so the handler only goes on with a
+    /// checked value: the facts hold for `x` from here on and for the result. A `t`
+    /// check returns a boolean, which proves nothing unless it guards a branch
+    /// (`facts`), even when `arbiter.toml` lists it as a sanitizer.
+    fn library_call(
+        &mut self,
+        check: LibraryCheck,
+        args: &[&'a Expression],
+        st: &mut State,
+    ) -> Roots {
+        let vals = self.eval_args(args, st);
+        if !check.errors {
+            return Roots::new();
+        }
+        if let Some(s) = args.first().and_then(|a| subject(a)) {
+            st.apply(&Fact {
+                path: s.path.clone(),
+                comp: s.comp,
+                bits: check.bits,
+            });
+            st.propagate(&[s.path.as_str()]);
+        }
+        with_guards(vals.into_iter().next().unwrap_or_default(), check.bits)
     }
 
     fn call(&mut self, text: Option<&str>, args: &[&'a Expression], st: &mut State) -> Roots {
@@ -2969,6 +3110,21 @@ impl<'a, 's> Analyzer<'a, 's> {
             },
             Expression::FunctionCall(call) => {
                 let suffixes: Vec<&Suffix> = call.suffixes().collect();
+                // A validation library's check proves only what its source checks,
+                // and only when its result guards the branch (this function is only
+                // reached for conditions).
+                if let Some((check, args)) = library_check(call.prefix(), &suffixes) {
+                    if positive {
+                        if let Some(s) = args.first().and_then(|a| subject(a)) {
+                            out.push(Fact {
+                                path: s.path,
+                                comp: s.comp,
+                                bits: check.bits,
+                            });
+                        }
+                    }
+                    return;
+                }
                 let Some((text, args)) = split_call(call.prefix(), &suffixes) else {
                     return;
                 };
@@ -3504,6 +3660,113 @@ end)
 "#;
         let a = analyze(src, &["Sanitize.amount".to_string()]).unwrap();
         assert!(a.findings.is_empty(), "{:?}", a.findings);
+    }
+
+    /// What each `t` / `Guard` check proves, from the libraries' source.
+    fn economy_labels(src: &str, sanitizers: &[&str]) -> Option<Vec<String>> {
+        let sanitizers: Vec<String> = sanitizers.iter().map(|s| s.to_string()).collect();
+        let a = analyze(src, &sanitizers).unwrap();
+        let mut found = a
+            .findings
+            .into_iter()
+            .filter(|f| f.rule == AstRule::Economy);
+        let first = found.next().map(|f| f.remaining_taint);
+        assert!(found.next().is_none());
+        first
+    }
+
+    #[test]
+    fn library_number_checks_prove_only_what_they_check() {
+        // t.number rejects NaN but passes math.huge.
+        let t_number = r#"
+R.OnServerEvent:Connect(function(player, qty)
+    if not t.number(qty) or qty < 1 then return end
+    profile.Data.Coins -= qty
+end)
+"#;
+        assert_eq!(
+            economy_labels(t_number, &[]),
+            Some(vec![
+                "MAY_BE_INF".to_string(),
+                "MAY_BE_FRACTIONAL".to_string()
+            ])
+        );
+        // Listing it as a sanitizer in arbiter.toml no longer clears everything.
+        assert!(economy_labels(t_number, &["t.number"]).is_some());
+
+        // t.integer rejects NaN, inf and fractions; the bounds do the rest.
+        let t_integer = r#"
+R.OnServerEvent:Connect(function(player, qty)
+    if not t.integer(qty) or qty < 1 or qty > 99 then return end
+    profile.Data.Coins -= qty
+end)
+"#;
+        assert_eq!(economy_labels(t_integer, &[]), None);
+
+        // Curried range check with finite literal bounds.
+        let constrained = r#"
+R.OnServerEvent:Connect(function(player, qty)
+    assert(t.numberConstrained(1, 99)(qty))
+    profile.Data.Coins -= qty
+end)
+"#;
+        assert_eq!(economy_labels(constrained, &[]), None);
+
+        // A t check whose result is thrown away proves nothing.
+        let discarded = r#"
+R.OnServerEvent:Connect(function(player, qty)
+    t.integer(qty)
+    if qty < 1 or qty > 99 then return end
+    profile.Data.Coins -= qty
+end)
+"#;
+        let labels = economy_labels(discarded, &[]).unwrap();
+        assert!(labels.contains(&"MAY_BE_NAN".to_string()), "{labels:?}");
+    }
+
+    #[test]
+    fn guard_checks_return_the_value_or_error() {
+        // Guard.Number passes math.huge, so the result is still unbounded above.
+        let number = r#"
+R.OnServerEvent:Connect(function(player, qty)
+    local n = Guard.Number(qty)
+    if n < 1 then return end
+    profile.Data.Coins -= n
+end)
+"#;
+        assert_eq!(
+            economy_labels(number, &[]),
+            Some(vec![
+                "MAY_BE_INF".to_string(),
+                "MAY_BE_FRACTIONAL".to_string()
+            ])
+        );
+        // Guard.Integer errors on NaN and inf; called as a statement it still
+        // stops the handler, so `qty` is checked from there on.
+        let integer = r#"
+R.OnServerEvent:Connect(function(player, qty)
+    Guard.Integer(qty)
+    if qty < 1 or qty > 99 then return end
+    profile.Data.Coins -= qty
+end)
+"#;
+        assert_eq!(economy_labels(integer, &[]), None);
+    }
+
+    #[test]
+    fn library_string_checks_do_not_bound_length_or_utf8() {
+        let src = r#"
+R.OnServerEvent:Connect(function(player, newName)
+    if not t.string(newName) then return end
+    DataStore:SetAsync(player.UserId, newName)
+end)
+"#;
+        let a = analyze(src, &["t.string".to_string()]).unwrap();
+        assert!(
+            a.findings.iter().any(|f| f.rule == AstRule::Utf8DataStore),
+            "{:?}",
+            a.findings
+        );
     }
 
     #[test]

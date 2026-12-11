@@ -93,7 +93,9 @@ ARB-001 (economy NaN/type), ARB-002 (UTF-8 to DataStore), ARB-011 (buffer reads)
 
 - Guards are scoped to the handler. A check in one handler does not cover another.
 - Branch polarity and IEEE comparisons are respected. `if qty <= 0 then return end` bounds `qty` below but lets NaN through (`NaN <= 0` is false). `if qty > 0 then ... end` does not let NaN through.
+- An economy sink needs a value that is a number, not NaN, non-negative, and finite or capped above. A type check plus a NaN check is not enough: `-1e6` turns `Coins -= 10 * qty` into a ten-million-coin gift, and `math.huge` survives `math.floor(qty) == qty`. `qty % 1 == 0` and `math.isfinite(qty)` rule out infinity; `math.min(qty, 99)` lets NaN through and `math.max(math.min(qty, 99), 1)` does not.
 - Local validators (`if not isValidQty(qty) then return end`), validators exported by a required module, and configured `sanitizers` count for the values they are called with.
+- Checks from the `t` and Red Blox `Guard` libraries count for exactly what their source checks, even when listed under `sanitizers`: `t.number` / `Guard.Number` reject non-numbers and NaN but pass ±inf, `t.integer` / `Guard.Integer` also reject inf and fractions, `t.numberConstrained(a, b)(x)` / `Guard.NumberMinMax(a, b)(x)` with literal bounds also bound the value, and `t.string` / `Guard.String` check neither length nor UTF-8. A `t` check counts only when its result guards the branch (`if not t.integer(x) then return end`, `assert(...)`); a `Guard` check, which errors, counts from its call on.
 - Guards on a value derived from a parameter count for the parameter when the derivation preserves NaN and infinity (`+`, `-`, `*`, unary minus, `math.floor`/`ceil`/`round`/`abs`, the dividend of `/`, `//` and `%`). With `local cost = item.Price * qty`, a check that rejects a NaN `cost` also rejects a NaN `qty`; a NaN check plus finite lower and upper bounds on `cost` also rule out an infinite `qty`. A comparison between two values (`coins < cost`) constrains both.
 - `require` targets are resolved from instance paths (`game:GetService("ServerStorage").Modules.Shop`, `WaitForChild`/`FindFirstChild`, `script.Parent`, and locals bound to any of these). Up to 16 modules and 3 require hops are followed per script. Place files and Rojo projects give scripts their instance paths, so a `require` is matched exactly. Plain folders key scripts by file path, so a `require` there is matched by module name. When several ModuleScripts share the name, the one whose folders match the required path (`ReplicatedStorage.Shared.Shop` -> `src/shared/Shop.luau`) is used, and the call stays unresolved if that does not single one out. A module call whose name reads like an economy call (`Inventory.Grant`) still counts as a sink when its body reaches none.
 - Calls that cross into other server scripts are followed too: `Event:Fire(...)` into that BindableEvent's `.Event:Connect` listener, `Fn:Invoke(...)` into its `.OnInvoke` callback (bindables are matched by Roblox path), and `_G.Name(...)` / `shared.Name(...)` into the one server script that defines it. Writes to `leaderstats.<Currency>.Value` and `:SetAttribute("<Currency>", ...)` count as economy sinks.
@@ -174,10 +176,11 @@ Placed next to the scanned file or at the root of the scanned directory:
 ```toml
 # Calls that fully validate client input. The AST engine treats the values passed to
 # (and returned from) these as sanitized; the heuristic fallback suppresses
-# ARB-001/ARB-002 in any file that calls them.
+# ARB-001/ARB-002 when one is called on the reported value. `t.*` and `Guard.*`
+# library checks are credited for what they actually check instead.
 sanitizers = [
     "Validate.number",
-    "Guard.string",
+    "Validate.playerName",
 ]
 conservation = ["Coins", "Gems"]
 
