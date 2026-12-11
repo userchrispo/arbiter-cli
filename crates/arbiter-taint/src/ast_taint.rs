@@ -101,7 +101,7 @@ pub(crate) struct AstAnalysis {
 /// Parses and analyzes `src` on its own. Returns `None` when it does not parse.
 #[cfg(test)]
 pub(crate) fn analyze(src: &str, sanitizers: &[String]) -> Option<AstAnalysis> {
-    analyze_in_project(src, "", sanitizers, &|_| None)
+    analyze_in_project(src, "", sanitizers, &|_| None, &|_| Vec::new())
 }
 
 /// Most ModuleScripts followed from one script (directly or through other modules).
@@ -110,27 +110,63 @@ const MAX_MODULES: usize = 16;
 /// How many `require` hops are followed from the analyzed script.
 const MAX_REQUIRE_DEPTH: usize = 3;
 
+/// Most listeners followed for one `:Fire()` / `:Invoke()`.
+const MAX_LISTENERS: usize = 4;
+
 /// Parses and analyzes `src`, the script at `script_path` (`ServerScriptService/Shop`).
 /// `modules` returns the source of the ModuleScript a `require` resolves to; calls
 /// into those modules are followed like calls to functions in the same script.
+/// `peers` returns other server scripts (path, source) that may define a cross-script
+/// key: the Roblox path of a bindable this script fires (`ServerStorage/Spend`), or a
+/// `_G.Name` / `shared.Name` function it calls.
 /// Returns `None` when `src` does not parse.
 pub(crate) fn analyze_in_project(
     src: &str,
     script_path: &str,
     sanitizers: &[String],
     modules: &(dyn Fn(&str) -> Option<String> + Sync),
+    peers: &(dyn Fn(&str) -> Vec<(String, String)> + Sync),
 ) -> Option<AstAnalysis> {
     use crate::parse_guard::{with_parsed_ast, with_parsed_asts};
     let sanitizers = sanitizers.to_vec();
-    let (alone, requires) = with_parsed_ast(src, |ast| {
+    let (alone, requires, keys) = with_parsed_ast(src, |ast| {
         let program = Program::new(vec![(ast, script_path)]);
-        let requires: Vec<String> = program.units[0].imports.values().cloned().collect();
-        (analyze_program(&program, &sanitizers), requires)
+        let u = &program.units[0];
+        let requires: Vec<String> = u.imports.values().cloned().collect();
+        let keys = u.cross_script_keys.clone();
+        (analyze_program(&program, &sanitizers), requires, keys)
     })?;
 
-    // Collect the required modules breadth-first.
+    let imports_of = |path: &str, source: &str| {
+        with_parsed_ast(source, |ast| {
+            let program = Program::new(vec![(ast, path)]);
+            program.units[0]
+                .imports
+                .values()
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    };
+
+    // Scripts that listen on what this one fires, or define the globals it calls.
     let mut found: Vec<(String, String)> = Vec::new();
     let mut frontier = requires;
+    for key in keys {
+        for (path, peer_src) in peers(&key) {
+            if found.len() >= MAX_MODULES
+                || path == script_path
+                || found.iter().any(|(p, _)| *p == path)
+            {
+                continue;
+            }
+            if let Some(nested) = imports_of(&path, &peer_src) {
+                frontier.extend(nested);
+                found.push((path, peer_src));
+            }
+        }
+    }
+
+    // Collect the required modules breadth-first.
     for _ in 0..MAX_REQUIRE_DEPTH {
         let mut next = Vec::new();
         for path in frontier {
@@ -143,15 +179,7 @@ pub(crate) fn analyze_in_project(
             let Some(module_src) = modules(&path) else {
                 continue;
             };
-            let nested = with_parsed_ast(&module_src, |ast| {
-                let program = Program::new(vec![(ast, path.as_str())]);
-                program.units[0]
-                    .imports
-                    .values()
-                    .cloned()
-                    .collect::<Vec<_>>()
-            });
-            if let Some(nested) = nested {
+            if let Some(nested) = imports_of(&path, &module_src) {
                 next.extend(nested);
                 found.push((path, module_src));
             }
@@ -481,6 +509,14 @@ struct ScriptIndex<'a> {
     export_name: Option<String>,
     /// Functions in a returned table constructor (`return { Grant = grant }`).
     export_fields: HashMap<String, &'a FunctionBody>,
+    /// Listeners on BindableEvents and BindableFunctions, by the bindable's Roblox
+    /// path: `Spend.Event:Connect(f)`, `Spend.OnInvoke = f`.
+    bindable_listeners: Vec<(String, &'a FunctionBody)>,
+    /// Pending listeners whose callback is named, resolved once all functions are known.
+    pending_listeners: Vec<(String, PendingCallback<'a>)>,
+    /// Bindables this script fires or invokes, and `_G`/`shared` functions it calls:
+    /// the names other scripts are looked up by.
+    cross_script_keys: Vec<String>,
 }
 
 /// The analyzed script (unit 0) and the ModuleScripts it requires.
@@ -512,6 +548,16 @@ impl<'a> Program<'a> {
         if let Some(body) = u.functions.get(text) {
             return Some((unit, *body));
         }
+        // `_G.Spend` / `shared.Spend`: defined by whichever script assigns it.
+        if is_global_function(text) {
+            let mut defs = self
+                .units
+                .iter()
+                .enumerate()
+                .filter_map(|(i, m)| m.functions.get(text).map(|b| (i, *b)));
+            let def = defs.next()?;
+            return defs.next().is_none().then_some(def);
+        }
         let pos = text.find(['.', ':'])?;
         let (alias, rest) = text.split_at(pos);
         let target = *self.unit_of.get(u.imports.get(alias)?)?;
@@ -525,6 +571,53 @@ impl<'a> Program<'a> {
             .get(rest.trim_start_matches(['.', ':']))
             .map(|b| (target, *b))
     }
+
+    /// Listeners on the bindable at `path`, in any unit.
+    fn listeners(&self, path: &str) -> Vec<(usize, &'a FunctionBody)> {
+        self.units
+            .iter()
+            .enumerate()
+            .flat_map(|(i, u)| {
+                u.bindable_listeners
+                    .iter()
+                    .filter(move |(p, _)| p == path)
+                    .map(move |(_, b)| (i, *b))
+            })
+            .collect()
+    }
+}
+
+/// `_G.Name` or `shared.Name`: a function one script publishes for others to call.
+fn is_global_function(text: &str) -> bool {
+    text.strip_prefix("_G.")
+        .or_else(|| text.strip_prefix("shared."))
+        .is_some_and(|rest| !rest.is_empty() && !rest.contains(['.', ':']))
+}
+
+/// Roblox path of a dotted name rooted at an instance (`Events.Spend` where
+/// `local Events = ServerStorage.Events`).
+fn text_instance_path(
+    text: &str,
+    instances: &HashMap<String, String>,
+    script_path: &str,
+) -> Option<String> {
+    let mut segs = text.split('.');
+    let first = segs.next()?;
+    let base = match first {
+        "game" => String::new(),
+        "workspace" => "Workspace".to_string(),
+        "script" if !script_path.is_empty() => script_path.to_string(),
+        other => instances.get(other)?.clone(),
+    };
+    let mut path: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();
+    for seg in segs {
+        if seg == "Parent" {
+            path.pop()?;
+        } else {
+            path.push(seg);
+        }
+    }
+    (!path.is_empty()).then(|| path.join("/"))
 }
 
 enum PendingCallback<'a> {
@@ -554,6 +647,16 @@ impl<'a> ScriptIndex<'a> {
                     }
                 }
                 _ => {}
+            }
+        }
+        for (path, cb) in std::mem::take(&mut self.pending_listeners) {
+            let body = match cb {
+                PendingCallback::Body(b) => Some(b),
+                PendingCallback::Named(n) => self.functions.get(&n).copied(),
+                PendingCallback::Unknown => None,
+            };
+            if let Some(body) = body {
+                self.bindable_listeners.push((path, body));
             }
         }
         for (anchor_line, cb, layout) in std::mem::take(&mut self.pending) {
@@ -630,6 +733,13 @@ impl<'a> ScriptIndex<'a> {
                     if let (Some(p), Expression::Function(f)) = (&path, strip(e)) {
                         self.functions.insert(p.clone(), f.body());
                     }
+                    if let Some(owner) = path.as_deref().and_then(|p| p.strip_suffix(".OnInvoke")) {
+                        if let Some(bindable) =
+                            text_instance_path(owner, &self.instances, &self.script_path)
+                        {
+                            self.pending_listeners.push((bindable, callback_of(e)));
+                        }
+                    }
                     if path
                         .as_deref()
                         .is_some_and(|p| last_segment(p) == "OnServerInvoke")
@@ -645,7 +755,7 @@ impl<'a> ScriptIndex<'a> {
                 }
             }
             Stmt::FunctionCall(call) => {
-                self.check_registration(call.suffixes().collect(), line_of(stmt));
+                self.check_registration(call.prefix(), call.suffixes().collect(), line_of(stmt));
                 self.walk_call_args(call.suffixes().collect());
             }
             Stmt::Do(d) => self.walk_block(d.block()),
@@ -682,7 +792,7 @@ impl<'a> ScriptIndex<'a> {
         match e {
             Expression::Function(f) => self.walk_block(f.body().block()),
             Expression::FunctionCall(call) => {
-                self.check_registration(call.suffixes().collect(), line_of(e));
+                self.check_registration(call.prefix(), call.suffixes().collect(), line_of(e));
                 if let Prefix::Expression(inner) = call.prefix() {
                     self.walk_expr(inner);
                 }
@@ -723,10 +833,24 @@ impl<'a> ScriptIndex<'a> {
         }
     }
 
-    fn check_registration(&mut self, suffixes: Vec<&'a Suffix>, line: usize) {
+    fn check_registration(&mut self, prefix: &'a Prefix, suffixes: Vec<&'a Suffix>, line: usize) {
+        self.note_cross_script_call(prefix, &suffixes);
         let n = suffixes.len();
         if n < 2 {
             return;
+        }
+        // `Spend.Event:Connect(f)` on a BindableEvent: a server-side listener.
+        if let (Suffix::Call(Call::MethodCall(m)), Some("Event")) =
+            (suffixes[n - 1], index_key(suffixes[n - 2]).as_deref())
+        {
+            if matches!(ident(m.name()).as_str(), "Connect" | "Once") {
+                let bindable = callee_text(prefix, &suffixes[..n - 2])
+                    .and_then(|t| text_instance_path(&t, &self.instances, &self.script_path));
+                if let (Some(bindable), Some(cb)) = (bindable, args_of(m.args()).first()) {
+                    self.pending_listeners.push((bindable, callback_of(cb)));
+                }
+                return;
+            }
         }
         let last = suffixes[n - 1];
         let before = index_key(suffixes[n - 2]);
@@ -760,6 +884,31 @@ impl<'a> ScriptIndex<'a> {
             .map(|e| callback_of(e))
             .unwrap_or(PendingCallback::Unknown);
         self.pending.push((line, cb, layout));
+    }
+}
+
+impl<'a> ScriptIndex<'a> {
+    /// Records `Spend:Fire(...)`, `Spend:Invoke(...)` and `_G.Spend(...)`.
+    fn note_cross_script_call(&mut self, prefix: &Prefix, suffixes: &[&Suffix]) {
+        for (i, s) in suffixes.iter().enumerate() {
+            let key = match s {
+                Suffix::Call(Call::MethodCall(m))
+                    if matches!(ident(m.name()).as_str(), "Fire" | "Invoke") =>
+                {
+                    callee_text(prefix, &suffixes[..i])
+                        .and_then(|t| text_instance_path(&t, &self.instances, &self.script_path))
+                }
+                Suffix::Call(Call::AnonymousCall(_)) => {
+                    callee_text(prefix, &suffixes[..i]).filter(|t| is_global_function(t))
+                }
+                _ => None,
+            };
+            if let Some(key) = key {
+                if !self.cross_script_keys.contains(&key) {
+                    self.cross_script_keys.push(key);
+                }
+            }
+        }
     }
 }
 
@@ -2206,6 +2355,19 @@ impl<'a, 's> Analyzer<'a, 's> {
             }
             _ => {}
         }
+        if let (Some(rt), "Fire" | "Invoke") = (receiver_text, method) {
+            let u = &self.program.units[self.unit];
+            if let Some(bindable) = text_instance_path(rt, &u.instances, &u.script_path) {
+                let listeners = self.program.listeners(&bindable);
+                if !listeners.is_empty() {
+                    let name = bindable.rsplit('/').next().unwrap_or(&bindable);
+                    for (unit, body) in listeners.into_iter().take(MAX_LISTENERS) {
+                        self.follow(name, unit, body, &vals, st);
+                    }
+                    return opaque(joined(vals));
+                }
+            }
+        }
         if let Some(rt) = receiver_text {
             let qualified = format!("{rt}:{method}");
             if let Some((unit, body)) = self.resolve(&qualified) {
@@ -3048,12 +3210,14 @@ end)
                 .find(|(p, _)| *p == path)
                 .map(|(_, s)| s.to_string())
         };
-        analyze_in_project(src, "ServerScriptService/Shop", &[], &lookup)
-            .expect("parses")
-            .findings
-            .into_iter()
-            .map(|f| (f.rule, f.line, f.target, f.remaining_taint))
-            .collect()
+        analyze_in_project(src, "ServerScriptService/Shop", &[], &lookup, &|_| {
+            Vec::new()
+        })
+        .expect("parses")
+        .findings
+        .into_iter()
+        .map(|f| (f.rule, f.line, f.target, f.remaining_taint))
+        .collect()
     }
 
     #[test]

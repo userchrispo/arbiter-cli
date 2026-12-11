@@ -1029,6 +1029,31 @@ fn module_source(graph: &ProjectGraph, path: &str) -> Option<String> {
     named.next().is_none().then(|| m.source.clone())
 }
 
+/// Server scripts other than `own_path` that may define the cross-script `key`: a
+/// bindable path (`ServerStorage/Events/Spend`) or a `_G.Name` / `shared.Name` global.
+/// Only scripts whose source names it are returned; the AST engine does the matching.
+fn peer_sources(graph: &ProjectGraph, own_path: &str, key: &str) -> Vec<(String, String)> {
+    let needle = key.rsplit('/').next().unwrap_or(key);
+    let needle = needle
+        .strip_prefix("_G.")
+        .or_else(|| needle.strip_prefix("shared."))
+        .unwrap_or(needle);
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    graph
+        .scripts
+        .iter()
+        .filter(|s| {
+            s.exec_context == ExecContext::Server
+                && !s.disabled
+                && s.roblox_path != own_path
+                && s.source.contains(needle)
+        })
+        .map(|s| (s.roblox_path.clone(), s.source.clone()))
+        .collect()
+}
+
 /// Instance name of a ModuleScript from its path: `src/shared/Shop.luau` -> `Shop`,
 /// `src/shared/Shop/init.lua` -> `Shop`.
 fn module_name(path: &str) -> &str {
@@ -1057,11 +1082,13 @@ fn analyze_script(
     let lines: Vec<&str> = clean_script.source.lines().collect();
 
     let modules = |path: &str| module_source(graph, path);
+    let peers = |key: &str| peer_sources(graph, &script.roblox_path, key);
     let ast = ast_taint::analyze_in_project(
         &script.source,
         &script.roblox_path,
         &graph.config.sanitizers,
         &modules,
+        &peers,
     );
     // `ast_verified` marks findings computed by the AST engine. The line heuristics
     // below report with `false` even when the script parses.
@@ -2388,6 +2415,91 @@ end)
         twin.roblox_path = "src/shared/Shop.luau".into();
         let report = scan_project(&graph_of(vec![handler, module, twin]));
         assert!(!report.findings.iter().any(|f| f.rule_id == "ARB-001"));
+    }
+
+    #[test]
+    fn scan_follows_bindables_and_globals_into_other_server_scripts() {
+        let arb001 = |scripts: Vec<ScriptUnit>| {
+            scan_project(&graph_of(scripts))
+                .findings
+                .into_iter()
+                .filter(|f| f.rule_id == "ARB-001")
+                .map(|f| (f.roblox_path, f.line, f.target_param))
+                .collect::<Vec<_>>()
+        };
+        let expected = vec![(
+            "ServerScriptService/ShopHandler".to_string(),
+            4,
+            Some("qty".to_string()),
+        )];
+
+        // BindableEvent fired from the handler, listened to in another script.
+        let handler = server_script(
+            "h",
+            "ServerScriptService/ShopHandler",
+            "local SS = game:GetService(\"ServerStorage\")\n\
+             local Grant = SS:WaitForChild(\"Events\"):WaitForChild(\"Grant\")\n\
+             Remote.OnServerEvent:Connect(function(player, qty)\n\
+             \x20   Grant:Fire(player, qty)\n\
+             end)\n",
+        );
+        let listener = server_script(
+            "l",
+            "ServerScriptService/Wallet",
+            "local Events = game:GetService(\"ServerStorage\").Events\n\
+             Events.Grant.Event:Connect(function(player, amount)\n\
+             \x20   player.leaderstats.Coins.Value += amount\n\
+             end)\n",
+        );
+        assert_eq!(arb001(vec![handler.clone(), listener.clone()]), expected);
+        // Without the listener, `Grant` reads like nothing and is not reported.
+        assert!(arb001(vec![handler.clone()]).is_empty());
+        // A guarded listener keeps the handler clean.
+        let mut guarded = listener.clone();
+        guarded.source = guarded.source.replace(
+            "    player.leaderstats",
+            "    if typeof(amount) ~= \"number\" or amount ~= amount or amount < 1 or amount > 10 or amount % 1 ~= 0 then return end\n    player.leaderstats",
+        );
+        assert!(arb001(vec![handler, guarded]).is_empty());
+
+        // BindableFunction invoked from the handler.
+        let handler = server_script(
+            "h",
+            "ServerScriptService/ShopHandler",
+            "local Bank = game:GetService(\"ServerStorage\").Bank\n\
+             \n\
+             Remote.OnServerEvent:Connect(function(player, qty)\n\
+             \x20   local ok = Bank:Invoke(player, qty)\n\
+             end)\n",
+        );
+        let bank = server_script(
+            "b",
+            "ServerScriptService/BankService",
+            "local Bank = game:GetService(\"ServerStorage\").Bank\n\
+             local function deposit(player, n) player:SetAttribute(\"Gold\", n) return true end\n\
+             Bank.OnInvoke = deposit\n",
+        );
+        assert_eq!(arb001(vec![handler, bank]), expected);
+
+        // `_G` function defined in another script.
+        let handler = server_script(
+            "h",
+            "ServerScriptService/ShopHandler",
+            "\n\n\
+             Remote.OnServerEvent:Connect(function(player, qty)\n\
+             \x20   _G.Payout(player, qty)\n\
+             end)\n",
+        );
+        let globals = server_script(
+            "g",
+            "ServerScriptService/Globals",
+            "function _G.Payout(player, n)\n    player.Data.Coins -= n\nend\n",
+        );
+        assert_eq!(arb001(vec![handler.clone(), globals.clone()]), expected);
+        // A client script that happens to define it does not count.
+        let mut client = globals;
+        client.exec_context = ExecContext::Client;
+        assert!(arb001(vec![handler, client]).is_empty());
     }
 
     #[test]
