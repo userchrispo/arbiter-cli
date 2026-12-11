@@ -335,3 +335,17 @@ fn client_values_and_keys_stored_unchecked_can_break_the_save() {
     );
     assert!(save("save_checked.server.luau").is_empty());
 }
+
+// -- Knit RemoteSignals ---------------------------------------------------------------
+
+#[test]
+fn knit_remote_signal_handlers_are_client_surfaces() {
+    // amount = -1e9 through self.Client.Tip adds a billion coins.
+    let f = economy("knit_signal.server.luau");
+    assert_eq!(f.target_param.as_deref(), Some("amount"));
+    assert!(
+        labels(&f).contains(&"MAY_BE_NEGATIVE"),
+        "{:?}",
+        f.remaining_taint
+    );
+}

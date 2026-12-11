@@ -1119,6 +1119,12 @@ impl<'a> ScriptIndex<'a> {
                         | "TriggerEnded"
                         | "Touched",
                     ) => ParamLayout::InstanceEvent,
+                    // Knit RemoteSignal: `self.Client.Ping:Connect(function(player, ...))`.
+                    Some(_)
+                        if n >= 3 && index_key(suffixes[n - 3]).as_deref() == Some("Client") =>
+                    {
+                        ParamLayout::PlayerFirst
+                    }
                     _ => return,
                 };
                 (layout, args_of(m.args()))

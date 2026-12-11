@@ -270,6 +270,23 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
                     false,
                     Vec::new(),
                 );
+            } else if let Some(signal) = trimmed
+                .split(".Client.")
+                .nth(1)
+                .and_then(|rest| rest.split_once(":Connect("))
+                .map(|(name, _)| name.trim())
+                .filter(|name| !name.is_empty() && !name.contains(['.', ':', '(', ' ']))
+            {
+                // Knit RemoteSignal listened to on the server.
+                push(
+                    signal.to_string(),
+                    AdapterKind::KnitService,
+                    handler,
+                    idx,
+                    extract_function_params(trimmed),
+                    false,
+                    Vec::new(),
+                );
             } else if trimmed.contains(".SetCallback(") {
                 let name = resolve(surface_name_before(trimmed, ".SetCallback("));
                 push(
@@ -665,6 +682,8 @@ ChestPrompt.Triggered:Connect(function(player) end)
 HoldPrompt.PromptButtonHoldEnded:Connect(function(player) end)
 CashButton.RightMouseClick:Connect(function(player) end)
 Coin.Touched:Connect(function(hit) end)
+self.Client.Gift:Connect(function(player, targetId) end)
+self.Client.Gift:Fire(player, 1)
 "#
                 .into(),
                 top_service: "ServerScriptService".into(),
@@ -685,11 +704,12 @@ Coin.Touched:Connect(function(hit) end)
         };
 
         let remotes = discover_remotes(&graph);
-        assert_eq!(remotes.len(), 9);
+        assert_eq!(remotes.len(), 10);
         let kind = |n: &str| remotes.iter().find(|r| r.name == n).map(|r| r.adapter);
         assert_eq!(kind("HoldPrompt"), Some(AdapterKind::ProximityPrompt));
         assert_eq!(kind("CashButton"), Some(AdapterKind::ClickDetector));
         assert_eq!(kind("Coin"), Some(AdapterKind::Touched));
+        assert_eq!(kind("Gift"), Some(AdapterKind::KnitService));
         let egg = remotes
             .iter()
             .find(|r| r.name == "PurchaseEgg")
