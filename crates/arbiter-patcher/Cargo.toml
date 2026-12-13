@@ -9,4 +9,5 @@ arbiter-taint = { path = "../arbiter-taint" }
 full_moon.workspace = true
 serde.workspace = true
 similar.workspace = true
+tempfile = "3"
 thiserror.workspace = true

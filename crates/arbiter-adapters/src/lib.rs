@@ -53,6 +53,14 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
 
     // 3. Scan Luau scripts for Raw RemoteEvent, ByteNet/ByteNet-Max, Knit, Zap, Flamework, ProximityPrompt, ClickDetector, TeleportData
     for script in &graph.scripts {
+        // Every handler marker uses a dot except these three forms.
+        if !script.source.contains('.')
+            && !script.source.contains("defineQuery(")
+            && !script.source.contains("EventMiddleware")
+            && !script.source.contains("GetJoinData")
+        {
+            continue;
+        }
         let lines: Vec<&str> = script.source.lines().collect();
         for (idx, line) in lines.iter().enumerate() {
             let trimmed = line.trim();

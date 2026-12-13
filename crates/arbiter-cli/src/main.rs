@@ -1,3 +1,5 @@
+mod diff;
+
 use arbiter_dom::{write_demo_vulnerable_rbxl, ProjectGraph};
 use arbiter_fuzzer::redteam::{
     apply_verification_results, export_ci_regressions, generate_redteam_report_with_options,
@@ -6,12 +8,12 @@ use arbiter_fuzzer::redteam::{
 };
 use arbiter_fuzzer::{generate_fuzz_harness_with_mode, FuzzMode};
 use arbiter_patcher::{apply_all_patches, generate_merged_patches, generate_patches};
-use arbiter_taint::{all_rules, scan_project, scan_project_with_diff, to_sarif_json, Confidence};
+use arbiter_taint::{all_rules, scan_project, scan_project_with_diff, to_sarif_json, Confidence, Severity};
 use clap::{Parser, Subcommand, ValueEnum};
-use serde_json::json;
+use std::io::{self, Write};
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 #[derive(Parser)]
 #[command(
@@ -22,6 +24,23 @@ use std::process::{Command, ExitCode};
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum Threshold {
+    Critical,
+    High,
+    Medium,
+}
+
+impl Threshold {
+    fn includes(self, severity: Severity) -> bool {
+        match self {
+            Self::Critical => severity == Severity::Critical,
+            Self::High => matches!(severity, Severity::Critical | Severity::High),
+            Self::Medium => true,
+        }
+    }
 }
 
 #[derive(Copy, Clone, ValueEnum)]
@@ -58,9 +77,18 @@ enum Commands {
         path: PathBuf,
         #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
         format: OutputFormat,
+        /// Remove JSON/SARIF whitespace for smaller files and pipes
+        #[arg(long)]
+        compact: bool,
         /// Only report findings in files changed since <base-ref> (git diff blast radius)
         #[arg(long)]
         diff: Option<String>,
+        /// Exit 1 for non-advisory findings at or above this severity
+        #[arg(long, value_enum, conflicts_with = "fail_on_critical")]
+        fail_on: Option<Threshold>,
+        /// Include individual waiver reasons and expiration dates in human output
+        #[arg(long)]
+        show_waived: bool,
         /// Exit with code 1 when any High-Static or Confirmed Critical finding is detected
         #[arg(long)]
         fail_on_critical: bool,
@@ -141,7 +169,7 @@ enum Commands {
         #[arg(long)]
         fail_on_verified: bool,
     },
-    /// Run the JSON-RPC 2.0 MCP server over stdio for Cursor, Claude Code, and Devin
+    /// Run the JSON-RPC 2.0 MCP server over stdio
     Mcp,
     /// List all built-in Arbiter exploit detection rules
     Rules {
@@ -155,6 +183,17 @@ enum Commands {
     },
 }
 
+fn print_json(value: &impl serde::Serialize, compact: bool) -> io::Result<()> {
+    let mut out = io::BufWriter::with_capacity(64 * 1024, io::stdout().lock());
+    if compact {
+        serde_json::to_writer(&mut out, value)?;
+    } else {
+        serde_json::to_writer_pretty(&mut out, value)?;
+    }
+    writeln!(out)?;
+    out.flush()
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
@@ -162,43 +201,32 @@ fn main() -> ExitCode {
         Commands::Scan {
             path,
             format,
+            compact,
             diff,
+            fail_on,
             fail_on_critical,
+            show_waived,
         } => {
-            let graph = match ProjectGraph::load(&path) {
+            let mut graph = match ProjectGraph::load(&path) {
                 Ok(g) => g,
                 Err(e) => {
                     eprintln!("error: {}", e);
                     return ExitCode::from(2);
                 }
             };
-            let changed_files = diff.as_deref().map(|base_ref| {
-                let dir = if path.is_dir() {
-                    path.as_path()
-                } else {
-                    path.parent().unwrap_or(std::path::Path::new("."))
-                };
-                let out = Command::new("git")
-                    .args(["diff", "--name-only", base_ref])
-                    .current_dir(dir)
-                    .output();
-                match out {
-                    Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-                        .lines()
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>(),
-                    _ => Vec::new(),
+            if let Some(base) = &diff {
+                if let Err(e) = diff::select(&mut graph, &path, base) {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
                 }
-            });
-
-            let report = scan_project_with_diff(&graph, diff, changed_files.as_deref());
+            }
+            let report = scan_project_with_diff(&graph, diff, None);
             match format {
                 OutputFormat::Json => {
-                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                    print_json(&report, compact).expect("writing JSON to stdout");
                 }
                 OutputFormat::Sarif => {
-                    println!("{}", serde_json::to_string_pretty(&to_sarif_json(&report)).unwrap());
+                    print_json(&to_sarif_json(&report), compact).expect("writing JSON to stdout");
                 }
                 OutputFormat::Human => {
                     println!(
@@ -210,8 +238,19 @@ fn main() -> ExitCode {
                         report.server_authority,
                         report.waived_findings.len()
                     );
-                    if report.findings.is_empty() {
-                        println!("No vulnerabilities detected.");
+                    if let Some(base) = &report.diff_base {
+                        println!("Scope: changes since {base}, including untracked files");
+                    }
+                    if show_waived {
+                        for w in &report.waived_findings {
+                            println!("Waived {} {}:{} (expires {}): {}", w.rule_id,
+                                w.roblox_path, w.line, w.expires.as_deref().unwrap_or("never"), w.reason);
+                        }
+                    }
+                    if report.scripts_scanned == 0 {
+                        println!("No scripts in scope.");
+                    } else if report.findings.is_empty() {
+                        println!("No unwaived findings in scope.");
                     } else {
                         for f in &report.findings {
                             println!(
@@ -223,11 +262,12 @@ fn main() -> ExitCode {
                                 f.line
                             );
                             println!("  {}", f.title);
+                            println!("  why:  {}", f.message);
                             println!("  code: {}", f.code_excerpt);
                             println!("  fix:  {}", f.remediation);
                         }
                         println!(
-                            "\nTotal: {} finding(s) | Coverage Ledger: {}/{} safe, {} vulnerable, {} waived. Run `arbiter patch {}` to preview fixes.",
+                            "\nTotal: {} finding(s) | Coverage Ledger: {}/{} without findings, {} flagged, {} waived. Run `arbiter patch {}` to preview fixes.",
                             report.findings.len(),
                             report.coverage_ledger.verified_safe,
                             report.coverage_ledger.total_surfaces,
@@ -239,11 +279,10 @@ fn main() -> ExitCode {
                 }
             }
 
-            if fail_on_critical
-                && report.findings.iter().any(|f| {
-                    matches!(f.severity, arbiter_taint::Severity::Critical)
-                        && !matches!(f.confidence, Confidence::Advisory)
-                })
+            let threshold = fail_on.or(fail_on_critical.then_some(Threshold::Critical));
+            if threshold.is_some_and(|level| report.findings.iter().any(|f| {
+                level.includes(f.severity) && f.confidence != Confidence::Advisory
+            }))
             {
                 return ExitCode::from(1);
             }
@@ -261,10 +300,10 @@ fn main() -> ExitCode {
             let report = scan_project(&graph);
             let ledger = &report.coverage_ledger;
             if json {
-                println!("{}", serde_json::to_string_pretty(ledger).unwrap());
+                print_json(ledger, false).expect("writing JSON to stdout");
             } else {
                 println!(
-                    "Arbiter Coverage Ledger for {} ({} surfaces: {} safe, {} vulnerable, {} waived)",
+                    "Arbiter Coverage Ledger for {} ({} surfaces: {} without findings, {} flagged, {} waived)",
                     report.target_name,
                     ledger.total_surfaces,
                     ledger.verified_safe,
@@ -274,7 +313,11 @@ fn main() -> ExitCode {
                 for entry in &ledger.entries {
                     println!(
                         "  [{:<12}] {:<20} {:<20} {}:{} {:?}",
-                        format!("{:?}", entry.status),
+                        match entry.status {
+                            arbiter_taint::SurfaceStatus::VerifiedSafe => "No findings",
+                            arbiter_taint::SurfaceStatus::Vulnerable => "Flagged",
+                            arbiter_taint::SurfaceStatus::Waived => "Waived",
+                        },
                         entry.name,
                         entry.adapter,
                         entry.source_path,
@@ -313,7 +356,7 @@ fn main() -> ExitCode {
                             }
                         }
                         if json {
-                            println!("{}", serde_json::to_string_pretty(&merged).unwrap());
+                            print_json(&merged, false).expect("writing JSON to stdout");
                         } else if merged.is_empty() {
                             println!("No auto-patchable findings.");
                         } else {
@@ -338,7 +381,7 @@ fn main() -> ExitCode {
                     generate_merged_patches(&graph, &report)
                 };
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&patches).unwrap());
+                    print_json(&patches, false).expect("writing JSON to stdout");
                 } else if patches.is_empty() {
                     println!("No auto-patchable findings.");
                 } else {
@@ -401,12 +444,14 @@ fn main() -> ExitCode {
                 CliFuzzMode::OpenCloud => FuzzMode::OpenCloudServer,
             };
             let fuzz = generate_fuzz_harness_with_mode(&report, fuzz_mode);
-            let combined = json!({
-                "report": report,
-                "patches": patches,
-                "fuzz": fuzz,
-            });
-            println!("{}", serde_json::to_string_pretty(&combined).unwrap());
+            #[derive(serde::Serialize)]
+            struct Analysis<F, P, R> {
+                fuzz: F,
+                patches: P,
+                report: R,
+            }
+            let combined = Analysis { fuzz, patches, report };
+            print_json(&combined, false).expect("writing JSON to stdout");
             ExitCode::SUCCESS
         }
 
@@ -569,7 +614,7 @@ fn main() -> ExitCode {
         Commands::Rules { json } => {
             let rules = all_rules();
             if json {
-                println!("{}", serde_json::to_string_pretty(&rules).unwrap());
+                print_json(&rules, false).expect("writing JSON to stdout");
             } else {
                 for r in rules {
                     println!(

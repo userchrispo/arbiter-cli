@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use similar::TextDiff;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -13,6 +14,10 @@ pub enum PatchError {
     Io(#[from] std::io::Error),
     #[error("patched Luau failed full_moon AST verification: {0}")]
     InvalidLuau(String),
+    #[error("refusing to replace {0}: file changed since scanning, rescan before applying")]
+    Stale(PathBuf),
+    #[error("refusing to replace {0}: expected a writable regular file without links")]
+    UnsafeTarget(PathBuf),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,7 +133,11 @@ pub fn generate_merged_patches(graph: &ProjectGraph, report: &ScanReport) -> Vec
                 rule_id: applied_rules.join("+"),
                 roblox_path: script.roblox_path.clone(),
                 disk_path: script.disk_path.clone(),
-                line: if first_line == usize::MAX { 1 } else { first_line },
+                line: if first_line == usize::MAX {
+                    1
+                } else {
+                    first_line
+                },
                 original_source: script.source.clone(),
                 patched_source: current,
                 unified_diff: diff,
@@ -140,25 +149,54 @@ pub fn generate_merged_patches(graph: &ProjectGraph, report: &ScanReport) -> Vec
     merged
 }
 
+fn check_target(
+    path: &std::path::Path,
+    proposal: &PatchProposal,
+) -> Result<fs::Permissions, PatchError> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.permissions().readonly() {
+        return Err(PatchError::UnsafeTarget(path.to_owned()));
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&metadata) != 1 {
+        return Err(PatchError::UnsafeTarget(path.to_owned()));
+    }
+    if fs::read(path)? != proposal.original_source.as_bytes() {
+        return Err(PatchError::Stale(path.to_owned()));
+    }
+    Ok(metadata.permissions())
+}
+
+// Stage beside each destination so a failed write cannot truncate the source.
+// Check every proposal before replacing the first file. Renames are atomic
+// individually, not a transaction across directories.
+fn apply_batch(proposals: &[PatchProposal]) -> Result<usize, PatchError> {
+    let mut staged = Vec::new();
+    for proposal in proposals {
+        if !proposal.ast_verified || full_moon::parse(&proposal.patched_source).is_err() {
+            return Err(PatchError::InvalidLuau(proposal.roblox_path.clone()));
+        }
+        let Some(path) = &proposal.disk_path else {
+            continue;
+        };
+        let permissions = check_target(path, proposal)?;
+        let mut file =
+            tempfile::NamedTempFile::new_in(path.parent().unwrap_or(std::path::Path::new(".")))?;
+        file.write_all(proposal.patched_source.as_bytes())?;
+        file.as_file().set_permissions(permissions)?;
+        file.as_file().sync_all()?;
+        staged.push((file.into_temp_path(), path, proposal));
+    }
+    let count = staged.len();
+    for (file, path, proposal) in staged {
+        check_target(path, proposal)?;
+        file.persist(path).map_err(|e| e.error)?;
+    }
+    Ok(count)
+}
+
 pub fn apply_patch(proposal: &PatchProposal) -> Result<bool, PatchError> {
-    if !proposal.ast_verified {
-        return Err(PatchError::InvalidLuau(proposal.roblox_path.clone()));
-    }
-    let Some(path) = &proposal.disk_path else {
-        return Ok(false);
-    };
-    let existing = fs::read(path)?;
-    if String::from_utf8(existing).is_err() {
-        return Err(PatchError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "Refusing to overwrite non-UTF-8 file `{}` (fix encoding before auto-patching)",
-                path.display()
-            ),
-        )));
-    }
-    fs::write(path, &proposal.patched_source)?;
-    Ok(true)
+    Ok(apply_batch(std::slice::from_ref(proposal))? != 0)
 }
 
 pub fn apply_all_patches(
@@ -166,9 +204,7 @@ pub fn apply_all_patches(
     report: &ScanReport,
 ) -> Result<Vec<PatchProposal>, PatchError> {
     let merged = generate_merged_patches(graph, report);
-    for proposal in &merged {
-        apply_patch(proposal)?;
-    }
+    apply_batch(&merged)?;
     Ok(merged)
 }
 
@@ -182,18 +218,28 @@ fn is_valid_luau_ident(s: &str) -> bool {
 }
 
 fn build_patched_source(source: &str, finding: &Finding) -> Option<String> {
-    let lines: Vec<&str> = source.lines().collect();
-    if finding.line == 0 || finding.line > lines.len() {
-        return None;
+    let idx = finding.line.checked_sub(1)?;
+    let mut lines = source.split_inclusive('\n');
+    let mut offset = 0;
+    let mut previous = "";
+    for _ in 0..idx {
+        previous = lines.next()?;
+        offset += previous.len();
     }
-    let idx = finding.line - 1;
-    let target_line = lines[idx];
+    let raw = lines.next()?;
+    let ending = if raw.ends_with("\r\n") || (!raw.ends_with('\n') && previous.ends_with("\r\n")) {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let target_line = raw.strip_suffix(ending).unwrap_or(raw);
     let indent: String = target_line
         .chars()
         .take_while(|c| *c == ' ' || *c == '\t')
         .collect();
 
-    let mut out: Vec<String> = lines.iter().map(|l| (*l).to_string()).collect();
+    let replacement;
+    let mut replace_len = 0;
 
     match finding.rule_id.as_str() {
         "ARB-001" => {
@@ -206,12 +252,9 @@ fn build_patched_source(source: &str, finding: &Finding) -> Option<String> {
                 return None;
             }
             // Insert strict guard BEFORE target line so sibling conditions are NEVER deleted.
-            out.insert(
-                idx,
-                format!(
+            replacement = format!(
                     "{indent}if typeof({param}) ~= \"number\" or {param} ~= {param} or {param} <= 0 or {param} > 99 or math.floor({param}) ~= {param} then return end"
-                ),
-            );
+                );
         }
         "ARB-002" => {
             let param = match finding.target_param.as_deref() {
@@ -223,24 +266,20 @@ fn build_patched_source(source: &str, finding: &Finding) -> Option<String> {
                 return None;
             }
             let prev_checks_string = idx > 0
-                && lines[idx - 1].contains(&format!("typeof({param})"))
-                && lines[idx - 1].contains("\"string\"");
+                && previous.contains(&format!("typeof({param})"))
+                && previous.contains("\"string\"");
             if prev_checks_string {
-                out.insert(
-                    idx,
-                    format!("{indent}if not utf8.len({param}) or #{param} > 24 then return end"),
-                );
+                replacement =
+                    format!("{indent}if not utf8.len({param}) or #{param} > 24 then return end");
             } else {
-                out.insert(
-                    idx,
-                    format!(
+                replacement = format!(
                         "{indent}if typeof({param}) ~= \"string\" or not utf8.len({param}) or #{param} > 24 then return end"
-                    ),
-                );
+                    );
             }
         }
         "ARB-005" => {
-            out[idx] = format!(
+            replace_len = target_line.len();
+            replacement = format!(
                 "{indent}-- [Arbiter ARB-005] Quarantined suspicious dynamic loader: {}",
                 target_line.trim()
             );
@@ -254,12 +293,9 @@ fn build_patched_source(source: &str, finding: &Finding) -> Option<String> {
             if !is_valid_luau_ident(param) {
                 return None;
             }
-            out.insert(
-                idx,
-                format!(
+            replacement = format!(
                     "{indent}if typeof({param}) ~= \"buffer\" or buffer.len({param}) < 4 then return end"
-                ),
-            );
+                );
         }
         "ARB-015" => {
             let trimmed = target_line.trim();
@@ -267,8 +303,9 @@ fn build_patched_source(source: &str, finding: &Finding) -> Option<String> {
                 && !trimmed.starts_with("local ")
                 && !trimmed.starts_with("return ")
             {
-                out[idx] = format!(
-                    "{indent}local _ok, _err = pcall(function() {trimmed} end)\n{indent}if not _ok then warn(\"[Arbiter] DataStore write failed:\", _err) end"
+                replace_len = target_line.len();
+                replacement = format!(
+                    "{indent}local _ok, _err = pcall(function() {trimmed} end){ending}{indent}if not _ok then warn(\"[Arbiter] DataStore write failed:\", _err) end"
                 );
             } else {
                 return None;
@@ -277,11 +314,14 @@ fn build_patched_source(source: &str, finding: &Finding) -> Option<String> {
         _ => return None,
     }
 
-    let mut joined = out.join("\n");
-    if source.ends_with('\n') {
-        joined.push('\n');
+    let mut result = String::with_capacity(source.len() + replacement.len() + ending.len());
+    result.push_str(&source[..offset]);
+    result.push_str(&replacement);
+    if replace_len == 0 {
+        result.push_str(ending);
     }
-    Some(joined)
+    result.push_str(&source[offset + replace_len..]);
+    Some(result)
 }
 
 #[cfg(test)]
@@ -289,6 +329,35 @@ mod tests {
     use super::*;
     use arbiter_dom::{ArbiterConfig, ExecContext, ScriptUnit};
     use arbiter_taint::scan_project;
+
+    #[test]
+    fn batch_preflight_preserves_edits_and_mixed_line_endings() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.luau");
+        let second = dir.path().join("second.luau");
+        let source = "-- hello\r\nrequire(12345)\r\n-- keep\nreturn 1";
+        for path in [&first, &second] {
+            fs::write(path, source).unwrap();
+        }
+        let graph = ProjectGraph::load(dir.path()).unwrap();
+        let report = scan_project(&graph);
+        fs::write(&second, "-- edited").unwrap();
+        assert!(matches!(
+            apply_all_patches(&graph, &report),
+            Err(PatchError::Stale(_))
+        ));
+        assert_eq!(fs::read_to_string(&first).unwrap(), source);
+        assert_eq!(fs::read_to_string(&second).unwrap(), "-- edited");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        fs::write(&second, source).unwrap();
+        let applied = apply_all_patches(&graph, &report).unwrap();
+        assert_eq!(applied.len(), 2);
+        for path in [&first, &second] {
+            let result = fs::read_to_string(path).unwrap();
+            assert!(result.starts_with("-- hello\r\n-- [Arbiter"));
+            assert!(result.ends_with("\r\n-- keep\nreturn 1"));
+        }
+    }
 
     #[test]
     fn lossless_patch_clears_arb001_and_passes_full_moon() {
@@ -327,7 +396,9 @@ end)
         let patches = generate_patches(&graph, &report);
         assert_eq!(patches.len(), 1);
         assert!(patches[0].ast_verified);
-        assert!(patches[0].patched_source.contains("-- Keep this comment intact!"));
+        assert!(patches[0]
+            .patched_source
+            .contains("-- Keep this comment intact!"));
 
         let mut patched_graph = graph.clone();
         patched_graph.scripts[0].source = patches[0].patched_source.clone();

@@ -9,6 +9,12 @@ use walkdir::WalkDir;
 
 #[derive(Debug, Error)]
 pub enum DomError {
+    #[error("directory traversal failed: {0}")]
+    Walk(#[from] walkdir::Error),
+    #[error("incomplete scan of {0}: exceeded {1}")]
+    Limit(PathBuf, &'static str),
+    #[error("cannot read {0}: {1}")]
+    Read(PathBuf, #[source] std::io::Error),
     #[error("path does not exist: {0}")]
     NotFound(PathBuf),
     #[error("I/O error: {0}")]
@@ -28,7 +34,7 @@ pub enum ExecContext {
     Module,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScriptUnit {
     pub id: String,
     pub name: String,
@@ -41,20 +47,20 @@ pub struct ScriptUnit {
     pub is_in_workspace: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RemoteNode {
     pub name: String,
     pub class_name: String,
     pub roblox_path: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BlinkFile {
     pub path: PathBuf,
     pub source: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ArbiterConfig {
     #[serde(default)]
     pub sanitizers: Vec<String>,
@@ -62,7 +68,7 @@ pub struct ArbiterConfig {
     pub conservation_invariants: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectGraph {
     pub target_name: String,
     pub source_format: String,
@@ -178,10 +184,10 @@ fn extract_dom_graph(target_name: String, source_format: String, dom: &WeakDom) 
     let mut remotes = Vec::new();
     let mut server_authority = false;
 
-    fn walk(
-        dom: &WeakDom,
+    fn walk<'a>(
+        dom: &'a WeakDom,
         referent: rbx_dom_weak::types::Ref,
-        ancestry: &mut Vec<String>,
+        ancestry: &mut Vec<&'a str>,
         scripts: &mut Vec<ScriptUnit>,
         remotes: &mut Vec<RemoteNode>,
         server_authority: &mut bool,
@@ -191,12 +197,8 @@ fn extract_dom_graph(target_name: String, source_format: String, dom: &WeakDom) 
         };
         let is_root = referent == dom.root_ref();
         if !is_root {
-            ancestry.push(inst.name.clone());
+            ancestry.push(&inst.name);
         }
-
-        let roblox_path = ancestry.join("/");
-        let top_service = ancestry.first().cloned().unwrap_or_else(|| "DataModel".into());
-        let is_in_workspace = top_service.eq_ignore_ascii_case("Workspace");
 
         if inst.class.as_str() == "Workspace" {
             if let Some(Variant::Enum(e)) = inst.properties.get(&"AuthorityMode".into()) {
@@ -209,6 +211,7 @@ fn extract_dom_graph(target_name: String, source_format: String, dom: &WeakDom) 
 
         match inst.class.as_str() {
             "Script" | "LocalScript" | "ModuleScript" => {
+                let top_service = ancestry.first().copied().unwrap_or("DataModel");
                 let source = match inst.properties.get(&"Source".into()) {
                     Some(Variant::String(s)) => s.clone(),
                     _ => String::new(),
@@ -233,13 +236,13 @@ fn extract_dom_graph(target_name: String, source_format: String, dom: &WeakDom) 
                 scripts.push(ScriptUnit {
                     id: format!("dom-{}", scripts.len() + 1),
                     name: inst.name.clone(),
-                    roblox_path: roblox_path.clone(),
+                    roblox_path: ancestry.join("/"),
                     disk_path: None,
                     exec_context,
                     source,
-                    top_service: top_service.clone(),
+                    top_service: top_service.to_owned(),
                     disabled,
-                    is_in_workspace,
+                    is_in_workspace: top_service.eq_ignore_ascii_case("Workspace"),
                 });
             }
             "RemoteEvent"
@@ -251,7 +254,7 @@ fn extract_dom_graph(target_name: String, source_format: String, dom: &WeakDom) 
                 remotes.push(RemoteNode {
                     name: inst.name.clone(),
                     class_name: inst.class.to_string(),
-                    roblox_path: roblox_path.clone(),
+                    roblox_path: ancestry.join("/"),
                 });
             }
             _ => {}
@@ -289,7 +292,7 @@ fn extract_dom_graph(target_name: String, source_format: String, dom: &WeakDom) 
 }
 
 fn read_source_lossy(path: &Path) -> Result<String, DomError> {
-    let bytes = fs::read(path)?;
+    let bytes = fs::read(path).map_err(|e| DomError::Read(path.to_owned(), e))?;
     match String::from_utf8(bytes) {
         Ok(s) => Ok(s),
         Err(err) => Ok(String::from_utf8_lossy(err.as_bytes()).into_owned()),
@@ -337,28 +340,28 @@ fn load_directory(root: &Path) -> Result<ProjectGraph, DomError> {
     let mut walked_entries = 0usize;
     let mut parsed_sources = 0usize;
     for entry in WalkDir::new(root)
-        .max_depth(32)
+        .max_depth(33)
+        .sort_by_file_name()
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
-            !matches!(
+            e.depth() == 0 || !matches!(
                 name.as_ref(),
                 ".git" | "node_modules" | "target" | "Packages" | "ServerPackages" | "DevPackages" | "luau_packages" | "roblox_packages"
             )
         })
-        .flatten()
     {
+        let entry = entry?;
+        if entry.depth() > 32 {
+            return Err(DomError::Limit(root.to_owned(), "32 directory levels"));
+        }
         if !entry.file_type().is_file() {
             continue;
         }
         walked_entries += 1;
         if walked_entries > 250_000 {
-            eprintln!(
-                "[arbiter-dom] warning: directory walk cap (250,000 entries) reached under {}; results may be incomplete",
-                root.display()
-            );
-            break;
+            return Err(DomError::Limit(root.to_owned(), "250,000 files"));
         }
         let path = entry.path();
         let ext = path
@@ -367,44 +370,19 @@ fn load_directory(root: &Path) -> Result<ProjectGraph, DomError> {
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        if matches!(ext.as_str(), "blink" | "zap" | "luau" | "lua") {
-            parsed_sources += 1;
-            if parsed_sources > 25_000 {
-                eprintln!(
-                    "[arbiter-dom] warning: source file cap (25,000 Luau/Blink/Zap files) reached under {}; results may be incomplete",
-                    root.display()
-                );
-                break;
-            }
-        }
-
-        if ext == "blink" {
-            if let Ok(source) = read_source_lossy(path) {
-                blink_files.push(BlinkFile {
-                    path: path.to_path_buf(),
-                    source,
-                });
-            }
+        if !matches!(ext.as_str(), "blink" | "zap" | "luau" | "lua") {
             continue;
         }
-
-        if ext == "zap" {
-            if let Ok(source) = read_source_lossy(path) {
-                zap_files.push(BlinkFile {
-                    path: path.to_path_buf(),
-                    source,
-                });
-            }
+        parsed_sources += 1;
+        if parsed_sources > 25_000 {
+            return Err(DomError::Limit(root.to_owned(), "25,000 source files"));
+        }
+        let source = read_source_lossy(path)?;
+        if ext == "blink" || ext == "zap" {
+            let files = if ext == "blink" { &mut blink_files } else { &mut zap_files };
+            files.push(BlinkFile { path: path.to_owned(), source });
             continue;
         }
-
-        if ext != "luau" && ext != "lua" {
-            continue;
-        }
-
-        let Ok(source) = read_source_lossy(path) else {
-            continue;
-        };
         let rel = path.strip_prefix(root).unwrap_or(path);
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         let name = path
