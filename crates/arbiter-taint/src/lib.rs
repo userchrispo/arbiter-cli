@@ -219,7 +219,7 @@ pub fn all_rules() -> Vec<RuleMetadata> {
             name: "Server secret or webhook exposed in ReplicatedStorage",
             category: "Secrets",
             severity: Severity::Critical,
-            summary: "Webhook URL, Open Cloud key, or private token lives in client-replicated storage where any client can dump it.",
+            summary: "Webhook URL, Open Cloud key or private token lives in client-replicated storage, or a .ROBLOSECURITY cookie appears in any script.",
         },
         RuleMetadata {
             id: "ARB-011",
@@ -254,7 +254,7 @@ pub fn all_rules() -> Vec<RuleMetadata> {
             name: "DataStoreService key injection or unguarded save",
             category: "DataStore",
             severity: Severity::High,
-            summary: "Remote handler builds a DataStore key from untrusted client strings without player.UserId scoping or calls SetAsync without pcall.",
+            summary: "Remote handler builds a DataStore key from a client argument without player.UserId scoping or an allowlist, or calls SetAsync without pcall.",
         },
         RuleMetadata {
             id: "ARB-016",
@@ -277,9 +277,46 @@ pub fn all_rules() -> Vec<RuleMetadata> {
             severity: Severity::Critical,
             summary: "Server remote mutates state across a yielding call (GetAsync/SetAsync/UpdateAsync/TeleportAsync/task.wait) without a per-player lock and post-yield Profile:IsActive()/player.Parent re-check.",
         },
+        RuleMetadata {
+            id: "ARB-019",
+            name: "Client-authoritative damage or health change",
+            category: "Combat",
+            severity: Severity::High,
+            summary: "Remote handler passes a client-chosen amount to TakeDamage/Health, or damages a client-chosen Humanoid without a server distance or raycast check.",
+        },
+        RuleMetadata {
+            id: "ARB-020",
+            name: "Remote acts on an unverified client-supplied Instance",
+            category: "Authorization",
+            severity: Severity::High,
+            summary: "Handler destroys, kicks, reparents or edits an Instance passed by the client without IsDescendantOf/ownership checks or a server-side permission gate.",
+        },
+        RuleMetadata {
+            id: "ARB-021",
+            name: "Multiple ProcessReceipt callbacks",
+            category: "Economy",
+            severity: Severity::High,
+            summary: "More than one assignment to MarketplaceService.ProcessReceipt; only the last one runs, so products handled by the others are charged but never granted.",
+        },
+        RuleMetadata {
+            id: "ARB-022",
+            name: "Remote-controlled require or asset load",
+            category: "Code Execution",
+            severity: Severity::Critical,
+            summary: "A remote argument reaches require(), InsertService:LoadAsset(), loadstring() or GetObjects(), so the client chooses which code the server runs.",
+        },
+        RuleMetadata {
+            id: "ARB-023",
+            name: "Unvalidated client data relayed with FireAllClients",
+            category: "Trust Boundary",
+            severity: Severity::Medium,
+            summary: "Handler rebroadcasts a client argument to every client without type or content validation (advisory).",
+        },
     ]
 }
 
+mod handler_rules;
+mod scope;
 mod waivers;
 
 pub fn scan_project(graph: &ProjectGraph) -> ScanReport {
@@ -310,11 +347,23 @@ pub fn scan_project_with_diff(
     let mut findings = Vec::new();
     let mut waived_findings = Vec::new();
     let mut raw = Vec::new();
+    let facts = ProjectFacts {
+        process_receipt_assignments: graph
+            .scripts
+            .iter()
+            .filter(|s| !s.disabled && s.exec_context != ExecContext::Client && s.source.contains("ProcessReceipt"))
+            .map(|s| {
+                let clean = strip_comments_preserving_lines(&s.source);
+                let lines: Vec<&str> = clean.lines().collect();
+                process_receipt_assignment_lines(&lines).len()
+            })
+            .sum(),
+    };
     for script in &graph.scripts {
         if script.disabled {
             continue;
         }
-        analyze_script(script, graph, &mut raw);
+        analyze_script(script, graph, &facts, &mut raw);
         waivers::apply(&script.source, today, &mut raw, &mut findings, &mut waived_findings);
     }
 
@@ -493,27 +542,6 @@ fn strip_comments_preserving_lines(source: &str) -> String {
     out
 }
 
-fn extract_first_handler_client_params(src: &str) -> Vec<String> {
-    if let Some(pos) = src.find("function(") {
-        let rest = &src[pos + "function(".len()..];
-        if let Some(end) = rest.find(')') {
-            return rest[..end]
-                .split(',')
-                .skip(1) // skip `player`
-                .filter_map(|p| {
-                    let name = p.split(':').next()?.trim();
-                    if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                        Some(name.to_string())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-        }
-    }
-    Vec::new()
-}
-
 fn extract_first_call_arg(line: &str, call_prefix: &str) -> Option<String> {
     let pos = line.find(call_prefix)?;
     let after = &line[pos + call_prefix.len()..];
@@ -525,44 +553,6 @@ fn extract_first_call_arg(line: &str, call_prefix: &str) -> Option<String> {
     } else {
         None
     }
-}
-
-fn find_enclosing_handler_start(lines: &[&str], target_idx: usize) -> usize {
-    let start = target_idx.min(lines.len().saturating_sub(1));
-    for i in (0..=start).rev() {
-        let line = lines[i];
-        if line.contains(".OnServerEvent")
-            || line.contains(".OnServerInvoke")
-            || line.contains(".Triggered")
-            || line.contains(".MouseClick")
-            || line.contains(".listen(")
-            || line.contains(".SetCallback(")
-        {
-            return i;
-        }
-    }
-    0
-}
-
-fn extract_enclosing_handler_client_params(lines: &[&str], target_idx: usize) -> Vec<String> {
-    let start = target_idx.min(lines.len().saturating_sub(1));
-    for i in (0..=start).rev() {
-        let line = lines[i];
-        let is_handler = line.contains(".OnServerEvent")
-            || line.contains(".OnServerInvoke")
-            || line.contains(".Triggered")
-            || line.contains(".MouseClick")
-            || line.contains(".listen(")
-            || line.contains(".SetCallback(");
-        if is_handler {
-            let slice = lines[i..=start].join("\n");
-            let params = extract_first_handler_client_params(&slice);
-            if !params.is_empty() {
-                return params;
-            }
-        }
-    }
-    extract_first_handler_client_params(&lines.join("\n"))
 }
 
 fn strip_string_literals_for_code_scan(line: &str) -> String {
@@ -619,11 +609,37 @@ fn contains_ident(code: &str, ident: &str) -> bool {
     false
 }
 
-fn analyze_script(script: &ScriptUnit, graph: &ProjectGraph, findings: &mut Vec<Finding>) {
-    // Parse once, on the first finding. Drop the AST before a large report
-    // accumulates, and never construct one for scripts without findings.
-    let verified = std::cell::LazyCell::new(|| full_moon::parse(&script.source).is_ok());
-    let ast_verified = || *verified;
+/// Facts that need every script in the scanned scope.
+#[derive(Default)]
+struct ProjectFacts {
+    process_receipt_assignments: usize,
+}
+
+fn process_receipt_assignment_lines(lines: &[&str]) -> Vec<usize> {
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| {
+            let code = strip_string_literals_for_code_scan(l);
+            code.find("ProcessReceipt").is_some_and(|p| {
+                let rest = code[p + "ProcessReceipt".len()..].trim_start();
+                rest.starts_with('=') && !rest.starts_with("==")
+            })
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn analyze_script(
+    script: &ScriptUnit,
+    graph: &ProjectGraph,
+    facts: &ProjectFacts,
+    findings: &mut Vec<Finding>,
+) {
+    // Parse at most once: handler discovery and the AST check share the tree.
+    // Scripts without findings or client entry points never build one.
+    let ast = std::cell::LazyCell::new(|| full_moon::parse(&script.source).ok());
+    let ast_verified = || ast.is_some();
     let cleaned;
     let clean_script = if script.source.contains("--") {
         cleaned = ScriptUnit {
@@ -651,22 +667,30 @@ fn analyze_script(script: &ScriptUnit, graph: &ProjectGraph, findings: &mut Vec<
         || clean_script.exec_context == ExecContext::Client
     {
         check_replicated_secrets(clean_script, &lines, ast_verified, findings);
+    } else {
+        check_session_cookie(clean_script, &lines, ast_verified, findings);
     }
 
     // Server & shared module checks
     if clean_script.exec_context != ExecContext::Client {
         let src = &clean_script.source;
         let remote = has_remote_entry(src);
+        if has_client_entry(src, remote) && !scope::entries_take_no_client_args(&lines) {
+            let handlers = match &*ast {
+                Some(tree) => scope::discover(tree),
+                None => scope::discover_textual(&lines),
+            };
+            check_handlers(clean_script, graph, &lines, &handlers, ast_verified(), findings);
+        }
         if remote {
-            if !has_custom_sanitizer(src, &graph.config.sanitizers) {
-                check_economy_nan(clean_script, &lines, ast_verified, findings);
-                check_utf8_datastore(clean_script, &lines, ast_verified, findings);
-            }
             check_race_condition(clean_script, &lines, ast_verified, findings);
             check_missing_distance(clean_script, &lines, ast_verified, findings);
         }
         if src.contains("ProcessReceipt") {
             check_process_receipt(clean_script, &lines, ast_verified, findings);
+            if facts.process_receipt_assignments > 1 {
+                check_duplicate_receipt(clean_script, &lines, facts, ast_verified, findings);
+            }
         }
         if src.contains(":InvokeClient(") {
             check_invoke_client(clean_script, &lines, ast_verified, findings);
@@ -677,7 +701,6 @@ fn analyze_script(script: &ScriptUnit, graph: &ProjectGraph, findings: &mut Vec<
         if remote {
             check_network_owner(clean_script, &lines, ast_verified, findings);
             check_buffer_bounds(clean_script, &lines, ast_verified, findings);
-            check_cframe_nan(clean_script, &lines, ast_verified, findings);
         }
         check_shared_table_race(clean_script, &lines, ast_verified, findings);
         check_memory_store_race(clean_script, &lines, ast_verified, findings);
@@ -694,12 +717,60 @@ fn analyze_script(script: &ScriptUnit, graph: &ProjectGraph, findings: &mut Vec<
     }
 }
 
+/// Runs the per-handler rules. Guards only count inside the handler that
+/// owns the sink, and taint follows `local` aliases of client parameters.
+fn check_handlers(
+    script: &ScriptUnit,
+    graph: &ProjectGraph,
+    lines: &[&str],
+    handlers: &[scope::Handler],
+    ast_verified: bool,
+    findings: &mut Vec<Finding>,
+) {
+    use handler_rules as hr;
+    let src = &script.source;
+    let sanitized = has_custom_sanitizer(src, &graph.config.sanitizers);
+    // A utf8.len() helper defined outside every handler (e.g. a shared
+    // validateString function) is assumed to guard the handlers that save.
+    let file_utf8_helper = lines.iter().enumerate().any(|(i, l)| {
+        l.contains("utf8.len(") && !handlers.iter().any(|h| h.contains(i))
+    });
+    let emit = hr::Emit { script, lines, ast_verified };
+    for handler in handlers.iter().filter(|h| !h.params.is_empty()) {
+        let view = hr::View::new(handler, lines);
+        if !sanitized {
+            hr::economy_nan(&view, &emit, findings);
+            hr::utf8_datastore(&view, &emit, file_utf8_helper, findings);
+            hr::cframe_nan(&view, &emit, findings);
+        }
+        hr::datastore_key_injection(&view, &emit, findings);
+        hr::client_damage(&view, &emit, findings);
+        hr::unverified_instance(&view, &emit, findings);
+        hr::remote_code_loading(&view, &emit, findings);
+        hr::unvalidated_broadcast(&view, &emit, findings);
+    }
+}
+
+/// Any entry point that hands a function client-controlled arguments.
+/// `remote` is `has_remote_entry(src)`, which already covers ClickDetector
+/// and prompt-hold events.
+fn has_client_entry(src: &str, remote: bool) -> bool {
+    remote
+        || src.contains(".Triggered")
+        || src.contains(".RightMouseClick")
+        || src.contains(".PromptButtonHoldEnded")
+}
+
 fn has_remote_entry(src: &str) -> bool {
     src.contains(".OnServerEvent")
         || src.contains(".OnServerInvoke")
         || src.contains(".Client:")
         || src.contains(".listen(")
         || src.contains(".SetCallback(")
+        // ClickDetector and prompt hold events get no server-side checks.
+        || src.contains(".MouseClick")
+        || src.contains(".PromptButtonHoldBegan")
+        || src.contains(".TriggerEnded")
 }
 
 fn mask_to_labels(mask: TaintMask) -> Vec<String> {
@@ -734,188 +805,18 @@ fn has_custom_sanitizer(src: &str, custom_sanitizers: &[String]) -> bool {
         .any(|s| !s.is_empty() && src.contains(&format!("{}(", s)))
 }
 
-fn check_economy_nan(
-    script: &ScriptUnit,
-    lines: &[&str],
-    ast_verified: impl Fn() -> bool,
-    findings: &mut Vec<Finding>,
-) {
-    let src = &script.source;
-
-    let sink_line = lines.iter().position(|l| {
-        let low = l.to_ascii_lowercase();
-        (low.contains("coins") || low.contains("gems") || low.contains("cash") || low.contains("gold") || low.contains("inventory.grant") || low.contains("price *"))
-            && (low.contains("-=") || low.contains("+=") || low.contains("*") || low.contains("grant"))
-    });
-    let Some(idx) = sink_line else { return };
-
-    let cparams = extract_enclosing_handler_client_params(lines, idx);
-    let strip_brackets = |s: &str| -> String {
-        let mut out = String::with_capacity(s.len());
-        let mut depth = 0usize;
-        for ch in s.chars() {
-            match ch {
-                '[' => depth += 1,
-                ']' => depth = depth.saturating_sub(1),
-                _ if depth == 0 => out.push(ch),
-                _ => {}
-            }
-        }
-        out
-    };
-    let sink_no_idx = strip_brackets(lines[idx]);
-    let target_param: Option<String> = cparams
-        .iter()
-        .find(|p| contains_ident(&sink_no_idx, p))
-        .or_else(|| {
-            cparams.iter().find(|p| {
-                lines.iter().any(|l| {
-                    let clean_l = strip_brackets(l);
-                    contains_ident(&clean_l, p)
-                        && (clean_l.contains('*')
-                            || clean_l.contains("-=")
-                            || clean_l.contains("+=")
-                            || clean_l.contains("<= 0")
-                            || clean_l.contains("< 1"))
-                })
-            })
+/// True when an identifier in `src` names a lock, debounce or in-flight flag.
+/// Identifier matching keeps words like `unlockedRewards` or `blockList`
+/// from counting as a lock.
+fn has_lock_identifier(src: &str) -> bool {
+    src.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map(|w| w.to_ascii_lowercase())
+        .any(|w| {
+            ["debounce", "inflight", "in_flight", "processing", "busy", "mutex", "cooldown"]
+                .iter()
+                .any(|k| w.contains(k))
+                || (w.contains("lock") && !["unlock", "block", "clock"].iter().any(|k| w.contains(k)))
         })
-        .or_else(|| cparams.last())
-        .cloned();
-
-    let mut mask = TaintMask::UNTRUSTED_TYPE
-        | TaintMask::MAY_BE_NAN
-        | TaintMask::MAY_BE_INF
-        | TaintMask::MAY_BE_NEGATIVE
-        | TaintMask::MAY_BE_FRACTIONAL;
-
-    if src.contains("typeof(") && src.contains("\"number\"") {
-        mask.remove(TaintMask::UNTRUSTED_TYPE);
-    }
-    let compact: String = src.chars().filter(|c| !c.is_whitespace()).collect();
-    let has_param_nan = target_param
-        .as_deref()
-        .map(|p| compact.contains(&format!("{p}~={p}")) || compact.contains(&format!("{p}=={p}")))
-        .unwrap_or(false);
-    if has_param_nan
-        || src.contains("~= qty")
-        || src.contains("~= amount")
-        || src.contains("~= count")
-        || src.contains("math.isnan")
-        || src.contains("math.isfinite")
-        || src.contains("x ~= x")
-    {
-        mask.remove(TaintMask::MAY_BE_NAN);
-    }
-    if src.contains("math.huge")
-        || src.contains("math.isfinite")
-        || src.contains("math.clamp")
-        || src.contains("> 99")
-        || src.contains("> 100")
-    {
-        mask.remove(TaintMask::MAY_BE_INF);
-    }
-    if src.contains("<= 0") || src.contains("< 1") {
-        mask.remove(TaintMask::MAY_BE_NEGATIVE);
-    }
-    if src.contains("math.floor(") {
-        mask.remove(TaintMask::MAY_BE_FRACTIONAL);
-    }
-
-    if mask.contains(TaintMask::MAY_BE_NAN) || mask.contains(TaintMask::UNTRUSTED_TYPE) {
-        // Point to the naive guard line ONLY within the enclosing handler, else the sink line
-        let handler_start = find_enclosing_handler_start(lines, idx);
-        let report_idx = lines[handler_start..=idx]
-            .iter()
-            .position(|l| l.contains("<= 0") && !l.contains("typeof("))
-            .map(|rel| handler_start + rel)
-            .unwrap_or(idx);
-        findings.push(Finding {
-            rule_id: "ARB-001".into(),
-            title: "NaN / math.huge shop quantity bypass".into(),
-            category: "Economy".into(),
-            severity: Severity::Critical,
-            confidence: Confidence::HighStatic,
-            roblox_path: script.roblox_path.clone(),
-            disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
-            line: report_idx + 1,
-            target_param: target_param.clone(),
-            code_excerpt: lines[report_idx].trim().to_string(),
-            message: "Untrusted numeric argument reaches currency/inventory math without NaN (qty ~= qty) and typeof(qty) == \"number\" checks.".into(),
-            remediation: "Guard with: if typeof(qty) ~= \"number\" or qty ~= qty or qty <= 0 or qty > 99 or math.floor(qty) ~= qty then return end".into(),
-            remaining_taint: mask_to_labels(mask),
-            ast_verified: ast_verified(),
-        });
-    }
-}
-
-fn check_utf8_datastore(
-    script: &ScriptUnit,
-    lines: &[&str],
-    ast_verified: impl Fn() -> bool,
-    findings: &mut Vec<Finding>,
-) {
-    let src = &script.source;
-    let has_ds_write = lines.iter().position(|l| {
-        l.contains(":SetAsync(")
-            || l.contains(":UpdateAsync(")
-            || (l.contains("Profile.Data") && l.contains('='))
-            || (l.contains("profile.Data") && l.contains(".Name"))
-    });
-    let Some(idx) = has_ds_write else { return };
-
-    let cparams = extract_enclosing_handler_client_params(lines, idx);
-    let is_likely_string_param = |p: &str| -> bool {
-        let lp = p.to_ascii_lowercase();
-        let typed_string = src.contains(&format!("{p}: string")) || src.contains(&format!("{p} : string"));
-        let typeof_string = (src.contains(&format!("typeof({p})")) || src.contains(&format!("type({p})")))
-            && src.contains("\"string\"");
-        let name_hint = lp.contains("name")
-            || lp.contains("bio")
-            || lp.contains("title")
-            || lp.contains("label")
-            || lp.contains("text")
-            || lp.contains("msg")
-            || lp.contains("message")
-            || lp.contains("desc")
-            || lp.contains("note")
-            || lp.contains("str")
-            || lp.contains("chat")
-            || lp.contains("tag")
-            || lp.contains("nick")
-            || lp.contains("pet");
-        typed_string || typeof_string || name_hint
-    };
-    let target_param = cparams
-        .iter()
-        .rev()
-        .find(|p| contains_ident(lines[idx], p) && is_likely_string_param(p))
-        .cloned();
-
-    let handles_string = target_param.is_some()
-        || src.contains("\"string\"")
-        || src.to_ascii_lowercase().contains("name")
-        || src.to_ascii_lowercase().contains("bio")
-        || src.to_ascii_lowercase().contains("title");
-
-    if handles_string && !src.contains("utf8.len(") {
-        findings.push(Finding {
-            rule_id: "ARB-002".into(),
-            title: "Invalid UTF-8 DataStore rollback duplication".into(),
-            category: "DataStore".into(),
-            severity: Severity::Critical,
-            confidence: Confidence::HighStatic,
-            roblox_path: script.roblox_path.clone(),
-            disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
-            line: idx + 1,
-            code_excerpt: lines[idx].trim().to_string(),
-            target_param,
-            message: "Client-controlled string reaches DataStore persistence without utf8.len() validation; invalid bytes force SetAsync to fail and can roll back traded items.".into(),
-            remediation: "Validate strings before saving: if typeof(str) ~= \"string\" or not utf8.len(str) or #str > 24 then return end".into(),
-            remaining_taint: mask_to_labels(TaintMask::INVALID_UTF8 | TaintMask::UNBOUNDED_LEN),
-            ast_verified: ast_verified(),
-        });
-    }
 }
 
 fn check_race_condition(
@@ -930,12 +831,7 @@ fn check_race_condition(
     let yield_line = lines
         .iter()
         .position(|l| l.contains("task.wait(") || l.contains(":UpdateAsync(") || l.contains(":SetAsync("));
-    let has_lock = low.contains("debounce")
-        || low.contains("inflight")
-        || low.contains("in_flight")
-        || low.contains("locks[")
-        || low.contains("processing[")
-        || low.contains("locked");
+    let has_lock = has_lock_identifier(src);
 
     if is_trade_or_claim && !has_lock {
         if let Some(idx) = yield_line {
@@ -1000,30 +896,57 @@ fn check_backdoors(
     ast_verified: impl Fn() -> bool,
     findings: &mut Vec<Finding>,
 ) {
+    // `local id = 4891230123` followed by `require(id)` hides the asset id.
+    let numeric_locals: Vec<String> = if !script.source.contains("require(") {
+        Vec::new()
+    } else {
+        lines
+        .iter()
+        .filter_map(|l| {
+            let rest = l.trim().strip_prefix("local ")?;
+            let (name, value) = rest.split_once('=')?;
+            let digits = value.trim();
+            (digits.len() >= 5 && digits.bytes().all(|b| b.is_ascii_digit() || b == b'_'))
+                .then(|| name.split(':').next().unwrap_or("").trim().to_string())
+        })
+        .filter(|n| !n.is_empty())
+        .collect()
+    };
+    // One file-level search; per-line substring searches dominate on large
+    // data modules.
+    let bare_builtin_refs = script.source.contains("fenv") || script.source.contains("loadstring");
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         if trimmed.starts_with("--") {
             continue;
         }
-        // All signatures below require a call, bracket access or escape sequence.
-        if !trimmed.contains(['(', '[', '\\']) {
+        // All signatures below require a call, bracket access, escape
+        // sequence or a bare reference to an environment/loader builtin.
+        if !trimmed.contains(['(', '[', '\\'])
+            && !(bare_builtin_refs && (trimmed.contains("fenv") || trimmed.contains("loadstring")))
+        {
             continue;
         }
         let code_only = strip_string_literals_for_code_scan(trimmed);
         let code_compact: String = code_only.chars().filter(|c| !c.is_whitespace()).collect();
         let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
         let low = compact.to_ascii_lowercase();
-        let suspicious_getfenv = code_compact.contains("getfenv(")
-            || code_compact.contains("setfenv(")
+        let suspicious_getfenv = contains_ident(&code_only, "getfenv")
+            || contains_ident(&code_only, "setfenv")
             || low.contains("[\"getfenv\"]")
             || low.contains("['getfenv']");
-        let suspicious_loadstring = code_compact.contains("loadstring(");
+        let suspicious_loadstring = contains_ident(&code_only, "loadstring");
+        // string.reverse() obfuscation: "gnirtsdaol", "vnefteg", "eriuqer".
         let suspicious_byte_escape = trimmed.contains("\\114\\101\\113")
             || low.contains("\\x72\\x65\\x71")
-            || code_compact.contains("string.char(114,101,113");
+            || code_compact.contains("string.char(114,101,113")
+            || ["gnirtsdaol", "vnefteg", "vneftes", "eriuqer"].iter().any(|r| low.contains(r));
         let suspicious_insert =
             code_compact.contains("InsertService:LoadAsset(") || code_compact.contains(":LoadAsset(");
-        let suspicious_numeric_require = has_numeric_require(&code_only);
+        let suspicious_numeric_require = has_numeric_require(&code_only)
+            || numeric_locals
+                .iter()
+                .any(|n| code_compact.contains(&format!("require({n})")));
 
         if suspicious_getfenv
             || suspicious_loadstring
@@ -1108,6 +1031,38 @@ fn check_process_receipt(
     }
 }
 
+/// ARB-021: Roblox keeps only the last ProcessReceipt assignment, so the other
+/// callbacks silently stop granting the products they handle.
+fn check_duplicate_receipt(
+    script: &ScriptUnit,
+    lines: &[&str],
+    facts: &ProjectFacts,
+    ast_verified: impl Fn() -> bool,
+    findings: &mut Vec<Finding>,
+) {
+    for idx in process_receipt_assignment_lines(lines) {
+        findings.push(Finding {
+            rule_id: "ARB-021".into(),
+            title: "Multiple ProcessReceipt callbacks".into(),
+            category: "Economy".into(),
+            severity: Severity::High,
+            confidence: Confidence::HighStatic,
+            roblox_path: script.roblox_path.clone(),
+            disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
+            line: idx + 1,
+            target_param: None,
+            code_excerpt: lines[idx].trim().to_string(),
+            message: format!(
+                "ProcessReceipt is assigned {} times in the scanned scope; only the last assignment to run is kept, so products handled by the other callbacks are charged but never granted.",
+                facts.process_receipt_assignments
+            ),
+            remediation: "Keep exactly one ProcessReceipt callback on the server and dispatch by receiptInfo.ProductId to per-product grant handlers.".into(),
+            remaining_taint: vec!["LOST_RECEIPT_HANDLER".into()],
+            ast_verified: ast_verified(),
+        });
+    }
+}
+
 fn check_invoke_client(
     script: &ScriptUnit,
     lines: &[&str],
@@ -1145,7 +1100,14 @@ fn check_teleport_data(
     if src.contains(":GetAsync(") && (src.contains("TransferStore") || src.contains("MemoryStore")) {
         return;
     }
-    if let Some(idx) = lines.iter().position(|l| !l.trim().starts_with("--") && l.contains("TeleportData")) {
+    // Sending data with TeleportOptions:SetTeleportData is fine; trusting
+    // what arrives through GetJoinData() on the destination server is not.
+    if let Some(idx) = lines.iter().position(|l| {
+        !l.trim().starts_with("--")
+            && l.contains("TeleportData")
+            && !l.contains("SetTeleportData")
+            && (l.contains("GetJoinData") || l.contains(".TeleportData"))
+    }) {
         findings.push(Finding {
             rule_id: "ARB-008".into(),
             title: "Client-spoofable TeleportData trust".into(),
@@ -1216,7 +1178,8 @@ fn check_replicated_secrets(
             continue;
         }
         let low = trimmed.to_ascii_lowercase();
-        if low.contains("discord.com/api/webhooks/")
+        if low.contains(ROBLOSECURITY_MARKER)
+            || low.contains("discord.com/api/webhooks/")
             || low.contains("x-api-key")
             || low.contains("rbx-api-key")
             || low.contains("bearer ")
@@ -1240,6 +1203,46 @@ fn check_replicated_secrets(
             break;
         }
     }
+}
+
+/// Every .ROBLOSECURITY cookie value starts with this warning banner.
+const ROBLOSECURITY_MARKER: &str = "_|warning:-do-not-share-this.";
+
+/// ARB-010 outside replicated storage: an account session cookie in source is
+/// a full account takeover for anyone who reads the place file.
+fn check_session_cookie(
+    script: &ScriptUnit,
+    lines: &[&str],
+    ast_verified: impl Fn() -> bool,
+    findings: &mut Vec<Finding>,
+) {
+    // Roblox writes the banner in upper case; search the file once before
+    // lowercasing individual lines.
+    if !script.source.contains("DO-NOT-SHARE-THIS") && !script.source.contains("do-not-share-this") {
+        return;
+    }
+    let Some(idx) = lines
+        .iter()
+        .position(|l| l.to_ascii_lowercase().contains(ROBLOSECURITY_MARKER))
+    else {
+        return;
+    };
+    findings.push(Finding {
+        rule_id: "ARB-010".into(),
+        title: "Roblox account session cookie embedded in a script".into(),
+        category: "Secrets".into(),
+        severity: Severity::Critical,
+        confidence: Confidence::HighStatic,
+        roblox_path: script.roblox_path.clone(),
+        disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
+        line: idx + 1,
+        target_param: None,
+        code_excerpt: "<redacted .ROBLOSECURITY cookie>".into(),
+        message: "A .ROBLOSECURITY cookie grants full access to the account that issued it; anyone with the place file or a collaborator seat can read it.".into(),
+        remediation: "Revoke the session immediately (log out of all sessions), remove the cookie, and use Open Cloud API keys stored with HttpService:GetSecret() instead.".into(),
+        remaining_taint: vec!["CLIENT_VISIBLE_SECRET".into()],
+        ast_verified: ast_verified(),
+    });
 }
 
 fn check_buffer_bounds(
@@ -1266,38 +1269,6 @@ fn check_buffer_bounds(
                 message: "Handler calls buffer.read* on a client payload without verifying typeof(buf) == \"buffer\" and buffer.len(buf), enabling OOB server errors.".into(),
                 remediation: "Validate typeof(buf) == \"buffer\" and buffer.len(buf) >= expectedBytes before reading.".into(),
                 remaining_taint: vec!["UNBOUNDED_BUFFER".into()],
-                ast_verified: ast_verified(),
-            });
-        }
-    }
-}
-
-fn check_cframe_nan(
-    script: &ScriptUnit,
-    lines: &[&str],
-    ast_verified: impl Fn() -> bool,
-    findings: &mut Vec<Finding>,
-) {
-    let src = &script.source;
-    if let Some(idx) = lines.iter().position(|l| {
-        !l.trim().starts_with("--") && (l.contains(":PivotTo(") || l.contains(".CFrame ="))
-    }) {
-        let checks_finite = src.contains("~= ") && (src.contains(".X") || src.contains("math.huge"));
-        if !checks_finite && (src.contains("targetPos") || src.contains("targetCFrame") || src.contains("pos")) {
-            findings.push(Finding {
-                rule_id: "ARB-012".into(),
-                title: "Unvalidated CFrame/Vector3 NaN propagation".into(),
-                category: "Physics".into(),
-                severity: Severity::High,
-            confidence: Confidence::HighStatic,
-            roblox_path: script.roblox_path.clone(),
-                disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
-                line: idx + 1,
-                code_excerpt: lines[idx].trim().to_string(),
-            target_param: None,
-                message: "Client-supplied Vector3/CFrame is applied to server transforms without verifying all components are finite (non-NaN, non-Inf).".into(),
-                remediation: "Validate typeof(pos) == \"Vector3\" and pos == pos and math.abs(pos.X) < 1e4 before applying transforms.".into(),
-                remaining_taint: mask_to_labels(TaintMask::MAY_BE_NAN | TaintMask::MAY_BE_INF),
                 ast_verified: ast_verified(),
             });
         }
@@ -1503,12 +1474,7 @@ fn check_yield_hazard_toctou(
         return;
     }
 
-    let low = src.to_ascii_lowercase();
-    let has_lock = low.contains("inflight")
-        || low.contains("in_flight")
-        || low.contains("debounce")
-        || low.contains("locks[")
-        || low.contains("processing[");
+    let has_lock = has_lock_identifier(src);
     let has_post_yield_liveness = lines[y_idx..].iter().any(|l| {
         l.contains(":IsActive()") || l.contains("player.Parent") || l.contains("Players:GetPlayerByUserId")
     });

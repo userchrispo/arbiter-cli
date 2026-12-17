@@ -1,6 +1,6 @@
 # Arbiter CLI
 
-Arbiter checks Roblox projects against 18 security rules, explains each finding,
+Arbiter checks Roblox projects against 23 security rules, explains each finding,
 and previews Luau fixes. Scan a script, a Rojo directory, or a Roblox place or
 model file. Use human-readable output for local review, JSON for automation,
 or SARIF 2.1.0 for CI.
@@ -30,6 +30,29 @@ demo_dir=$(mktemp -d)
 For editor integration, configure your MCP client to launch
 `./target/debug/arbiter mcp` from the repository root. It communicates over
 standard input and output. No web server is required.
+
+## How findings are scoped
+
+Rules that follow client input run once per client-reachable handler:
+`OnServerEvent`, `OnServerInvoke`, Knit `Service.Client` methods, ByteNet
+`listen`, Zap `SetCallback`, ClickDetector and ProximityPrompt events.
+Arbiter finds these handlers in the `full_moon` syntax tree, including named
+functions passed to `:Connect(onBuy)`. A guard counts only when it sits in
+the handler that owns the sink. Taint follows `local` aliases, such as
+`local total = qty * price`. Indexing a server table with a client key
+(`Catalog[itemId]`) yields server data. Scripts that fail to parse fall back
+to a line-based handler split. `arbiter rules` lists every rule.
+
+Rules ARB-019 to ARB-023 follow the Creator Hub guidance on
+[securing the client-server boundary](https://create.roblox.com/docs/scripting/security/client-server-boundary)
+and [third-party assets](https://create.roblox.com/docs/scripting/security/third-party-vulnerabilities).
+They cover client-chosen damage, client-supplied Instances acted on without
+an `IsDescendantOf` or permission check, competing `ProcessReceipt`
+callbacks (only one script may set it), remote-controlled `require` or
+`LoadAsset`, and unvalidated `FireAllClients` relays (advisory).
+ARB-010 also reports a `.ROBLOSECURITY` cookie in any script and redacts it
+from the report. ARB-021 sees only the scripts in the scanned scope, so a
+`--diff` scan misses a competing callback in an unchanged file.
 
 ## Reviewing a change
 
@@ -134,7 +157,7 @@ regression thresholds.
 | :--- | :--- | :--- |
 | `arbiter-dom` | `crates/arbiter-dom` | Parses binary `.rbxl`/`.rbxm` (`rbx_binary 3.0.1`), XML `.rbxlx`/`.rbxmx` (`rbx_xml 3.0.1`), Rojo directories, and `.luau` scripts into `ProjectGraph` |
 | `arbiter-adapters` | `crates/arbiter-adapters` | Discovers Raw `RemoteEvent`/`RemoteFunction`, Blink `.blink` IDL, ByteNet, Knit Services, and Zap callbacks |
-| `arbiter-taint` | `crates/arbiter-taint` | `full_moon 3.0.0` Luau AST + `TaintMask` bitflag engine covering 18 Roblox security rules (`ARB-001`–`ARB-018`) + SARIF 2.1.0 output |
+| `arbiter-taint` | `crates/arbiter-taint` | `full_moon 3.0.0` Luau AST + `TaintMask` bitflag engine covering 23 Roblox security rules (`ARB-001`–`ARB-023`), per-handler scoping + SARIF 2.1.0 output |
 | `arbiter-patcher` | `crates/arbiter-patcher` | Lossless Luau patch generator with `full_moon` AST verification and unified diffs |
 | `arbiter-fuzzer` | `crates/arbiter-fuzzer` | Generates single-task batched Roblox Studio / Open Cloud Luau fuzzer harnesses (including schema-aware binary `buffer` mutations and 20x concurrency bursts) |
 | `arbiter-mcp` | `crates/arbiter-mcp` | JSON-RPC 2.0 stdio server for MCP clients, with tools including `scan_place`, `list_rules`, and `generate_patch` |

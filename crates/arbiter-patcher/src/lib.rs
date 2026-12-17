@@ -297,6 +297,11 @@ fn build_patched_source(source: &str, finding: &Finding) -> Option<String> {
                     "{indent}if typeof({param}) ~= \"buffer\" or buffer.len({param}) < 4 then return end"
                 );
         }
+        // Key injection needs a design change (UserId scoping or an
+        // allowlist), not a pcall wrapper.
+        "ARB-015" if finding.remaining_taint.iter().any(|t| t == "DATASTORE_KEY_INJECTION") => {
+            return None;
+        }
         "ARB-015" => {
             let trimmed = target_line.trim();
             if trimmed.contains(":SetAsync(")

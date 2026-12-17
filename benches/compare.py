@@ -55,10 +55,13 @@ def compare(opts, root):
             assert not expected['findings']
         samples = [[], []]
         binaries = [opts.before, opts.after]
+        # With --allow-output-change each binary must only agree with itself,
+        # for timing a deliberate rule change.
+        refs = [ref, scan(opts.after, path)[0] if opts.allow_output_change else ref]
         for i in range(opts.runs + 1):
             for j in (i % 2, 1 - i % 2):
                 data, metrics = scan(binaries[j], path)
-                assert data == ref, (path, binaries[j])
+                assert data == refs[j], (path, binaries[j])
                 if i:
                     samples[j].append(metrics)
         print(path.name, "wall_ms cpu_ms maxrss_KiB bytes")
@@ -68,12 +71,13 @@ def compare(opts, root):
         if opts.check:
             if after[1] > before[1] * 1.25 + 1 or after[2] > before[2] * 1.25 + 512:
                 regressions.append(path.name)
+        expected_after = json.loads(refs[1])
         data, _ = scan(opts.after, path, True)
-        assert json.loads(data) == expected
-        assert len(data) < len(ref)
+        assert json.loads(data) == expected_after
+        assert len(data) < len(refs[1])
         print("  compact bytes", len(data))
         if path in (plugin, clean):
-            warm = [repeated(b, path, expected, opts.runs) for b in binaries]
+            warm = [repeated(b, path, json.loads(r), opts.runs) for b, r in zip(binaries, refs)]
             print("  warm MCP ms", *(round(t, 3) for t in warm))
             if opts.check and warm[1] > warm[0] * 1.5 + 0.1:
                 regressions.append(path.name + " MCP")
@@ -87,6 +91,8 @@ if __name__ == "__main__":
     parser.add_argument("after", type=Path)
     parser.add_argument("--runs", type=int, default=7)
     parser.add_argument("--check", action="store_true", help="fail on large CPU, RSS or MCP regressions")
+    parser.add_argument("--allow-output-change", action="store_true",
+                        help="time binaries whose scan output differs on purpose")
     with tempfile.TemporaryDirectory() as directory:
         path_to_meter = Path(directory) / 'measure'
         subprocess.run(['cc', 'benches/measure.c', '-o', path_to_meter], check=True)
