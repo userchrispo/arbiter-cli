@@ -248,7 +248,7 @@ Arbiter scans untrusted free models, so a hostile script must not be able to cra
 
 ## 7. Rule catalogue
 
-Arbiter ships 23 rules. Thirteen are decided by the AST passes in Section 6, one by a provenance tracer, and nine by line-level heuristics that look for specific API patterns. The table lists every rule, its default severity and how it is decided. ARB-020 to ARB-023 were added on the evening of 11 December from the research in Section 2.2, and ARB-001, ARB-004 and ARB-006 were widened at the same time (Section 7.3).
+Arbiter ships 28 rules. Seventeen are decided by the AST passes in Section 6, one by a provenance tracer, one by a project-wide pass, and nine by line-level heuristics that look for specific API patterns. The table lists every rule, its default severity and how it is decided. ARB-020 to ARB-023 were added on the evening of 11 December from the research in Section 2.2, and ARB-001, ARB-004 and ARB-006 were widened at the same time (Section 7.3). ARB-024 to ARB-028 were added on 23 December from a second line of work, ported onto the AST engine, together with wider ARB-005 and ARB-010 checks.
 
 | Rule | What it catches | Severity | Decided by |
 | --- | --- | --- | --- |
@@ -256,12 +256,12 @@ Arbiter ships 23 rules. Thirteen are decided by the AST passes in Section 6, one
 | ARB-002 | A client string reaches a DataStore or ProfileStore write without `utf8.len` validation (invalid UTF-8 makes the save fail and enables rollback duplication) | Critical | AST taint |
 | ARB-003 | A trade, claim or reward handler yields (`task.wait`, DataStore call) before taking a per-player lock | Critical | AST structure |
 | ARB-004 | A pickup, chest or collect handler with no server distance check, or a ClickDetector click, prompt hold, DragDetector event or `Touched` that grants value without one. Medium advisory variant for sell, buy and claim handlers tied to a stall, NPC or pad | High / Medium | AST structure |
-| ARB-005 | Obfuscated loaders (`getfenv`, `loadstring`, byte-escaped `require`), `require(<asset id>)`, and `InsertService:LoadAsset` with ids that are not the game's own constants | Critical (Info for constant ids) | Heuristic + provenance tracer |
+| ARB-005 | Obfuscated loaders (`getfenv`, `loadstring`, byte-escaped or reversed names, bare `getfenv` references), `require(<asset id>)` also through a local, `InsertService:LoadAsset` with ids that are not the game's own constants, and a client value reaching `require`, `loadstring` or `GetObjects` | Critical (Info for constant ids) | Heuristic + provenance tracer + AST taint |
 | ARB-006 | A `ProcessReceipt` or `BindReceiptHandler` callback that never reads `PurchaseId`, or that returns `PurchaseGranted` after a failed or unchecked save | Critical | AST structure |
 | ARB-007 | The server calls `RemoteFunction:InvokeClient`, which a modified client can make hang forever | High | Heuristic |
 | ARB-008 | The server trusts `GetJoinData().TeleportData` for items, currency or permissions | High | Heuristic |
 | ARB-009 | `SetNetworkOwner` inside a remote handler with no distance or ownership check | High | Heuristic |
-| ARB-010 | A webhook URL, Open Cloud key or token stored in `ReplicatedStorage` | Critical | Heuristic |
+| ARB-010 | A webhook URL, Open Cloud key or token stored in `ReplicatedStorage`, or a `.ROBLOSECURITY` cookie in any script; the secret is redacted from the report | Critical | Heuristic |
 | ARB-011 | A client-supplied `buffer` is read without `typeof` and `buffer.len` checks | High | AST taint |
 | ARB-012 | A client Vector3 or CFrame reaches `PivotTo`, `MoveTo` or `CFrame` without finite-component checks | High | AST taint |
 | ARB-013 | Non-atomic `SharedTable` read-modify-write inside a desynchronized Parallel Luau Actor | High | Heuristic |
@@ -275,6 +275,11 @@ Arbiter ships 23 rules. Thirteen are decided by the AST passes in Section 6, one
 | ARB-021 | A client number sizes `string.rep`, `table.create`, `buffer.create` or a `for` loop with no upper bound, or a client table is walked by a recursive function with no depth limit | Medium | AST taint |
 | ARB-022 | A grant inside `PromptProductPurchaseFinished` or `PromptPurchaseFinished`, which do not prove a purchase; a game-pass grant in `PromptGamePassPurchaseFinished` with no `UserOwnsGamePassAsync` check is reported as High | Critical / High | AST structure |
 | ARB-023 | A client value saved without a type check, a client number saved without NaN and infinity checks, or a client-chosen key under saved data that is not looked up in a server table | High | AST taint |
+| ARB-024 | A client value sets the amount of `TakeDamage` or a `Health` write (even clamped), or a client-chosen Humanoid takes damage with no server hit check | High | AST taint |
+| ARB-025 | The server destroys, kicks, reparents or edits a client-chosen Instance with no location or permission check | High | AST taint |
+| ARB-026 | `ProcessReceipt` assigned in more than one server script, so only one callback ever runs | High | Project-wide |
+| ARB-027 | A client value rebroadcast with `FireAllClients` with no type check | Medium (Advisory) | AST taint |
+| ARB-028 | A client value picks a DataStore or MemoryStore key that is not tied to the sender's `UserId` or a server list | High | AST taint |
 
 Every finding carries a confidence (`HighStatic` or `Advisory`), an `ast_verified` flag, the client value it is about (`target_param`, such as `qty` or `payload.hits`), its `remaining_taint` labels and a fix hint. Inline waivers (`-- arbiter-ignore ARB-007: reason expires=2027-06-01`) silence a finding on their own line or the next one until the date passes.
 
@@ -353,7 +358,7 @@ On the demo place, the ARB-001 patch inserts one guard before the existing check
      if not item or qty <= 0 then return end
 ```
 
-Bounds come from `arbiter.toml` (`max_quantity`, `max_string_length`). ARB-019, ARB-020 to ARB-023 and the economy variant of ARB-004 get no automatic patch, because their fix is a design decision or depends on the game's own data.
+Bounds come from `arbiter.toml` (`max_quantity`, `max_string_length`). ARB-019, ARB-020 to ARB-028 and the economy variant of ARB-004 get no automatic patch, because their fix is a design decision or depends on the game's own data.
 
 ### 9.2 The fuzzer
 
@@ -473,6 +478,8 @@ The work described in this paper happened on 11 December 2026, in 77 commits on 
 | **Research** on exploits, engine facts, architecture and tooling |  |  |
 | Research rule fixes: ARB-001, 004, 006 widened; ARB-020 to ARB-023; validators, Rojo suffixes, Knit signals | `claude/integration` @ eae429f | 149 |
 | Luau runtime and `arbiter confirm`; `Confirmed` ledger status, merged | `claude/integration` @ 63a9d79 | 165 |
+| Main's 13 Dec work merged in: `--fail-on`, `--compact`, `--show-waived`, comment-only waivers, link-safe staged `patch --apply`, walk limits, MCP cache (23 Dec) | `claude/combine-main-vibrant` @ e212d0e | 172 |
+| Second line of work ported onto the AST: ARB-024 to ARB-028, remote `require` in ARB-005, hidden loaders, redacted session cookies in ARB-010 (23 Dec) | `claude/combine-main-vibrant` | 188 |
 
 One branch is still not in the integration branch: the later part of `claude/outcome-proximity-rules` (the `NeedsReview` status and ARB-019 through wrappers).
 

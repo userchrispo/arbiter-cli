@@ -22,6 +22,9 @@ outside the timed section.
 
 The harness compares default scan output byte for byte and parses compact JSON
 and MCP responses for equality. Run with Python assertions enabled.
+When a change alters findings or messages on purpose, add
+`--allow-output-change`: each binary must then agree only with its own
+output, and timings are still compared.
 `--check` flags median CPU above 1.25 times the reference plus 1 ms,
 RSS above 1.25 times plus 512 KiB, or warm MCP time above 1.5 times plus
 0.1 ms. These generous noise margins catch large regressions. Use the last

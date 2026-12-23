@@ -86,6 +86,18 @@ pub(crate) enum AstRule {
     Allocation,
     /// ARB-023: a client value or key stored in saved data without a type check.
     SaveValue,
+    /// ARB-024: the client sets a damage or health amount, or picks the victim with no
+    /// server-side hit check.
+    Damage,
+    /// ARB-025: the server destroys, kicks, reparents or edits an Instance the client
+    /// chose, with no location or permission check.
+    ClientInstance,
+    /// ARB-005: the client chooses the module or asset the server loads.
+    CodeLoad,
+    /// ARB-027 (advisory): unchecked client data rebroadcast with `FireAllClients`.
+    Relay,
+    /// ARB-028: the client picks which DataStore or MemoryStore key is read or written.
+    StoreKey,
 }
 
 #[derive(Debug, Clone)]
@@ -2079,6 +2091,18 @@ enum SinkKind {
     SaveKey,
     /// An argument of a recursive function with no depth limit (`deepCopy(t)`).
     Recursion,
+    /// Amount of `Humanoid:TakeDamage(x)` or of a `.Health` assignment.
+    DamageAmount,
+    /// The Humanoid (or what it was found from) that takes the damage.
+    DamageVictim,
+    /// Receiver of `:Destroy()`, `:Kick()`, ... or the object of a `.Parent =` write.
+    InstanceAction,
+    /// Argument of `require`, `InsertService:LoadAsset`, `loadstring`, `GetObjects`.
+    CodeLoad,
+    /// Argument of `RemoteEvent:FireAllClients`.
+    Relay,
+    /// Key of a DataStore or MemoryStore call not tied to the sender's UserId.
+    StoreKey,
 }
 
 struct SinkEvent {
@@ -2105,6 +2129,13 @@ struct Analyzer<'a, 's> {
     /// (the transform function of `UpdateAsync`).
     return_sinks: Vec<bool>,
     budget: usize,
+    /// Paths a condition in this handler checks the location of (`x:IsDescendantOf`,
+    /// `x.Parent == folder`, a distance or raycast check, `x == other`). A client
+    /// Instance under such a path is not an unverified one. Flow-insensitive.
+    located: Vec<String>,
+    /// A condition in this handler checks the sender's permission (an admin, group or
+    /// allow-list check).
+    authorized: bool,
 }
 
 impl<'a, 's> Analyzer<'a, 's> {
@@ -2122,6 +2153,8 @@ impl<'a, 's> Analyzer<'a, 's> {
             call_stack: Vec::new(),
             return_sinks: Vec::new(),
             budget: STATEMENT_BUDGET,
+            located: Vec::new(),
+            authorized: false,
         }
     }
 
@@ -2243,6 +2276,11 @@ impl<'a, 's> Analyzer<'a, 's> {
                 AstRule::Pattern,
                 AstRule::Allocation,
                 AstRule::SaveValue,
+                AstRule::Damage,
+                AstRule::ClientInstance,
+                AstRule::CodeLoad,
+                AstRule::Relay,
+                AstRule::StoreKey,
             ] {
                 // A saved currency value is ARB-001's, and a saved string ARB-002's.
                 if rule == AstRule::SaveValue
@@ -2258,7 +2296,11 @@ impl<'a, 's> Analyzer<'a, 's> {
                     let Some(flow) = ev.roots.get(root) else {
                         continue;
                     };
-                    if !flow.transparent {
+                    // An Instance found from a client value (`folder:FindFirstChild(name)`)
+                    // is still one the client chose.
+                    let instance_sink =
+                        matches!(ev.kind, SinkKind::DamageVictim | SinkKind::InstanceAction);
+                    if !flow.transparent && !instance_sink {
                         continue;
                     }
                     let g = flow.guards;
@@ -2377,6 +2419,48 @@ impl<'a, 's> Analyzer<'a, 's> {
                             }
                             vec!["UNBOUNDED_SIZE"]
                         }
+                        // Clamping does not help: the client always sends the most
+                        // damage the clamp allows. A value looked up in a server table
+                        // (`Weapons[name].Damage`) never reaches here as client data.
+                        (AstRule::Damage, SinkKind::DamageAmount) if flow.transparent => {
+                            vec!["CLIENT_AUTHORITATIVE_DAMAGE"]
+                        }
+                        // A truthy `FindFirstChild` result is not a check, so only a
+                        // location check counts here (see `record_checks`).
+                        (AstRule::Damage, SinkKind::DamageVictim) => {
+                            if self.is_located(root) {
+                                continue;
+                            }
+                            vec!["CLIENT_CHOSEN_TARGET"]
+                        }
+                        (AstRule::ClientInstance, SinkKind::InstanceAction) => {
+                            if self.authorized || self.is_located(root) {
+                                continue;
+                            }
+                            vec!["UNVERIFIED_INSTANCE"]
+                        }
+                        (AstRule::CodeLoad, SinkKind::CodeLoad) => {
+                            if g.contains(G::KNOWN) {
+                                continue;
+                            }
+                            vec!["UNTRUSTED_CODE_EXEC"]
+                        }
+                        // A key from a fixed server set (`table.find(SLOTS, slot)`,
+                        // `Catalog[id]`) or a number cannot reach another player's data.
+                        (AstRule::StoreKey, SinkKind::StoreKey) => {
+                            if g.intersects(G::KNOWN | G::TYPE_NUM) {
+                                continue;
+                            }
+                            vec!["CLIENT_CHOSEN_KEY"]
+                        }
+                        (AstRule::Relay, SinkKind::Relay) => {
+                            if g.intersects(
+                                G::TYPE_NUM | G::TYPE_STR | G::TYPE_BOOL | G::TYPE_VEC | G::KNOWN,
+                            ) {
+                                continue;
+                            }
+                            vec!["UNVALIDATED_RELAY"]
+                        }
                         (AstRule::Transform, SinkKind::Transform) => {
                             let mut m = Vec::new();
                             if !g.contains(G::NAN) {
@@ -2413,7 +2497,7 @@ impl<'a, 's> Analyzer<'a, 's> {
                         .unwrap_or(ev.top_line),
                     _ => ev.stmt_line,
                 };
-                const ORDER: [&str; 13] = [
+                const ORDER: [&str; 19] = [
                     "UNTRUSTED_TYPE",
                     "MAY_BE_NAN",
                     "MAY_BE_INF",
@@ -2427,6 +2511,12 @@ impl<'a, 's> Analyzer<'a, 's> {
                     "UNBOUNDED_DEPTH",
                     "UNTRUSTED_KEY",
                     "UNBOUNDED_KEYS",
+                    "CLIENT_AUTHORITATIVE_DAMAGE",
+                    "CLIENT_CHOSEN_TARGET",
+                    "UNVERIFIED_INSTANCE",
+                    "UNTRUSTED_CODE_EXEC",
+                    "UNVALIDATED_RELAY",
+                    "CLIENT_CHOSEN_KEY",
                 ];
                 labels.sort_by_key(|l| ORDER.iter().position(|o| o == l));
                 out.push(AstFinding {
@@ -2438,6 +2528,15 @@ impl<'a, 's> Analyzer<'a, 's> {
             }
         }
         out
+    }
+
+    fn is_located(&self, root: &str) -> bool {
+        self.located.iter().any(|l| {
+            root == l
+                || root
+                    .strip_prefix(l.as_str())
+                    .is_some_and(|rest| rest.starts_with('.'))
+        })
     }
 
     fn hint(&mut self, roots: &Roots, bits: u8) {
@@ -2530,6 +2629,7 @@ impl<'a, 's> Analyzer<'a, 's> {
                         .is_some_and(|e| is_symbol(e, "nil"));
                     self.eval_var_prefix(v, st, !removes);
                     self.assignment_sink(v, &roots);
+                    self.instance_write_sink(v, &roots, st);
                     if let Some(p) = var_path(v) {
                         st.assign(&p, roots);
                     }
@@ -2542,6 +2642,7 @@ impl<'a, 's> Analyzer<'a, 's> {
                 self.hint(&rhs, if is_concat { STRING } else { NUMERIC });
                 self.eval_var_prefix(c.lhs(), st, true);
                 self.assignment_sink(c.lhs(), &rhs);
+                self.instance_write_sink(c.lhs(), &rhs, st);
                 if let Some(p) = var_path(c.lhs()) {
                     let mut roots = st.lookup(&p);
                     join(&mut roots, rhs);
@@ -2685,6 +2786,87 @@ impl<'a, 's> Analyzer<'a, 's> {
             "CFrame" | "Position" | "Orientation" | "WorldPivot" | "Size"
         ) {
             self.sink(SinkKind::Transform, value.clone());
+        }
+    }
+
+    /// `hum.Health = x` / `hum.Health -= x`: the amount is a damage sink and `hum` its
+    /// victim. `obj.Parent = ...`, `obj.Anchored = ...`, `obj.Value = ...` on an object
+    /// the client chose act on that Instance.
+    fn instance_write_sink(&mut self, target: &Var, value: &Roots, st: &State) {
+        let Some(path) = var_path(target) else {
+            return;
+        };
+        let Some((owner, field)) = path.rsplit_once('.') else {
+            return;
+        };
+        let owner_roots = st.lookup(owner);
+        match field {
+            "Health" => {
+                if !value.is_empty() {
+                    self.sink(SinkKind::DamageAmount, value.clone());
+                }
+                self.sink(SinkKind::DamageVictim, owner_roots);
+            }
+            "Parent" | "Anchored" | "Value" | "CanCollide" | "Transparency" => {
+                self.sink(SinkKind::InstanceAction, owner_roots);
+            }
+            _ => {}
+        }
+    }
+
+    /// Records what a condition proves about client Instances and the sender: a
+    /// location check (`x:IsDescendantOf(f)`, `x.Parent == f`, `x == other`,
+    /// `Players:GetPlayerFromCharacter(x)`, a distance or raycast check) or a
+    /// permission check (`isAdmin(player)`, `player:IsInGroup(id)`).
+    fn record_checks(&mut self, cond: &Expression, st: &State) {
+        let text = cond.to_string().to_ascii_lowercase();
+        const PERMISSION: [&str; 12] = [
+            "admin",
+            "permission",
+            "getrankingroup",
+            "isingroup",
+            "whitelist",
+            "allowlist",
+            "isowner",
+            "creatorid",
+            "privateserverownerid",
+            "canedit",
+            "authorized",
+            "moderator",
+        ];
+        if PERMISSION.iter().any(|w| text.contains(w)) {
+            self.authorized = true;
+        }
+        const HIT_CHECKS: [&str; 6] = [
+            ".magnitude",
+            "raycast",
+            "distance",
+            "getpartsinpart",
+            "getpartboundsinradius",
+            "fuzzyeq",
+        ];
+        let mut paths = Vec::new();
+        if HIT_CHECKS.iter().any(|w| text.contains(w)) {
+            let mut mentioned = Vec::new();
+            collect_paths(cond, &mut mentioned);
+            for m in mentioned {
+                for r in st.lookup(&m).into_keys() {
+                    paths.push(r.split('.').next().unwrap_or(&r).to_string());
+                }
+                paths.push(m.split('.').next().unwrap_or(&m).to_string());
+            }
+        }
+        location_checks(cond, &mut paths);
+        for p in paths {
+            // A check on a local found from a client value (`local hum = target.Humanoid`)
+            // covers the client roots it came from.
+            let mut all = vec![p.clone()];
+            all.extend(st.lookup(&p).into_keys());
+            for a in all {
+                if !self.located.contains(&a) {
+                    self.located.push(a);
+                }
+            }
         }
     }
 
@@ -2970,7 +3152,14 @@ impl<'a, 's> Analyzer<'a, 's> {
                 }
                 return Roots::new();
             }
-            "typeof" | "type" | "print" | "warn" | "error" | "require" => {
+            "require" | "loadstring" => {
+                let vals = self.eval_args(args, st);
+                if let Some(v) = vals.into_iter().next() {
+                    self.sink(SinkKind::CodeLoad, v);
+                }
+                return Roots::new();
+            }
+            "typeof" | "type" | "print" | "warn" | "error" => {
                 self.eval_args(args, st);
                 return Roots::new();
             }
@@ -3162,6 +3351,19 @@ impl<'a, 's> Analyzer<'a, 's> {
             }
         }
         let vals = self.eval_args(args, st);
+        // `store:GetAsync("guild_" .. key)`: the client picks whose data is read or
+        // written. A key built around the sender's UserId stays theirs.
+        if matches!(
+            method,
+            "GetAsync" | "SetAsync" | "UpdateAsync" | "RemoveAsync" | "IncrementAsync"
+        ) && !receiver_text.is_some_and(|r| r.contains("Http"))
+        {
+            if let (Some(key), Some(k)) = (args.first(), vals.first()) {
+                if !key.to_string().contains("UserId") {
+                    self.sink(SinkKind::StoreKey, k.clone());
+                }
+            }
+        }
         match method {
             "find" | "match" | "gmatch" | "gsub" => {
                 let plain = method == "find" && args.get(2).is_some_and(|a| is_symbol(a, "true"));
@@ -3181,6 +3383,28 @@ impl<'a, 's> Analyzer<'a, 's> {
             _ => {}
         }
         match method {
+            "TakeDamage" => {
+                if let Some(v) = vals.first() {
+                    self.sink(SinkKind::DamageAmount, v.clone());
+                }
+                self.sink(SinkKind::DamageVictim, receiver);
+                return Roots::new();
+            }
+            "Destroy" | "Kick" | "Remove" | "ClearAllChildren" | "BreakJoints"
+            | "SetNetworkOwner" => {
+                self.sink(SinkKind::InstanceAction, receiver);
+                return Roots::new();
+            }
+            "LoadAsset" | "LoadAssetVersion" | "GetObjects" => {
+                if let Some(v) = vals.first() {
+                    self.sink(SinkKind::CodeLoad, v.clone());
+                }
+                return opaque(joined(vals));
+            }
+            "FireAllClients" => {
+                self.sink(SinkKind::Relay, joined(vals));
+                return Roots::new();
+            }
             "SetAsync" => {
                 if let Some(v) = vals.get(1) {
                     self.sink(SinkKind::DataStore, v.clone());
@@ -3214,6 +3438,10 @@ impl<'a, 's> Analyzer<'a, 's> {
                 if let Some(v) = vals.get(1) {
                     self.sink(SinkKind::Economy, v.clone());
                 }
+                return Roots::new();
+            }
+            "SetAttribute" => {
+                self.sink(SinkKind::InstanceAction, receiver);
                 return Roots::new();
             }
             "PivotTo" | "MoveTo" | "SetPrimaryPartCFrame" | "TranslateBy" => {
@@ -3326,7 +3554,8 @@ impl<'a, 's> Analyzer<'a, 's> {
 
     // -- guards -------------------------------------------------------------
 
-    fn apply_facts(&self, cond: &Expression, positive: bool, st: &mut State) {
+    fn apply_facts(&mut self, cond: &Expression, positive: bool, st: &mut State) {
+        self.record_checks(cond, st);
         let mut facts = Vec::new();
         self.facts(cond, positive, &mut facts, 0, self.unit);
         // `if item then` after `local item = Catalog[key]` proves `key` is known.
@@ -3592,6 +3821,89 @@ fn collect_paths(e: &Expression, out: &mut Vec<String>) {
         Expression::Var(Var::Expression(ve)) => {
             if let Prefix::Expression(inner) = ve.prefix() {
                 collect_paths(inner, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Dotted path of `prefix.a.b` in a call chain ending in a method call.
+fn chain_path(prefix: &Prefix, suffixes: &[&Suffix]) -> Option<String> {
+    let Prefix::Name(n) = prefix else {
+        return None;
+    };
+    let mut path = ident(n);
+    for s in suffixes {
+        path.push('.');
+        path.push_str(&index_key(s)?);
+    }
+    Some(path)
+}
+
+/// Paths whose location `e` checks: the receiver of `IsDescendantOf` and the
+/// `FindFirstAncestor*` methods, the argument of `IsAncestorOf` and
+/// `GetPlayerFromCharacter`, `x.Parent == folder`, and `x == other` (not `nil`).
+fn location_checks(e: &Expression, out: &mut Vec<String>) {
+    match strip(e) {
+        Expression::BinaryOperator { lhs, binop, rhs } => {
+            if matches!(binop, BinOp::TwoEqual(_) | BinOp::TildeEqual(_)) {
+                for (a, b) in [(lhs, rhs), (rhs, lhs)] {
+                    if is_symbol(b, "nil") {
+                        continue;
+                    }
+                    if let Some(p) = path_of(a) {
+                        if string_literal(b).is_some() || number_literal(b).is_some() {
+                            continue;
+                        }
+                        if let Some(owner) = p.strip_suffix(".Parent") {
+                            out.push(owner.to_string());
+                        } else if !p.contains('.')
+                            && (path_of(b).is_some()
+                                || matches!(strip(b), Expression::FunctionCall(_)))
+                        {
+                            out.push(p);
+                        }
+                    }
+                }
+            }
+            location_checks(lhs, out);
+            location_checks(rhs, out);
+        }
+        Expression::UnaryOperator { expression, .. }
+        | Expression::Parentheses { expression, .. } => location_checks(expression, out),
+        Expression::FunctionCall(call) => {
+            let suffixes: Vec<&Suffix> = call.suffixes().collect();
+            // `table.find(allowed, x)`: x is one of a server list.
+            if let Some((text, args)) = split_call(call.prefix(), &suffixes) {
+                if text == "table.find" {
+                    if let Some(p) = args.get(1).and_then(|a| path_of(a)) {
+                        out.push(p);
+                    }
+                }
+            }
+            for (i, s) in suffixes.iter().enumerate() {
+                let Suffix::Call(Call::MethodCall(m)) = s else {
+                    continue;
+                };
+                let name = ident(m.name());
+                match name.as_str() {
+                    "IsDescendantOf"
+                    | "FindFirstAncestor"
+                    | "FindFirstAncestorOfClass"
+                    | "FindFirstAncestorWhichIsA" => {
+                        if let Some(p) = chain_path(call.prefix(), &suffixes[..i]) {
+                            out.push(p);
+                        }
+                    }
+                    "IsAncestorOf" | "GetPlayerFromCharacter" | "GetPlayerFromCharacterAsync" => {
+                        for a in args_of(m.args()) {
+                            if let Some(p) = path_of(a) {
+                                out.push(p);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         _ => {}

@@ -375,6 +375,41 @@ pub fn all_rules() -> Vec<RuleMetadata> {
             severity: Severity::High,
             summary: "A client value or table key goes into saved data without a type check (or a client number without NaN and infinity checks), so an Instance, a table with NaN or nil keys, or a non-finite number can make the save fail or corrupt the data; or a client picks any key to add to saved data, so it can grow past the DataStore size limit.",
         },
+        RuleMetadata {
+            id: "ARB-024",
+            name: "Client-authoritative damage or health change",
+            category: "Combat",
+            severity: Severity::High,
+            summary: "A client value sets the amount of Humanoid:TakeDamage or a Health write, or a client-chosen Humanoid takes damage with no server-side distance or raycast check in the handler.",
+        },
+        RuleMetadata {
+            id: "ARB-025",
+            name: "Remote acts on an unverified client-supplied Instance",
+            category: "Authorization",
+            severity: Severity::High,
+            summary: "A handler destroys, kicks, reparents or edits an Instance the client chose (or found from a client value) without checking where it lives (IsDescendantOf, Parent ==, GetPlayerFromCharacter) or the sender's permission.",
+        },
+        RuleMetadata {
+            id: "ARB-026",
+            name: "Competing ProcessReceipt callbacks",
+            category: "Monetization",
+            severity: Severity::High,
+            summary: "More than one server script assigns MarketplaceService.ProcessReceipt; only the last assignment runs, so purchases handled by the others are never granted or are granted twice.",
+        },
+        RuleMetadata {
+            id: "ARB-027",
+            name: "Unvalidated client data relayed with FireAllClients",
+            category: "Trust Boundary",
+            severity: Severity::Medium,
+            summary: "Advisory: a client value is rebroadcast to every client with no type check, so the server relays crafted tables, huge strings or NaN to every player.",
+        },
+        RuleMetadata {
+            id: "ARB-028",
+            name: "Client-chosen DataStore key",
+            category: "DataStore",
+            severity: Severity::High,
+            summary: "A client value picks the key of a DataStore or MemoryStore read or write, and the key is not built from the sender's UserId or checked against keys the sender owns, so one player can read, overwrite or wipe another's data.",
+        },
     ]
 }
 
@@ -505,6 +540,7 @@ pub fn scan_project_with_diff(
         handler_spans.insert(script.id.clone(), spans);
     }
     let unresolved_dispatchers = add_action_surfaces(graph, &handler_spans, &mut remotes);
+    check_competing_receipts(graph, &mut raw_findings);
 
     // Apply auditable inline waivers (`-- arbiter-ignore ARB-XXX: reason expires=YYYY-MM-DD`)
     let today = today_utc_iso();
@@ -584,6 +620,54 @@ pub fn scan_project_with_diff(
         findings,
         waived_findings,
         coverage_ledger,
+    }
+}
+
+/// ARB-026: Roblox keeps only the last `MarketplaceService.ProcessReceipt` assignment,
+/// so with two or more, the products the other callbacks handle are charged but never
+/// granted (or granted by the wrong callback). One finding per assignment.
+fn check_competing_receipts(graph: &ProjectGraph, findings: &mut Vec<Finding>) {
+    let mut sites: Vec<(&ScriptUnit, usize, String)> = Vec::new();
+    for script in &graph.scripts {
+        if script.disabled
+            || script.exec_context == ExecContext::Client
+            || !script.source.contains("ProcessReceipt")
+        {
+            continue;
+        }
+        let clean = strip_comments_preserving_lines(&script.source);
+        for (idx, line) in clean.lines().enumerate() {
+            let code = strip_string_literals_for_code_scan(line);
+            let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+            if let Some(pos) = compact.find(".ProcessReceipt=") {
+                if !compact[pos + ".ProcessReceipt=".len()..].starts_with('=') {
+                    sites.push((script, idx + 1, line.trim().to_string()));
+                }
+            }
+        }
+    }
+    if sites.len() < 2 {
+        return;
+    }
+    let count = sites.len();
+    for (script, line, excerpt) in sites {
+        findings.push(Finding {
+            rule_id: "ARB-026".into(),
+            title: "Competing ProcessReceipt callbacks".into(),
+            category: "Monetization".into(),
+            severity: Severity::High,
+            confidence: Confidence::HighStatic,
+            script_id: script.id.clone(),
+            roblox_path: script.roblox_path.clone(),
+            disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
+            line,
+            target_param: None,
+            code_excerpt: excerpt,
+            message: format!("MarketplaceService.ProcessReceipt is assigned {count} times in the scanned project; only the last assignment to run is kept, so products handled by the other callbacks are charged but never granted."),
+            remediation: "Keep exactly one ProcessReceipt callback on the server and dispatch on receiptInfo.ProductId to per-product grant functions.".into(),
+            remaining_taint: vec!["LOST_RECEIPT_HANDLER".into()],
+            ast_verified: false,
+        });
     }
 }
 
@@ -1044,6 +1128,14 @@ fn is_handler_line(line: &str) -> bool {
     HANDLER_MARKERS.iter().any(|m| line.contains(m))
 }
 
+fn is_luau_ident(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(is_ident_byte)
+}
+
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
@@ -1440,6 +1532,7 @@ fn analyze_script(
     {
         check_replicated_secrets(&clean_script, &lines, ast_verified, findings);
     }
+    check_session_cookie(&clean_script, &lines, ast_verified, findings);
 
     // Server & shared module checks
     if clean_script.exec_context != ExecContext::Client {
@@ -1454,7 +1547,20 @@ fn analyze_script(
                         AstRule::Pattern => "ARB-020",
                         AstRule::Allocation => "ARB-021",
                         AstRule::SaveValue => "ARB-023",
+                        AstRule::Damage => "ARB-024",
+                        AstRule::ClientInstance => "ARB-025",
+                        AstRule::CodeLoad => "ARB-005",
+                        AstRule::Relay => "ARB-027",
+                        AstRule::StoreKey => "ARB-028",
                     };
+                    // ARB-005 provenance already reports a client-chosen LoadAsset id.
+                    if f.rule == AstRule::CodeLoad
+                        && findings.iter().any(|g| {
+                            g.rule_id == "ARB-005" && g.script_id == script.id && g.line == f.line
+                        })
+                    {
+                        continue;
+                    }
                     findings.push(taint_rule_finding(
                         rule_id,
                         &clean_script,
@@ -1654,6 +1760,41 @@ fn taint_rule_finding(
             "A client value or table key goes into saved data without a type check. An Instance, a table with NaN or nil keys, or an over-deep table makes the next save fail so the older save wins (trade an item away, then rejoin with it), and a NaN or infinite number stays in the data for good. A client that can add any key it likes can also grow the data until it no longer fits in the DataStore.",
             "Check the type before storing: numbers with typeof(v) == \"number\" and v == v and v > -math.huge and v < math.huge (or a cap), strings with utf8.len and a length cap, booleans with typeof; build saved tables from checked fields instead of storing a client table, and only use keys found in a server table (if not Catalog[itemId] then return end) so a client cannot add keys of its own.",
         ),
+        "ARB-024" => (
+            "Client-authoritative damage or health change",
+            "Combat",
+            Severity::High,
+            "A client value sets how much health changes, or which Humanoid takes damage with no server-side distance or raycast check in this handler; an exploiter can send any amount (including NaN or -math.huge) or hit any player from anywhere.",
+            "Have the client send intent (aim, the part it believes it hit); compute damage from server-side weapon data and verify the hit with a distance check or a server raycast before calling TakeDamage.",
+        ),
+        "ARB-025" => (
+            "Remote acts on an unverified client-supplied Instance",
+            "Authorization",
+            Severity::High,
+            "Handler destroys, kicks, reparents or edits an Instance the client chose without checking where it lives or whether the sender may touch it; an exploiter can pass any replicated Instance, including other players and their characters.",
+            "Resolve targets on the server, or check target:IsDescendantOf(expectedFolder) (or Players:GetPlayerFromCharacter / an ownership check) before acting, and gate privileged actions behind a server-side permission check.",
+        ),
+        "ARB-005" => (
+            "Remote-controlled require or asset load",
+            "Supply Chain",
+            Severity::Critical,
+            "A client value chooses the module or asset the server loads (require, InsertService:LoadAsset, loadstring or GetObjects), letting an exploiter run any published code with server authority.",
+            "Map client choices to a fixed server table of ModuleScripts (local m = Modules:FindFirstChild(name)); never pass a remote argument to require, LoadAsset or loadstring.",
+        ),
+        "ARB-027" => (
+            "Unvalidated client data relayed with FireAllClients",
+            "Trust Boundary",
+            Severity::Medium,
+            "A client value is rebroadcast to every client with no type or content check; the server relays crafted tables, huge strings or NaN to every player.",
+            "Check the type, size and content on the server (and filter text with TextService) before rebroadcasting; send server-derived values where possible.",
+        ),
+        "ARB-028" => (
+            "Client-chosen DataStore key",
+            "DataStore",
+            Severity::High,
+            "A client value picks which DataStore or MemoryStore key is read or written, and the key is not tied to the sender's UserId, so one player can load, overwrite or wipe another player's (or a guild's) data.",
+            "Build keys on the server from the sender (\"Player_\" .. player.UserId), or check that the client's key is one the sender owns (a server table lookup) before using it.",
+        ),
         other => unreachable!("not a taint rule: {other}"),
     };
     Finding {
@@ -1661,7 +1802,11 @@ fn taint_rule_finding(
         title: title.into(),
         category: category.into(),
         severity,
-        confidence: Confidence::HighStatic,
+        confidence: if rule_id == "ARB-027" {
+            Confidence::Advisory
+        } else {
+            Confidence::HighStatic
+        },
         script_id: script.id.clone(),
         roblox_path: script.roblox_path.clone(),
         disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
@@ -2030,6 +2175,22 @@ fn check_backdoors(
         insert: bool,
         numeric_require: bool,
     }
+    // `local id = 4891230123` followed by `require(id)` hides the asset id.
+    let numeric_locals: Vec<String> = if script.source.contains("require(") {
+        lines
+            .iter()
+            .filter_map(|l| {
+                let rest = l.trim().strip_prefix("local ")?;
+                let (name, value) = rest.split_once('=')?;
+                let digits = value.trim().trim_end_matches(';');
+                (digits.len() >= 5 && digits.bytes().all(|b| b.is_ascii_digit() || b == b'_'))
+                    .then(|| name.split(':').next().unwrap_or("").trim().to_string())
+            })
+            .filter(|n| !n.is_empty() && is_luau_ident(n))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut hits = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
@@ -2042,17 +2203,26 @@ fn check_backdoors(
         let low = compact.to_ascii_lowercase();
         let hit = Hit {
             idx,
-            getfenv: code_compact.contains("getfenv(")
-                || code_compact.contains("setfenv(")
+            // A bare reference (`local f = getfenv`) is the same environment access as
+            // a call; free-model backdoors alias it to dodge `getfenv(` searches.
+            getfenv: contains_ident(&code_only, "getfenv")
+                || contains_ident(&code_only, "setfenv")
                 || low.contains("[\"getfenv\"]")
                 || low.contains("['getfenv']"),
-            loadstring: code_compact.contains("loadstring("),
+            loadstring: contains_ident(&code_only, "loadstring"),
+            // Byte escapes of "req", and reversed names (`("gnirtsdaol"):reverse()`).
             byte_escape: trimmed.contains("\\114\\101\\113")
                 || low.contains("\\x72\\x65\\x71")
-                || code_compact.contains("string.char(114,101,113"),
+                || code_compact.contains("string.char(114,101,113")
+                || ["gnirtsdaol", "vnefteg", "vneftes", "eriuqer"]
+                    .iter()
+                    .any(|r| low.contains(r)),
             insert: code_compact.contains("InsertService:LoadAsset(")
                 || code_compact.contains(":LoadAsset("),
-            numeric_require: has_numeric_require(&code_only),
+            numeric_require: has_numeric_require(&code_only)
+                || numeric_locals
+                    .iter()
+                    .any(|n| code_compact.contains(&format!("require({n})"))),
         };
         if hit.getfenv || hit.loadstring || hit.byte_escape || hit.insert || hit.numeric_require {
             hits.push(hit);
@@ -2322,6 +2492,64 @@ fn check_network_owner(
     }
 }
 
+/// Every `.ROBLOSECURITY` cookie value starts with this warning banner.
+const ROBLOSECURITY_MARKER: &str = "_|warning:-do-not-share-this.";
+
+/// The line with its secret replaced, so reports, SARIF and CI logs never copy it.
+fn redacted_secret_line(line: &str) -> String {
+    let low = line.to_ascii_lowercase();
+    let start = [
+        "_|warning",
+        "https://",
+        "http://",
+        "bearer ",
+        "x-api-key",
+        "rbx-api-key",
+    ]
+    .iter()
+    .filter_map(|m| low.find(m))
+    .min()
+    .unwrap_or(0);
+    format!("{}<redacted secret>", &line[..start])
+}
+
+/// ARB-010 in any script: an account session cookie in source is a full account
+/// takeover for anyone who can read the place file, server scripts included.
+fn check_session_cookie(
+    script: &ScriptUnit,
+    lines: &[&str],
+    ast_verified: bool,
+    findings: &mut Vec<Finding>,
+) {
+    if !script.source.contains("DO-NOT-SHARE-THIS") && !script.source.contains("do-not-share-this")
+    {
+        return;
+    }
+    let Some(idx) = lines
+        .iter()
+        .position(|l| l.to_ascii_lowercase().contains(ROBLOSECURITY_MARKER))
+    else {
+        return;
+    };
+    findings.push(Finding {
+        rule_id: "ARB-010".into(),
+        title: "Roblox account session cookie embedded in a script".into(),
+        category: "Secrets".into(),
+        severity: Severity::Critical,
+        confidence: Confidence::HighStatic,
+        script_id: script.id.clone(),
+        roblox_path: script.roblox_path.clone(),
+        disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
+        line: idx + 1,
+        target_param: None,
+        code_excerpt: redacted_secret_line(lines[idx].trim()),
+        message: "A .ROBLOSECURITY cookie grants full access to the account that issued it; anyone with the place file or a collaborator seat can read it.".into(),
+        remediation: "Sign out of all sessions to revoke the cookie, remove it, and call Roblox APIs from outside the game with an Open Cloud API key (or HttpService:GetSecret() on the server) instead.".into(),
+        remaining_taint: vec!["CLIENT_VISIBLE_SECRET".into()],
+        ast_verified,
+    });
+}
+
 fn check_replicated_secrets(
     script: &ScriptUnit,
     lines: &[&str],
@@ -2334,6 +2562,10 @@ fn check_replicated_secrets(
             continue;
         }
         let low = trimmed.to_ascii_lowercase();
+        // The session cookie is reported for every script by `check_session_cookie`.
+        if low.contains(ROBLOSECURITY_MARKER) {
+            continue;
+        }
         if low.contains("discord.com/api/webhooks/")
             || low.contains("x-api-key")
             || low.contains("rbx-api-key")
@@ -2350,7 +2582,7 @@ fn check_replicated_secrets(
                 disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
                 line: idx + 1,
                 target_param: None,
-                code_excerpt: trimmed.to_string(),
+                code_excerpt: redacted_secret_line(trimmed),
                 message: "Credential or webhook URL is stored in client-replicated storage where any player can decompile and abuse it.".into(),
                 remediation: "Move secrets into ServerStorage or HttpService:GetSecret() in server-only scripts.".into(),
                 remaining_taint: vec!["CLIENT_VISIBLE_SECRET".into()],
