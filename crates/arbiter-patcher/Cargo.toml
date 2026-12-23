@@ -8,4 +8,5 @@ arbiter-dom = { path = "../arbiter-dom" }
 arbiter-taint = { path = "../arbiter-taint" }
 serde.workspace = true
 similar.workspace = true
+tempfile = "3"
 thiserror.workspace = true

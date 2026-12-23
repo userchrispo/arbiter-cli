@@ -14,6 +14,12 @@ pub use cache::Cache;
 
 #[derive(Debug, Error)]
 pub enum DomError {
+    #[error("directory traversal failed: {0}")]
+    Walk(#[from] walkdir::Error),
+    #[error("incomplete scan of {0}: exceeded {1}")]
+    Limit(PathBuf, &'static str),
+    #[error("cannot read {0}: {1}")]
+    Read(PathBuf, #[source] std::io::Error),
     #[error("path does not exist: {0}")]
     NotFound(PathBuf),
     #[error("I/O error: {0}")]
@@ -35,7 +41,7 @@ pub enum ExecContext {
     Module,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScriptUnit {
     pub id: String,
     pub name: String,
@@ -48,20 +54,20 @@ pub struct ScriptUnit {
     pub is_in_workspace: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RemoteNode {
     pub name: String,
     pub class_name: String,
     pub roblox_path: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BlinkFile {
     pub path: PathBuf,
     pub source: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ArbiterConfig {
     #[serde(default)]
     pub sanitizers: Vec<String>,
@@ -87,7 +93,7 @@ impl ArbiterConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectGraph {
     pub target_name: String,
     pub source_format: String,
@@ -572,7 +578,7 @@ fn extract_dom_graph(
 }
 
 fn read_source_lossy(path: &Path) -> Result<String, DomError> {
-    let bytes = fs::read(path)?;
+    let bytes = fs::read(path).map_err(|e| DomError::Read(path.to_owned(), e))?;
     match String::from_utf8(bytes) {
         Ok(s) => Ok(s),
         Err(err) => Ok(String::from_utf8_lossy(err.as_bytes()).into_owned()),
@@ -660,7 +666,8 @@ fn walk_directory(root: &Path, collect_scripts: bool) -> Result<ProjectGraph, Do
     let mut walked_entries = 0usize;
     let mut parsed_sources = 0usize;
     for entry in WalkDir::new(root)
-        .max_depth(32)
+        .max_depth(33)
+        .sort_by_file_name()
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
@@ -681,18 +688,17 @@ fn walk_directory(root: &Path, collect_scripts: bool) -> Result<ProjectGraph, Do
                     | "roblox_packages"
             )
         })
-        .flatten()
     {
+        let entry = entry?;
+        if entry.depth() > 32 {
+            return Err(DomError::Limit(root.to_owned(), "32 directory levels"));
+        }
         if !entry.file_type().is_file() {
             continue;
         }
         walked_entries += 1;
         if walked_entries > 250_000 {
-            eprintln!(
-                "[arbiter-dom] warning: directory walk cap (250,000 entries) reached under {}; results may be incomplete",
-                root.display()
-            );
-            break;
+            return Err(DomError::Limit(root.to_owned(), "250,000 files"));
         }
         let path = entry.path();
         let ext = path
@@ -701,44 +707,27 @@ fn walk_directory(root: &Path, collect_scripts: bool) -> Result<ProjectGraph, Do
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        if matches!(ext.as_str(), "blink" | "zap" | "luau" | "lua") {
-            parsed_sources += 1;
-            if parsed_sources > 25_000 {
-                eprintln!(
-                    "[arbiter-dom] warning: source file cap (25,000 Luau/Blink/Zap files) reached under {}; results may be incomplete",
-                    root.display()
-                );
-                break;
-            }
-        }
-
-        if ext == "blink" {
-            if let Ok(source) = read_source_lossy(path) {
-                blink_files.push(BlinkFile {
-                    path: path.to_path_buf(),
-                    source,
-                });
-            }
+        let is_idl = matches!(ext.as_str(), "blink" | "zap");
+        if !is_idl && !(collect_scripts && matches!(ext.as_str(), "luau" | "lua")) {
             continue;
         }
-
-        if ext == "zap" {
-            if let Ok(source) = read_source_lossy(path) {
-                zap_files.push(BlinkFile {
-                    path: path.to_path_buf(),
-                    source,
-                });
-            }
+        parsed_sources += 1;
+        if parsed_sources > 25_000 {
+            return Err(DomError::Limit(root.to_owned(), "25,000 source files"));
+        }
+        let source = read_source_lossy(path)?;
+        if is_idl {
+            let files = if ext == "blink" {
+                &mut blink_files
+            } else {
+                &mut zap_files
+            };
+            files.push(BlinkFile {
+                path: path.to_owned(),
+                source,
+            });
             continue;
         }
-
-        if !collect_scripts || (ext != "luau" && ext != "lua") {
-            continue;
-        }
-
-        let Ok(source) = read_source_lossy(path) else {
-            continue;
-        };
         let rel = path.strip_prefix(root).unwrap_or(path);
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         let name = path

@@ -7,6 +7,7 @@ use ast_taint::{AstRule, HandlerSpan};
 mod ast_outcome;
 mod ast_rules;
 mod parse_guard;
+mod waivers;
 
 use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
@@ -422,9 +423,18 @@ fn is_iso_date(s: &str) -> bool {
     {
         return false;
     }
+    let year: u32 = s[..4].parse().unwrap_or(0);
     let month: u32 = s[5..7].parse().unwrap_or(0);
     let day: u32 = s[8..10].parse().unwrap_or(0);
-    (1..=12).contains(&month) && (1..=31).contains(&day)
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days_in_month).contains(&day)
 }
 
 /// Normalizes a path for comparison: forward slashes, no leading `./`, no trailing `/`.
@@ -498,16 +508,16 @@ pub fn scan_project_with_diff(
 
     // Apply auditable inline waivers (`-- arbiter-ignore ARB-XXX: reason expires=YYYY-MM-DD`)
     let today = today_utc_iso();
-    let lines_by_id: HashMap<&str, Vec<&str>> = graph
+    let directives_by_id: HashMap<&str, HashMap<usize, waivers::Directive>> = graph
         .scripts
         .iter()
-        .map(|s| (s.id.as_str(), s.source.lines().collect()))
+        .map(|s| (s.id.as_str(), waivers::directives(&s.source)))
         .collect();
     let mut findings = Vec::new();
     let mut waived_findings = Vec::new();
     for mut f in raw_findings {
-        let lines = lines_by_id.get(f.script_id.as_str());
-        if let Some(waiver) = lines.and_then(|l| find_inline_waiver(l, f.line, &f.rule_id)) {
+        let directives = directives_by_id.get(f.script_id.as_str());
+        if let Some(waiver) = directives.and_then(|d| find_inline_waiver(d, f.line, &f.rule_id)) {
             match waiver.expires.as_deref() {
                 Some(exp) if !is_iso_date(exp) => f.message.push_str(&format!(
                     " [INVALID WAIVER IGNORED: expires={exp} is not YYYY-MM-DD]"
@@ -635,17 +645,22 @@ struct InlineWaiver {
     expires: Option<String>,
 }
 
-/// Looks for `arbiter-ignore <RULE>[, <RULE>...][:] [reason] [expires=YYYY-MM-DD]`
-/// on the finding's line or the line directly above it.
-fn find_inline_waiver(lines: &[&str], line: usize, rule_id: &str) -> Option<InlineWaiver> {
-    let idx = line.checked_sub(1)?;
-    let start = idx.saturating_sub(1);
-    let window = lines.get(start..=idx.min(lines.len().checked_sub(1)?))?;
-    for l in window.iter().rev() {
-        let Some(pos) = l.find("arbiter-ignore") else {
+/// Looks for a `-- arbiter-ignore <RULE>[, <RULE>...][:] [reason] [expires=YYYY-MM-DD]`
+/// line comment on the finding's line, or standing alone on the line directly above it.
+/// Text inside strings and block comments never counts.
+fn find_inline_waiver(
+    directives: &HashMap<usize, waivers::Directive>,
+    line: usize,
+    rule_id: &str,
+) -> Option<InlineWaiver> {
+    for at in [line, line.checked_sub(1)?] {
+        let Some(d) = directives.get(&at) else {
             continue;
         };
-        let mut rest = l[pos + "arbiter-ignore".len()..].trim_start();
+        if at != line && !d.standalone {
+            continue;
+        }
+        let mut rest = d.text.as_str();
         let mut matched = false;
         // Consume a comma/space separated list of rule ids.
         loop {
@@ -670,10 +685,14 @@ fn find_inline_waiver(lines: &[&str], line: usize, rule_id: &str) -> Option<Inli
         let (reason, expires) = match after_ids.find("expires=") {
             Some(exp_pos) => (
                 after_ids[..exp_pos].trim().to_string(),
-                after_ids[exp_pos + "expires=".len()..]
-                    .split_whitespace()
-                    .next()
-                    .map(str::to_string),
+                // An empty `expires=` is malformed, not permanent.
+                Some(
+                    after_ids[exp_pos + "expires=".len()..]
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_string(),
+                ),
             ),
             None => (after_ids.to_string(), None),
         };

@@ -18,6 +18,8 @@ pub enum PatchError {
         "refusing to patch `{0}`: the file changed on disk since it was scanned (re-run the scan)"
     )]
     Stale(String),
+    #[error("refusing to replace {0}: expected a writable regular file without links")]
+    UnsafeTarget(PathBuf),
     #[error("refusing to auto-apply the {rule_id} patch to `{path}`: {reason}")]
     NeedsReview {
         rule_id: String,
@@ -437,8 +439,18 @@ pub fn generate_merged_patches(graph: &ProjectGraph, report: &ScanReport) -> Vec
     merged
 }
 
-/// Fails unless the file on disk still holds exactly the source the patch was built from.
-fn verify_unchanged_on_disk(path: &Path, original_source: &str) -> Result<(), PatchError> {
+/// Fails unless `path` is a writable regular file with no other links (a symlink or
+/// hard link would let the patch rewrite a file outside the project), and still holds
+/// exactly the source the patch was built from. Returns the permissions to keep.
+fn check_target(path: &Path, original_source: &str) -> Result<fs::Permissions, PatchError> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.permissions().readonly() {
+        return Err(PatchError::UnsafeTarget(path.to_owned()));
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&metadata) != 1 {
+        return Err(PatchError::UnsafeTarget(path.to_owned()));
+    }
     let existing = fs::read(path)?;
     let Ok(text) = String::from_utf8(existing) else {
         return Err(PatchError::Io(std::io::Error::new(
@@ -452,41 +464,11 @@ fn verify_unchanged_on_disk(path: &Path, original_source: &str) -> Result<(), Pa
     if text != original_source {
         return Err(PatchError::Stale(path.display().to_string()));
     }
-    Ok(())
+    Ok(metadata.permissions())
 }
 
-/// Writes via a temp file + rename in the same directory, so an interrupted write
-/// never leaves a truncated script behind. Symlinks are resolved and the target's
-/// permissions are kept.
-fn write_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
-    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let dir = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "script".into());
-    let tmp = dir.join(format!(".{name}.arbiter-{}.tmp", std::process::id()));
-
-    let result = (|| {
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(contents.as_bytes())?;
-        file.sync_all()?;
-        if let Ok(meta) = fs::metadata(&target) {
-            fs::set_permissions(&tmp, meta.permissions())?;
-        }
-        fs::rename(&tmp, &target)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
-}
-
-pub fn apply_patch(proposal: &PatchProposal) -> Result<bool, PatchError> {
-    if !proposal.ast_verified {
+fn check_proposal(proposal: &PatchProposal) -> Result<(), PatchError> {
+    if !proposal.ast_verified || !luau_parses(&proposal.patched_source) {
         return Err(PatchError::InvalidLuau(proposal.roblox_path.clone()));
     }
     if let Some(reason) = &proposal.review_required {
@@ -496,42 +478,58 @@ pub fn apply_patch(proposal: &PatchProposal) -> Result<bool, PatchError> {
             reason: reason.clone(),
         });
     }
-    let Some(path) = &proposal.disk_path else {
-        return Ok(false);
-    };
-    verify_unchanged_on_disk(path, &proposal.original_source)?;
-    write_atomically(path, &proposal.patched_source)?;
-    Ok(true)
+    Ok(())
 }
 
-/// Applies all merged patches. Every target is validated (AST-verified, unchanged on
-/// disk, UTF-8) before any file is written, so a validation failure never leaves the
-/// project half-patched.
+/// Checks every proposal, then stages each patched file beside its destination, and
+/// only then renames them into place, re-checking each target just before. A failed
+/// check or write never truncates a script or leaves the project half-checked. Each
+/// rename is atomic on its own; the batch is not one transaction across directories.
+fn apply_batch(proposals: &[PatchProposal]) -> Result<usize, PatchError> {
+    for proposal in proposals {
+        check_proposal(proposal)?;
+        if let Some(path) = &proposal.disk_path {
+            check_target(path, &proposal.original_source)?;
+        }
+    }
+    let mut staged = Vec::new();
+    for proposal in proposals {
+        let Some(path) = &proposal.disk_path else {
+            continue;
+        };
+        let permissions = check_target(path, &proposal.original_source)?;
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(proposal.patched_source.as_bytes())?;
+        file.as_file().set_permissions(permissions)?;
+        file.as_file().sync_all()?;
+        staged.push((file.into_temp_path(), path, proposal));
+    }
+    let count = staged.len();
+    for (file, path, proposal) in staged {
+        check_target(path, &proposal.original_source)?;
+        file.persist(path).map_err(|e| e.error)?;
+    }
+    Ok(count)
+}
+
+pub fn apply_patch(proposal: &PatchProposal) -> Result<bool, PatchError> {
+    check_proposal(proposal)?;
+    Ok(apply_batch(std::slice::from_ref(proposal))? != 0)
+}
+
+/// Applies all merged patches. Every target is validated (AST-verified, a plain file,
+/// unchanged on disk, UTF-8) before any file is written, so a validation failure never
+/// leaves the project half-patched.
 pub fn apply_all_patches(
     graph: &ProjectGraph,
     report: &ScanReport,
 ) -> Result<Vec<PatchProposal>, PatchError> {
     let merged = generate_merged_patches(graph, report);
-    for proposal in &merged {
-        if !proposal.ast_verified {
-            return Err(PatchError::InvalidLuau(proposal.roblox_path.clone()));
-        }
-        if let Some(reason) = &proposal.review_required {
-            return Err(PatchError::NeedsReview {
-                rule_id: proposal.rule_id.clone(),
-                path: proposal.roblox_path.clone(),
-                reason: reason.clone(),
-            });
-        }
-        if let Some(path) = &proposal.disk_path {
-            verify_unchanged_on_disk(path, &proposal.original_source)?;
-        }
-    }
-    for proposal in &merged {
-        if let Some(path) = &proposal.disk_path {
-            write_atomically(path, &proposal.patched_source)?;
-        }
-    }
+    apply_batch(&merged)?;
     Ok(merged)
 }
 
@@ -1058,6 +1056,42 @@ end)
             .collect();
         assert!(leftovers.is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A patch never writes through a link: a symlink or a second hard link could point
+    /// outside the project. A bad target anywhere in the batch stops every write.
+    #[cfg(unix)]
+    #[test]
+    fn apply_refuses_linked_targets_before_writing_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("A.server.luau");
+        let second = dir.path().join("B.server.luau");
+        let outside = dir.path().join("outside.luau");
+        fs::write(&first, SHOP).unwrap();
+        fs::write(&outside, SHOP).unwrap();
+        std::os::unix::fs::symlink(&outside, &second).unwrap();
+
+        let mut a = script("1", "SSS/A.server.luau", SHOP);
+        a.disk_path = Some(first.clone());
+        let mut b = script("2", "SSS/B.server.luau", SHOP);
+        b.disk_path = Some(second.clone());
+        let graph = graph_with(vec![a, b]);
+        let report = scan_project(&graph);
+        assert!(matches!(
+            apply_all_patches(&graph, &report),
+            Err(PatchError::UnsafeTarget(_))
+        ));
+        assert_eq!(fs::read_to_string(&first).unwrap(), SHOP);
+        assert_eq!(fs::read_to_string(&outside).unwrap(), SHOP);
+
+        fs::remove_file(&second).unwrap();
+        fs::hard_link(&outside, &second).unwrap();
+        assert!(matches!(
+            apply_all_patches(&graph, &report),
+            Err(PatchError::UnsafeTarget(_))
+        ));
+        assert_eq!(fs::read_to_string(&first).unwrap(), SHOP);
+        assert_eq!(fs::read_to_string(&outside).unwrap(), SHOP);
     }
 
     /// Tow That Car: quarantining `return InsertService:LoadAsset(id)` would make every

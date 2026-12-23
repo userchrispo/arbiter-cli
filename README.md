@@ -66,7 +66,7 @@ cargo build --release --bin arbiter
 
 | Command | Purpose |
 | :--- | :--- |
-| `scan <path>` | Scan for exploits and backdoors. `--format human\|json\|sarif`, `--diff <base-ref>`, `--fail-on-critical` |
+| `scan <path>` | Scan for exploits and backdoors. `--format human\|json\|sarif`, `--compact`, `--diff <base-ref>`, `--fail-on critical\|high\|medium`, `--fail-on-critical`, `--show-waived` |
 | `ledger <path>` | Coverage Ledger of every client-triggerable surface. `--json`, `--strict`, `--require-handlers` |
 | `patch <path>` | Preview merged patches; `--apply` writes them to disk; `--json`. Patches marked review-only are shown but never written (see below) |
 | `confirm <path>` | Run the game's server scripts with fake players and confirm exploits as replay files; see [Confirming findings by running the game](#confirming-findings-by-running-the-game) |
@@ -92,7 +92,7 @@ Repeated commands on the same input reuse earlier work. The scripts and remotes 
 
 The cache lives in `ARBITER_CACHE_DIR`, else `$XDG_CACHE_HOME/arbiter` or `~/.cache/arbiter` (`%LOCALAPPDATA%\arbiter` on Windows), holds at most 256 entries, and is off with `ARBITER_NO_CACHE=1`. `scan --diff` always reruns the analysis. The library's `ProjectGraph::load` never caches; `ProjectGraph::load_cached` does.
 
-Exit codes: `0` success, `1` policy failure (`--fail-on-critical`, `ledger --strict`, `ledger --require-handlers`, `redteam --fail-on-verified`, `confirm --fail-on-confirmed`, or `confirm --replay` while the exploit still reproduces), `2` usage, I/O, or git error.
+Exit codes: `0` success, `1` policy failure (`--fail-on`, `--fail-on-critical`, `ledger --strict`, `ledger --require-handlers`, `redteam --fail-on-verified`, `confirm --fail-on-confirmed`, or `confirm --replay` while the exploit still reproduces), `2` usage, I/O, or git error.
 
 ## How the input-validation rules work
 
@@ -193,11 +193,16 @@ Findings are attributed to the handler whose lines contain them, or whose surfac
 
 ```bash
 # Only report findings in files changed since main (committed, staged, unstaged, and untracked)
-arbiter scan . --diff origin/main --fail-on-critical
+arbiter scan . --diff origin/main --fail-on high
 
-# SARIF for GitHub code scanning (relative URIs, security-severity, rule metadata)
-arbiter scan . --format sarif > arbiter.sarif
+# SARIF for GitHub code scanning (relative URIs, security-severity, rule metadata).
+# The report is written even when a finding makes the exit code 1.
+arbiter scan . --diff origin/main --fail-on high --format sarif --compact > arbiter.sarif
 ```
+
+`--fail-on critical|high|medium` exits `1` when an unwaived, non-advisory finding is at that severity or above (`Info` never counts). `--fail-on-critical` is the same as `--fail-on critical`. Without either, findings never change the exit code. `--compact` drops JSON and SARIF whitespace. `--show-waived` lists each waived finding with its reason and expiry in human output.
+
+`--diff` still loads every script, so module following and cross-script checks see the whole game; only findings in changed files are reported. Changed files are read from git with NUL separators, so names with spaces or newlines are matched exactly. A change to the target's `arbiter.toml` puts the whole target in scope, because configuration changes how every script is judged.
 
 `--diff` exits with code `2` when git cannot resolve the base ref, or the path is not in a git repository, so a typo can never turn into a silently clean scan; the error names the ref rather than printing git's own output. Human output counts both the scripts loaded and the scripts changed since the base ref, and says so plainly when none changed. For a place file, all of its findings are in scope when the file itself changed.
 
@@ -210,7 +215,7 @@ local ack = PromptRemote:InvokeClient(player)
 local x = r:InvokeClient(p) -- arbiter-ignore ARB-005, ARB-007: reviewed
 ```
 
-A waiver applies to the finding on its own line or the line directly below it. `expires=` must be `YYYY-MM-DD`; once the date has passed (UTC), or if the date is malformed, the finding is reported again with a note. Set `ARBITER_TODAY=YYYY-MM-DD` to pin the date in reproducible CI runs.
+A waiver is a Luau line comment: text inside a string or a block comment never waives anything. A comment at the end of a line covers that line only; a comment alone on its line also covers the line directly below it. Rule ids must match exactly (`ARB-0050` is not `ARB-005`). `expires=` must be a real calendar date, `YYYY-MM-DD`, and is inclusive through that UTC date; an empty `expires=` is malformed, not permanent; once the date has passed (UTC), or if the date is malformed, the finding is reported again with a note. Set `ARBITER_TODAY=YYYY-MM-DD` to pin the date in reproducible CI runs.
 
 ## `arbiter.toml`
 
@@ -240,6 +245,14 @@ max_string_length = 50
 `scan_place`, `list_rules`, `generate_patch`, `apply_patch`, `generate_fuzz_harness`, `check_ledger`, `get_security_guide`, `redteam_plan`, `redteam_explorer_harness`, `redteam_verify_poc`.
 
 Every tool carries MCP annotations. All of them are read-only except `apply_patch`, which writes to disk. Paths under system directories are refused. Set `ARBITER_MCP_ROOT=/path/to/projects` to confine every tool to one directory tree.
+
+## Applying patches safely
+
+`patch --apply` regenerates patches from the files as they are now and checks every target before it writes anything: the patch must parse, must not be review-only, and the file must be a writable regular file whose bytes still match what was scanned. Symlinks are refused, and on Unix so is a file with more than one hard link, since either could make the patch rewrite a file outside the project. Each patched file is staged beside its destination, the target is checked once more, and the staged file is renamed into place, keeping its permissions. A rename is atomic, but a batch across directories is not one transaction.
+
+## Performance
+
+Release builds strip symbols (`cargo build --release --locked --bin arbiter`). A running MCP server keeps the last `scan_place` result for one small Luau file with default configuration and serves it again only when the freshly loaded graph and the format are identical, so a same-length edit is never served stale; files with waivers are never cached, because a waiver can expire while the server runs. A directory walk stops with an error (exit `2`) beyond 32 levels, 250,000 files or 25,000 source files, rather than reporting a partial scan as clean. `benches/` holds the comparison harness (`benches/compare.py`, `benches/measure.c`) and its results.
 
 ## Robustness
 

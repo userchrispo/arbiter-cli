@@ -92,6 +92,14 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
         if script.disabled || script.exec_context == ExecContext::Client {
             continue;
         }
+        // Every handler marker uses a dot except these three forms.
+        if !script.source.contains('.')
+            && !script.source.contains("defineQuery(")
+            && !script.source.contains("EventMiddleware")
+            && !script.source.contains("GetJoinData")
+        {
+            continue;
+        }
         let lines: Vec<&str> = script.source.lines().collect();
         let aliases = collect_instance_aliases(&lines);
         let resolve = |raw: String| aliases.get(&raw).cloned().unwrap_or(raw);

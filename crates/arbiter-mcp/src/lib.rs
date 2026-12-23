@@ -41,6 +41,10 @@ fn tool_annotations(name: &str) -> Value {
 
 /// Handles one JSON-RPC message, or a batch (array) of them.
 pub fn handle_message(msg: &Value) -> Option<Value> {
+    dispatch_message(msg, &mut ScanCache::default())
+}
+
+fn dispatch_message(msg: &Value, cache: &mut ScanCache) -> Option<Value> {
     match msg {
         Value::Array(batch) if batch.is_empty() => Some(json!({
             "jsonrpc": "2.0",
@@ -48,14 +52,15 @@ pub fn handle_message(msg: &Value) -> Option<Value> {
             "error": { "code": -32600, "message": "Invalid Request: empty batch" }
         })),
         Value::Array(batch) => {
-            let responses: Vec<Value> = batch.iter().filter_map(handle_request).collect();
+            let responses: Vec<Value> = batch.iter().filter_map(|r| dispatch(r, cache)).collect();
             (!responses.is_empty()).then_some(Value::Array(responses))
         }
-        single => handle_request(single),
+        single => dispatch(single, cache),
     }
 }
 
 pub fn run_stdio_server() -> io::Result<()> {
+    let mut cache = ScanCache::default();
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
@@ -78,7 +83,7 @@ pub fn run_stdio_server() -> io::Result<()> {
                 continue;
             }
         };
-        if let Some(resp) = handle_message(&req) {
+        if let Some(resp) = dispatch_message(&req, &mut cache) {
             writeln!(stdout, "{}", resp)?;
             stdout.flush()?;
         }
@@ -87,6 +92,46 @@ pub fn run_stdio_server() -> io::Result<()> {
 }
 
 pub fn handle_request(req: &Value) -> Option<Value> {
+    dispatch(req, &mut ScanCache::default())
+}
+
+// Only the stdio session owns this entry. Compare the freshly loaded graph,
+// including configuration and paths, so even same-size edits invalidate it.
+#[derive(Default)]
+struct ScanCache {
+    last: Option<(ProjectGraph, bool, String)>,
+}
+
+impl ScanCache {
+    fn render(&mut self, graph: ProjectGraph, sarif: bool) -> String {
+        if let Some((previous, format, text)) = &self.last {
+            if sarif == *format && graph == *previous {
+                return text.clone();
+            }
+        }
+        self.last = None;
+        let report = scan_project(&graph);
+        let text = if sarif {
+            serde_json::to_string_pretty(&to_sarif_json(&report)).unwrap()
+        } else {
+            serde_json::to_string_pretty(&report).unwrap()
+        };
+        // Bound retained data to one small editor document and its response.
+        if graph.source_format == "Luau source"
+            && graph.scripts.len() == 1
+            // A waiver may expire during a long-running session.
+            && !graph.scripts[0].source.contains("arbiter-ignore")
+            && graph.scripts[0].source.len() <= 1024 * 1024
+            && graph.config == Default::default()
+            && text.len() <= 256 * 1024
+        {
+            self.last = Some((graph, sarif, text.clone()));
+        }
+        text
+    }
+}
+
+fn dispatch(req: &Value, cache: &mut ScanCache) -> Option<Value> {
     if !req.is_object() {
         return Some(json!({
             "jsonrpc": "2.0",
@@ -229,7 +274,7 @@ pub fn handle_request(req: &Value) -> Option<Value> {
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            call_tool(tool_name, &args)
+            call_tool(tool_name, &args, cache)
         }
         _ => {
             return Some(json!({
@@ -299,7 +344,7 @@ fn tool_error(msg: impl Into<String>) -> Value {
     json!({ "isError": true, "content": [{ "type": "text", "text": msg.into() }] })
 }
 
-fn call_tool(name: &str, args: &Value) -> Value {
+fn call_tool(name: &str, args: &Value, cache: &mut ScanCache) -> Value {
     match name {
         "list_rules" => {
             let text = serde_json::to_string_pretty(&all_rules()).unwrap_or_default();
@@ -326,12 +371,7 @@ fn call_tool(name: &str, args: &Value) -> Value {
                 .unwrap_or("json");
             match ProjectGraph::load(&path) {
                 Ok(graph) => {
-                    let report = scan_project(&graph);
-                    let text = if format.eq_ignore_ascii_case("sarif") {
-                        serde_json::to_string_pretty(&to_sarif_json(&report)).unwrap_or_default()
-                    } else {
-                        serde_json::to_string_pretty(&report).unwrap_or_default()
-                    };
+                    let text = cache.render(graph, format.eq_ignore_ascii_case("sarif"));
                     json!({ "content": [{ "type": "text", "text": text }] })
                 }
                 Err(e) => tool_error(e.to_string()),
@@ -529,6 +569,39 @@ fn call_tool(name: &str, args: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_reloads_same_length_edits_and_separates_formats() {
+        let dir = std::env::temp_dir().join(format!("arbiter-cache-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("example.server.luau");
+        let mut cache = ScanCache::default();
+        let mut scan = |format: &str| {
+            let reply = call_tool(
+                "scan_place",
+                &json!({"path": path, "format": format}),
+                &mut cache,
+            );
+            serde_json::from_str::<Value>(reply["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        std::fs::write(&path, "print(12345)  ").unwrap();
+        let initial = scan("json");
+        assert_eq!(initial["findings"], json!([]));
+        assert_eq!(scan("json"), initial);
+        std::fs::write(&path, "require(12345)").unwrap();
+        let changed = scan("json");
+        assert_eq!(changed["findings"][0]["rule_id"], "ARB-005");
+        assert_eq!(scan("sarif")["version"], "2.1.0");
+        assert_eq!(scan("json"), changed);
+        // A same-length edit must not be served from the cache.
+        std::fs::write(&path, "require(23456)").unwrap();
+        assert_eq!(
+            scan("json")["findings"][0]["code_excerpt"],
+            "require(23456)"
+        );
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn mcp_initialize_ping_list_tools_and_sandboxing() {

@@ -29,3 +29,7 @@ serde_json = "1.0"
 similar = "3.2"
 thiserror = "2.0"
 walkdir = "2.5"
+
+# Keep development symbols while shipping a smaller standalone CLI.
+[profile.release]
+strip = "symbols"
