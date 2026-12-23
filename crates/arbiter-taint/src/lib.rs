@@ -391,10 +391,10 @@ pub fn all_rules() -> Vec<RuleMetadata> {
         },
         RuleMetadata {
             id: "ARB-026",
-            name: "Competing ProcessReceipt callbacks",
+            name: "Competing ProcessReceipt or OnServerInvoke callbacks",
             category: "Monetization",
             severity: Severity::High,
-            summary: "More than one server script assigns MarketplaceService.ProcessReceipt; only the last assignment runs, so purchases handled by the others are never granted or are granted twice.",
+            summary: "MarketplaceService.ProcessReceipt is assigned in more than one server script, or a RemoteFunction's OnServerInvoke is assigned more than once; only the last assignment runs, so purchases handled by the others are never granted, or the checks in the replaced callback never run.",
         },
         RuleMetadata {
             id: "ARB-027",
@@ -409,6 +409,20 @@ pub fn all_rules() -> Vec<RuleMetadata> {
             category: "DataStore",
             severity: Severity::High,
             summary: "A client value picks the key of a DataStore or MemoryStore read or write, and the key is not built from the sender's UserId or checked against keys the sender owns, so one player can read, overwrite or wipe another's data.",
+        },
+        RuleMetadata {
+            id: "ARB-029",
+            name: "Client text shown to other players without filtering",
+            category: "Compliance",
+            severity: Severity::High,
+            summary: "A client string reaches FireAllClients, MessagingService:PublishAsync or a .Text write without TextService:FilterStringAsync; Roblox removes experiences that show unfiltered user text.",
+        },
+        RuleMetadata {
+            id: "ARB-030",
+            name: "Client-chosen URL in a server HTTP request",
+            category: "Networking",
+            severity: Severity::High,
+            summary: "A client value sets the URL of HttpService:GetAsync, PostAsync or RequestAsync, so a client can send the game's servers' requests to any host or spend the shared HTTP budget.",
         },
     ]
 }
@@ -541,6 +555,7 @@ pub fn scan_project_with_diff(
     }
     let unresolved_dispatchers = add_action_surfaces(graph, &handler_spans, &mut remotes);
     check_competing_receipts(graph, &mut raw_findings);
+    check_competing_invoke_callbacks(graph, &mut raw_findings);
 
     // Apply auditable inline waivers (`-- arbiter-ignore ARB-XXX: reason expires=YYYY-MM-DD`)
     let today = today_utc_iso();
@@ -620,6 +635,78 @@ pub fn scan_project_with_diff(
         findings,
         waived_findings,
         coverage_ledger,
+    }
+}
+
+/// ARB-026 for RemoteFunctions: "only the last definition executes" when a
+/// RemoteFunction's `OnServerInvoke` is assigned more than once, so a later handler
+/// (often a debug or unvalidated one) silently replaces the checked one. Remotes are
+/// matched by instance name, and only names the project spells out (a place instance,
+/// or a quoted name in the script) count, so two unrelated locals called `rf` do not.
+fn check_competing_invoke_callbacks(graph: &ProjectGraph, findings: &mut Vec<Finding>) {
+    let mut by_name: HashMap<String, Vec<(&ScriptUnit, usize, String)>> = HashMap::new();
+    for script in &graph.scripts {
+        if script.disabled
+            || script.exec_context == ExecContext::Client
+            || !script.source.contains("OnServerInvoke")
+        {
+            continue;
+        }
+        let clean = strip_comments_preserving_lines(&script.source);
+        for (idx, line) in clean.lines().enumerate() {
+            let code = strip_string_literals_for_code_scan(line);
+            let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+            let Some(pos) = compact.find(".OnServerInvoke=") else {
+                continue;
+            };
+            if compact[pos + ".OnServerInvoke=".len()..].starts_with('=') {
+                continue;
+            }
+            let owner = &compact[..pos];
+            let name = owner
+                .rsplit(['.', ':', '('])
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c: char| c == '"' || c == '\'' || c == ')');
+            if name.is_empty() {
+                continue;
+            }
+            let spelled = graph.remotes.iter().any(|r| r.name == name)
+                || script.source.contains(&format!("\"{name}\""))
+                || script.source.contains(&format!("'{name}'"));
+            if !spelled {
+                continue;
+            }
+            by_name.entry(name.to_string()).or_default().push((
+                script,
+                idx + 1,
+                line.trim().to_string(),
+            ));
+        }
+    }
+    let mut names: Vec<_> = by_name.into_iter().filter(|(_, v)| v.len() > 1).collect();
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, sites) in names {
+        let count = sites.len();
+        for (script, line, excerpt) in sites {
+            findings.push(Finding {
+                rule_id: "ARB-026".into(),
+                title: "Competing OnServerInvoke callbacks".into(),
+                category: "Networking".into(),
+                severity: Severity::High,
+                confidence: Confidence::HighStatic,
+                script_id: script.id.clone(),
+                roblox_path: script.roblox_path.clone(),
+                disk_path: script.disk_path.as_ref().map(|p| p.display().to_string()),
+                line,
+                target_param: None,
+                code_excerpt: excerpt,
+                message: format!("{name}.OnServerInvoke is assigned {count} times; only the last assignment to run handles calls, so the checks in the other callbacks never run."),
+                remediation: "Assign OnServerInvoke once per RemoteFunction and route on the arguments inside that one callback.".into(),
+                remaining_taint: vec!["REPLACED_CALLBACK".into()],
+                ast_verified: false,
+            });
+        }
     }
 }
 
@@ -1552,6 +1639,8 @@ fn analyze_script(
                         AstRule::CodeLoad => "ARB-005",
                         AstRule::Relay => "ARB-027",
                         AstRule::StoreKey => "ARB-028",
+                        AstRule::UnfilteredText => "ARB-029",
+                        AstRule::HttpUrl => "ARB-030",
                     };
                     // ARB-005 provenance already reports a client-chosen LoadAsset id.
                     if f.rule == AstRule::CodeLoad
@@ -1794,6 +1883,20 @@ fn taint_rule_finding(
             Severity::High,
             "A client value picks which DataStore or MemoryStore key is read or written, and the key is not tied to the sender's UserId, so one player can load, overwrite or wipe another player's (or a guild's) data.",
             "Build keys on the server from the sender (\"Player_\" .. player.UserId), or check that the client's key is one the sender owns (a server table lookup) before using it.",
+        ),
+        "ARB-029" => (
+            "Client text shown to other players without filtering",
+            "Compliance",
+            Severity::High,
+            "A client string reaches other players (FireAllClients, MessagingService:PublishAsync or a .Text write) without passing through TextService:FilterStringAsync. Roblox requires filtering any text the developer does not control and removes experiences where it finds unfiltered text.",
+            "Filter on the server first: local ok, result = pcall(TextService.FilterStringAsync, TextService, text, player.UserId) and send result:GetNonChatStringForBroadcastAsync(); show nothing if the call fails.",
+        ),
+        "ARB-030" => (
+            "Client-chosen URL in a server HTTP request",
+            "Networking",
+            Severity::High,
+            "A client value sets the URL of HttpService:GetAsync, PostAsync or RequestAsync, so any client can make the game's servers send requests (with any headers the request adds) to a host of its choice, abuse the experience's shared 500 requests per minute budget, or reach the game's own webhooks.",
+            "Never take a URL from the client. Let the client send a key and look the URL up in a server table, or build the URL on the server from a fixed host.",
         ),
         other => unreachable!("not a taint rule: {other}"),
     };

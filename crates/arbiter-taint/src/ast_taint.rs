@@ -98,6 +98,10 @@ pub(crate) enum AstRule {
     Relay,
     /// ARB-028: the client picks which DataStore or MemoryStore key is read or written.
     StoreKey,
+    /// ARB-029: client text shown to other players without `TextService` filtering.
+    UnfilteredText,
+    /// ARB-030: the client picks the URL of a server HTTP request.
+    HttpUrl,
 }
 
 #[derive(Debug, Clone)]
@@ -2103,6 +2107,11 @@ enum SinkKind {
     Relay,
     /// Key of a DataStore or MemoryStore call not tied to the sender's UserId.
     StoreKey,
+    /// Text other players see: `FireAllClients` arguments, `MessagingService`
+    /// messages, a `.Text` write.
+    Display,
+    /// URL of `HttpService:GetAsync`/`PostAsync`/`RequestAsync`.
+    HttpUrl,
 }
 
 struct SinkEvent {
@@ -2281,6 +2290,8 @@ impl<'a, 's> Analyzer<'a, 's> {
                 AstRule::CodeLoad,
                 AstRule::Relay,
                 AstRule::StoreKey,
+                AstRule::UnfilteredText,
+                AstRule::HttpUrl,
             ] {
                 // A saved currency value is ARB-001's, and a saved string ARB-002's.
                 if rule == AstRule::SaveValue
@@ -2453,6 +2464,23 @@ impl<'a, 's> Analyzer<'a, 's> {
                             }
                             vec!["CLIENT_CHOSEN_KEY"]
                         }
+                        // Roblox removes experiences that show unfiltered user text.
+                        // A filtered string comes out of `FilterStringAsync` as a
+                        // result object, which is no longer client data here.
+                        (AstRule::UnfilteredText, SinkKind::Display)
+                            if hint & STRING != 0 || g.contains(G::TYPE_STR) =>
+                        {
+                            if g.contains(G::KNOWN) {
+                                continue;
+                            }
+                            vec!["UNFILTERED_TEXT"]
+                        }
+                        (AstRule::HttpUrl, SinkKind::HttpUrl) => {
+                            if g.contains(G::KNOWN) {
+                                continue;
+                            }
+                            vec!["CLIENT_CHOSEN_URL"]
+                        }
                         (AstRule::Relay, SinkKind::Relay) => {
                             if g.intersects(
                                 G::TYPE_NUM | G::TYPE_STR | G::TYPE_BOOL | G::TYPE_VEC | G::KNOWN,
@@ -2497,7 +2525,7 @@ impl<'a, 's> Analyzer<'a, 's> {
                         .unwrap_or(ev.top_line),
                     _ => ev.stmt_line,
                 };
-                const ORDER: [&str; 19] = [
+                const ORDER: [&str; 21] = [
                     "UNTRUSTED_TYPE",
                     "MAY_BE_NAN",
                     "MAY_BE_INF",
@@ -2517,6 +2545,8 @@ impl<'a, 's> Analyzer<'a, 's> {
                     "UNTRUSTED_CODE_EXEC",
                     "UNVALIDATED_RELAY",
                     "CLIENT_CHOSEN_KEY",
+                    "UNFILTERED_TEXT",
+                    "CLIENT_CHOSEN_URL",
                 ];
                 labels.sort_by_key(|l| ORDER.iter().position(|o| o == l));
                 out.push(AstFinding {
@@ -2809,6 +2839,9 @@ impl<'a, 's> Analyzer<'a, 's> {
             }
             "Parent" | "Anchored" | "Value" | "CanCollide" | "Transparency" => {
                 self.sink(SinkKind::InstanceAction, owner_roots);
+            }
+            "Text" if !value.is_empty() => {
+                self.sink(SinkKind::Display, value.clone());
             }
             _ => {}
         }
@@ -3402,8 +3435,36 @@ impl<'a, 's> Analyzer<'a, 's> {
                 return opaque(joined(vals));
             }
             "FireAllClients" => {
+                for v in &vals {
+                    self.sink(SinkKind::Display, v.clone());
+                }
                 self.sink(SinkKind::Relay, joined(vals));
                 return Roots::new();
+            }
+            "PublishAsync" if receiver_text.is_some_and(|r| r.contains("Messaging")) => {
+                if let Some(v) = vals.get(1) {
+                    self.sink(SinkKind::Display, v.clone());
+                }
+                return Roots::new();
+            }
+            "GetAsync" | "PostAsync" | "RequestAsync"
+                if receiver_text.is_some_and(|r| r.contains("Http")) =>
+            {
+                let url = match args.first().map(|a| strip(a)) {
+                    Some(Expression::TableConstructor(t)) => t
+                        .fields()
+                        .iter()
+                        .find_map(|f| match f {
+                            Field::NameKey { key, value, .. } if ident(key) == "Url" => Some(value),
+                            _ => None,
+                        })
+                        .map(|v| self.eval(v, st))
+                        .unwrap_or_default(),
+                    Some(_) => vals.first().cloned().unwrap_or_default(),
+                    None => Roots::new(),
+                };
+                self.sink(SinkKind::HttpUrl, url);
+                return opaque(joined(vals));
             }
             "SetAsync" => {
                 if let Some(v) = vals.get(1) {

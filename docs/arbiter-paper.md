@@ -248,7 +248,7 @@ Arbiter scans untrusted free models, so a hostile script must not be able to cra
 
 ## 7. Rule catalogue
 
-Arbiter ships 28 rules. Seventeen are decided by the AST passes in Section 6, one by a provenance tracer, one by a project-wide pass, and nine by line-level heuristics that look for specific API patterns. The table lists every rule, its default severity and how it is decided. ARB-020 to ARB-023 were added on the evening of 11 December from the research in Section 2.2, and ARB-001, ARB-004 and ARB-006 were widened at the same time (Section 7.3). ARB-024 to ARB-028 were added on 23 December from a second line of work, ported onto the AST engine, together with wider ARB-005 and ARB-010 checks.
+Arbiter ships 30 rules. Nineteen are decided by the AST passes in Section 6, one by a provenance tracer, one by a project-wide pass, and nine by line-level heuristics that look for specific API patterns. The table lists every rule, its default severity and how it is decided. ARB-020 to ARB-023 were added on the evening of 11 December from the research in Section 2.2, and ARB-001, ARB-004 and ARB-006 were widened at the same time (Section 7.3). ARB-024 to ARB-028 were added on 23 December from a second line of work, ported onto the AST engine, together with wider ARB-005 and ARB-010 checks. ARB-029, ARB-030 and the `OnServerInvoke` half of ARB-026 build checks the 11 December research proposed (appendix A F24 and F57, appendix B H2).
 
 | Rule | What it catches | Severity | Decided by |
 | --- | --- | --- | --- |
@@ -277,9 +277,11 @@ Arbiter ships 28 rules. Seventeen are decided by the AST passes in Section 6, on
 | ARB-023 | A client value saved without a type check, a client number saved without NaN and infinity checks, or a client-chosen key under saved data that is not looked up in a server table | High | AST taint |
 | ARB-024 | A client value sets the amount of `TakeDamage` or a `Health` write (even clamped), or a client-chosen Humanoid takes damage with no server hit check | High | AST taint |
 | ARB-025 | The server destroys, kicks, reparents or edits a client-chosen Instance with no location or permission check | High | AST taint |
-| ARB-026 | `ProcessReceipt` assigned in more than one server script, so only one callback ever runs | High | Project-wide |
+| ARB-026 | `ProcessReceipt` assigned in more than one server script, or one RemoteFunction's `OnServerInvoke` assigned more than once, so only the last callback runs | High | Project-wide |
 | ARB-027 | A client value rebroadcast with `FireAllClients` with no type check | Medium (Advisory) | AST taint |
 | ARB-028 | A client value picks a DataStore or MemoryStore key that is not tied to the sender's `UserId` or a server list | High | AST taint |
+| ARB-029 | Client text shown to other players (`FireAllClients`, `MessagingService`, `.Text`) without `TextService:FilterStringAsync`; Roblox removes experiences with unfiltered text | High | AST taint |
+| ARB-030 | A client value sets the URL of a server `HttpService` request | High | AST taint |
 
 Every finding carries a confidence (`HighStatic` or `Advisory`), an `ast_verified` flag, the client value it is about (`target_param`, such as `qty` or `payload.hits`), its `remaining_taint` labels and a fix hint. Inline waivers (`-- arbiter-ignore ARB-007: reason expires=2027-06-01`) silence a finding on their own line or the next one until the date passes.
 
@@ -358,7 +360,7 @@ On the demo place, the ARB-001 patch inserts one guard before the existing check
      if not item or qty <= 0 then return end
 ```
 
-Bounds come from `arbiter.toml` (`max_quantity`, `max_string_length`). ARB-019, ARB-020 to ARB-028 and the economy variant of ARB-004 get no automatic patch, because their fix is a design decision or depends on the game's own data.
+Bounds come from `arbiter.toml` (`max_quantity`, `max_string_length`). ARB-019, ARB-020 to ARB-030 and the economy variant of ARB-004 get no automatic patch, because their fix is a design decision or depends on the game's own data.
 
 ### 9.2 The fuzzer
 
@@ -479,7 +481,8 @@ The work described in this paper happened on 11 December 2026, in 77 commits on 
 | Research rule fixes: ARB-001, 004, 006 widened; ARB-020 to ARB-023; validators, Rojo suffixes, Knit signals | `claude/integration` @ eae429f | 149 |
 | Luau runtime and `arbiter confirm`; `Confirmed` ledger status, merged | `claude/integration` @ 63a9d79 | 165 |
 | Main's 13 Dec work merged in: `--fail-on`, `--compact`, `--show-waived`, comment-only waivers, link-safe staged `patch --apply`, walk limits, MCP cache (23 Dec) | `claude/combine-main-vibrant` @ e212d0e | 172 |
-| Second line of work ported onto the AST: ARB-024 to ARB-028, remote `require` in ARB-005, hidden loaders, redacted session cookies in ARB-010 (23 Dec) | `claude/combine-main-vibrant` | 188 |
+| Second line of work ported onto the AST: ARB-024 to ARB-028, remote `require` in ARB-005, hidden loaders, redacted session cookies in ARB-010 (23 Dec) | `claude/combine-main-vibrant` @ 870c944 | 188 |
+| Research checks built: ARB-029 unfiltered text, ARB-030 client-chosen HTTP URL, replaced `OnServerInvoke` in ARB-026 (23 Dec) | `claude/combine-main-vibrant` | 191 |
 
 One branch is still not in the integration branch: the later part of `claude/outcome-proximity-rules` (the `NeedsReview` status and ARB-019 through wrappers).
 

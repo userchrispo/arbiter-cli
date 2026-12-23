@@ -10,7 +10,7 @@ For the design, the rules, how Arbiter was built and measured, and how it compar
 | :--- | :--- | :--- |
 | `arbiter-dom` | `crates/arbiter-dom` | Parses binary `.rbxl`/`.rbxm` (`rbx_binary 3.0.1`), XML `.rbxlx`/`.rbxmx` (`rbx_xml 3.0.1`), Rojo projects (built from `default.project.json` as Rojo would), folders and `.luau` scripts into `ProjectGraph`; reads `arbiter.toml`; on-disk load and scan cache |
 | `arbiter-adapters` | `crates/arbiter-adapters` | Discovers Raw `RemoteEvent`/`RemoteFunction`, ProximityPrompt (Triggered and hold events)/ClickDetector/DragDetector, server `Touched` connections, Blink `.blink` and Zap `.zap` IDL, ByteNet, Knit, Flamework, and TeleportData surfaces |
-| `arbiter-taint` | `crates/arbiter-taint` | 28 Roblox security rules (`ARB-001`–`ARB-028`), an AST taint engine for the input-validation rules, Coverage Ledger, inline waivers, SARIF 2.1.0 output, and a stack-safe `full_moon` parse guard |
+| `arbiter-taint` | `crates/arbiter-taint` | 30 Roblox security rules (`ARB-001`–`ARB-030`), an AST taint engine for the input-validation rules, Coverage Ledger, inline waivers, SARIF 2.1.0 output, and a stack-safe `full_moon` parse guard |
 | `arbiter-patcher` | `crates/arbiter-patcher` | Lossless Luau patch generator (line endings preserved byte-for-byte) with `full_moon` AST verification, unified diffs, and atomic, stale-checked writes |
 | `arbiter-fuzzer` | `crates/arbiter-fuzzer` | Studio / Open Cloud Luau fuzzer harnesses and the red-team engine (Phase-1 explorer, Phase-2 attack harness, 2-client collusion harness, CI regression export) |
 | `arbiter-runtime` | `crates/arbiter-runtime` | Sandboxed Luau runtime (`mlua`, Luau VM) with a mock Roblox server: runs the game's own server scripts with fake players, fuzzes their remotes, prompts and purchases, and confirms exploits as replay files |
@@ -114,6 +114,8 @@ ARB-001 (economy NaN/type), ARB-002 (UTF-8 to DataStore), ARB-011 (buffer reads)
 - ARB-005 (Critical), remote code loading: a client value reaches `require`, `loadstring` or `InsertService:GetObjects`, so the client picks which published code the server runs. `require(Modules:FindFirstChild(name))` picks from a server folder and is not reported; a client-chosen `LoadAsset` id is reported by the provenance tracer below.
 - ARB-027 (Medium, Advisory): a client value rebroadcast with `FireAllClients` with no type check, so the server relays crafted tables, huge strings or NaN to every player.
 - ARB-028 (High): a client value picks the key of a DataStore or MemoryStore `GetAsync`/`SetAsync`/`UpdateAsync`/`RemoveAsync`/`IncrementAsync`, and the key expression does not include the sender's `UserId` and the value is not looked up in a server list or table first (`table.find(SLOTS, slot)`). One player can otherwise read, overwrite or wipe another player's or a guild's data.
+- ARB-029 (High): a client string reaches other players through `FireAllClients`, `MessagingService:PublishAsync` or a `.Text` write without going through `TextService:FilterStringAsync`. Roblox's text-filtering guide makes the developer responsible for filtering any text they don't control and says the experience is removed until filtering is added. A filtered result (`result:GetNonChatStringForBroadcastAsync()`) is not client data, so it is not reported.
+- ARB-030 (High): a client value sets the URL of `HttpService:GetAsync`, `PostAsync` or `RequestAsync` (`{ Url = ... }`), so any client can point the game's servers at a host of its choice or spend the experience's shared 500-requests-per-minute HTTP budget. A fixed webhook URL with a client value in the body is not reported.
 - Values looked up on the server with a client key (`Catalog[itemId]`) are not treated as client data.
 - Findings point at a statement inside the handler, and `target_param` names the exact value (`qty`, `data.qty`).
 
@@ -129,7 +131,7 @@ ARB-003, ARB-004, ARB-006, ARB-015, ARB-019 and ARB-022 are decided per handler 
 
 Project-wide and line rules:
 
-- ARB-026 (High): `MarketplaceService.ProcessReceipt` is assigned in more than one server script. Roblox keeps only the last assignment that runs, so the products the other callbacks handle are charged but never granted. One finding per assignment.
+- ARB-026 (High): `MarketplaceService.ProcessReceipt` is assigned in more than one server script, or one RemoteFunction's `OnServerInvoke` is assigned more than once (matched by the instance name, which must appear as a place instance or a quoted name in the script). Roblox runs only the last assignment, so products the other receipt callbacks handle are charged but never granted, and the checks in a replaced `OnServerInvoke` never run. One finding per assignment.
 - ARB-005 also catches loaders hidden from simple searches: a bare reference to `getfenv`, `setfenv` or `loadstring` (`local f = getfenv`), a reversed name (`("gnirtsdaol"):reverse()`), and `require(id)` where `id` is a local set to an asset-id number.
 - ARB-010 also reports a `.ROBLOSECURITY` session cookie in any script, server scripts included, since anyone with the place file or edit access can read it. Every ARB-010 finding shows the line with the secret replaced by `<redacted secret>`, so reports, SARIF and CI logs never copy it.
 

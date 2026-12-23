@@ -544,3 +544,110 @@ end)
         &["ARB-005", "ARB-026", "ARB-027"],
     );
 }
+
+#[test]
+fn arb026_flags_a_replaced_on_server_invoke_callback() {
+    let a = script(
+        "Shop",
+        "local GetPrice = Remotes:WaitForChild(\"GetPrice\")\nGetPrice.OnServerInvoke = function(player, id)\n    if typeof(id) ~= \"string\" then return end\n    return Prices[id]\nend\n",
+    );
+    let b = script(
+        "Debug",
+        "local GetPrice = Remotes:WaitForChild(\"GetPrice\")\nGetPrice.OnServerInvoke = function(player, id)\n    return Prices[id]\nend\n",
+    );
+    let other = script(
+        "Other",
+        "local rf = Remotes.Thing\nrf.OnServerInvoke = function(player) return 1 end\n",
+    );
+    let other2 = script(
+        "Other2",
+        "local rf = Remotes.Other\nrf.OnServerInvoke = function(player) return 2 end\n",
+    );
+    let report = scan_project(&graph(vec![a, b, other, other2]));
+    let hits: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "ARB-026")
+        .map(|f| f.roblox_path.clone())
+        .collect();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    assert!(hits
+        .iter()
+        .all(|p| p.contains("Shop") || p.contains("Debug")));
+}
+
+#[test]
+fn arb029_flags_unfiltered_text_shown_to_others() {
+    expect(
+        r#"
+Sign.OnServerEvent:Connect(function(player, text)
+    if typeof(text) ~= "string" or #text > 100 then return end
+    workspace.Board.SurfaceGui.Label.Text = text
+end)
+"#,
+        &["ARB-029"],
+        &[],
+    );
+    expect(
+        r#"
+local TextService = game:GetService("TextService")
+Sign.OnServerEvent:Connect(function(player, text)
+    if typeof(text) ~= "string" or #text > 100 then return end
+    local ok, result = pcall(function()
+        return TextService:FilterStringAsync(text, player.UserId)
+    end)
+    if not ok then return end
+    workspace.Board.SurfaceGui.Label.Text = result:GetNonChatStringForBroadcastAsync()
+end)
+"#,
+        &[],
+        &["ARB-029"],
+    );
+    expect(
+        r#"
+local MessagingService = game:GetService("MessagingService")
+Shout.OnServerEvent:Connect(function(player, message)
+    if typeof(message) ~= "string" then return end
+    MessagingService:PublishAsync("Shouts", message)
+end)
+"#,
+        &["ARB-029"],
+        &[],
+    );
+}
+
+#[test]
+fn arb030_flags_client_chosen_http_urls() {
+    expect(
+        r#"
+local HttpService = game:GetService("HttpService")
+Fetch.OnServerInvoke = function(player, url)
+    return HttpService:GetAsync(url)
+end
+"#,
+        &["ARB-030"],
+        &[],
+    );
+    expect(
+        r#"
+local HttpService = game:GetService("HttpService")
+Report.OnServerEvent:Connect(function(player, target)
+    HttpService:RequestAsync({ Url = target, Method = "POST" })
+end)
+"#,
+        &["ARB-030"],
+        &[],
+    );
+    expect(
+        r#"
+local HttpService = game:GetService("HttpService")
+local WEBHOOK = "https://example.org/hook"
+Report.OnServerEvent:Connect(function(player, reason)
+    if typeof(reason) ~= "string" then return end
+    HttpService:PostAsync(WEBHOOK, HttpService:JSONEncode({ reason = reason }))
+end)
+"#,
+        &[],
+        &["ARB-030"],
+    );
+}
