@@ -81,15 +81,16 @@ The first command creates a temporary Git checkout with one edited script and 51
 
 | Median wall time | Reference | With filtered directory reads |
 | --- | ---: | ---: |
-| One edited script, 21 measurements per binary | 202.500 ms | 23.683 ms |
+| One edited script, build `313d46a` | 202.500 ms | 23.683 ms |
+| Same workload, installed build `6e63fb1` | 148.373 ms | 19.996 ms |
 
-That is about 8.5× faster on this particular synthetic case. Timing varies with the host and disk cache. Small games, edits that touch most files and binary place files may see little benefit.
+Each row used 21 measured runs per binary. The installed build was about 7.4× faster than its reference on this synthetic case. Timing varies with the host and disk cache. Small games, edits that touch most files and binary place files may see little benefit.
 
-The second command checked unchanged full-scan JSON byte for byte. The final 31-run comparison passed the CPU, memory and warm MCP thresholds. An earlier 11-run check on an intermediate build exceeded the CPU threshold for the demo place. Its median returned within the threshold on the larger run. These results do not establish a general full-scan speedup.
+The second command checked unchanged full-scan JSON byte for byte. The 31-run comparisons for both builds passed the CPU, memory and warm MCP thresholds. The table below uses the installed build (`6e63fb1`). An earlier 11-run check on an intermediate build exceeded the CPU threshold for the demo place. Its median returned within the threshold on the larger run. These results do not establish a general full-scan speedup.
 
 | Full scan, 31 measurements per binary | Reference median wall time | Updated median wall time |
 | --- | ---: | ---: |
-| Studio plugin | 21.980 ms | 23.389 ms |
-| Demo place | 18.166 ms | 17.031 ms |
-| Catalog | 7.462 ms | 7.246 ms |
-| Dense findings | 54.018 ms | 48.666 ms |
+| Studio plugin | 8.668 ms | 9.401 ms |
+| Demo place | 16.346 ms | 17.797 ms |
+| Catalog | 7.139 ms | 7.898 ms |
+| Dense findings | 56.961 ms | 51.717 ms |

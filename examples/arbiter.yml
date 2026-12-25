@@ -1,0 +1,34 @@
+# Copy to .github/workflows/arbiter.yml in your Roblox game repository.
+name: Review Roblox changes
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Change this to the Luau folder or a saved place in your game repository.
+      ARBITER_TARGET: src
+    steps:
+      - name: Check out the game
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Arbiter
+        working-directory: ${{ runner.temp }}
+        run: |
+          cargo install --locked --git https://github.com/userchrispo/arbiter-cli \
+            --rev 6e63fb1e1a70bdc049b6d15d430726420fa178a9 arbiter-cli
+
+      - name: Review saved code
+        shell: bash
+        run: |
+          arbiter scan "$ARBITER_TARGET" --require-scripts --fail-on high \
+            --format markdown >> "$GITHUB_STEP_SUMMARY"

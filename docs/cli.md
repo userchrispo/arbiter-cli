@@ -78,7 +78,11 @@ Choose `--fail-on medium`, `high` or `critical`. Higher severity findings count 
 
 ## GitHub Actions
 
-With your game checked out and Arbiter installed on the runner, add this step to an existing job. It checks the whole source folder. Set the path to match your repository.
+**Starting from a Roblox repository?** Copy [arbiter.yml](../examples/arbiter.yml) into `.github/workflows/arbiter.yml` in your game repository. Set `ARBITER_TARGET` to your source directory or a saved place or model that is checked into Git. It defaults to `src`. The workflow runs on pull requests and can also be started manually from the Actions tab once it is on your default branch.
+
+The example uses read-only repository permissions, installs a pinned CLI revision and writes the review to the job summary. It checks the entire target, including pre-existing warnings. A missing target or zero enabled scripts fails the job, which helps catch a misconfigured path. The report includes script and instance names, so check your repository visibility before using it. To update the CLI, replace the commit after `--rev` with a revision you have reviewed.
+
+**Already have a workflow?** With your game checked out and Arbiter installed on the runner, add this step to an existing job. Set the path to match your repository.
 
 ```yaml
 - name: Review Roblox scripts

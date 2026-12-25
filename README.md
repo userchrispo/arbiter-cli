@@ -10,7 +10,7 @@ Say an assistant adds a “Ready” popup. In a quick playtest, the popup appear
   InvokeClient waits for the client code to return. A notification can stall the server task that sent it.
 ```
 
-[See a sample report](docs/example.md) · [Try the before-and-after example](#try-it-on-one-line) · [CLI reference](docs/cli.md) · [Benchmarks](benches/README.md)
+[See a sample report](docs/example.md) · [Try the before-and-after example](#try-it-on-one-line) · [CLI reference](docs/cli.md) · [GitHub Actions](docs/cli.md#github-actions) · [Benchmarks](benches/README.md)
 
 ## When to use it
 
@@ -35,6 +35,8 @@ Install [Rust and Cargo](https://rustup.rs/) and Git. The project is tested with
 cargo install --locked --git https://github.com/userchrispo/arbiter-cli arbiter-cli
 arbiter --version
 ```
+
+**Prefer to review pull requests on GitHub?** [Copy this workflow](docs/cli.md#github-actions) into your game repository. Open the Actions run for each pull request to see the results.
 
 **Using Studio?** Save a local copy and pass the file itself, for example `arbiter scan "My Game.rbxl"`. A folder scan checks Luau source files and skips nested place and model files. For Rojo, pass the source directory, such as `src`.
 
@@ -94,7 +96,7 @@ Rerun `arbiter scan src --baseline before.json --fail-on high` after reviewing t
 
 ## How fast is a small Git review?
 
-In a [reproducible benchmark](benches/README.md#git-review-with-one-edited-script) with one edited script and 64 MiB of unchanged Luau, skipping unchanged source reads reduced the median review time from **203 ms to 24 ms**. Both versions returned identical JSON. This measures a synthetic Git change. Full place scans follow a different path.
+In a [reproducible benchmark](benches/README.md#git-review-with-one-edited-script) with one edited script and 64 MiB of unchanged Luau, skipping unchanged source reads reduced the median review time from **148 ms to 20 ms**. Both versions returned identical JSON. This measures a synthetic Git change. Full place scans follow a different path.
 
 ## Limits
 
