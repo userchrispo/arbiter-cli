@@ -83,6 +83,15 @@ fn diff_scopes_counts_waivers_and_findings_to_exact_paths() {
     );
     fs::write(dir.join("arbiter.toml"), "# changed").unwrap();
     assert_eq!(scan(root, &args, 1)["scripts_scanned"], 5);
+    let summary = Command::new(env!("CARGO_BIN_EXE_arbiter"))
+        .current_dir(root)
+        .args(["scan", "src", "--diff", "HEAD", "--format", "markdown"])
+        .output()
+        .unwrap();
+    assert!(summary.status.success());
+    let text = String::from_utf8(summary.stdout).unwrap();
+    assert!(text.contains("Full scan because arbiter.toml changed"));
+    assert!(!text.contains("Git changes since"));
 }
 
 #[test]

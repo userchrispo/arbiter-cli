@@ -84,6 +84,7 @@ dependencies = [
  "arbiter-mcp",
  "arbiter-patcher",
  "arbiter-taint",
+ "blake3",
  "clap",
  "serde",
  "serde_json",

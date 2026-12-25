@@ -127,23 +127,35 @@ fn parse_simple_toml(raw: &str) -> ArbiterConfig {
 
 impl ProjectGraph {
     pub fn load(path: &Path) -> Result<Self, DomError> {
+        Self::load_filtered(path, |_| true)
+    }
+
+    /// Select sources by path relative to the target directory. For a single
+    /// file the predicate receives its filename. Places are decoded as a unit
+    /// to preserve metadata and parse errors even when excluded.
+    pub fn load_filtered(path: &Path, include: impl Fn(&Path) -> bool) -> Result<Self, DomError> {
         if !path.exists() {
             return Err(DomError::NotFound(path.to_path_buf()));
         }
         if path.is_dir() {
-            return load_directory(path);
+            return load_directory(path, &include);
         }
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        match ext.as_str() {
+        let mut graph = match ext.as_str() {
             "rbxl" | "rbxm" => load_binary_dom(path),
             "rbxlx" | "rbxmx" => load_xml_dom(path),
             "luau" | "lua" => load_single_script(path),
             _ => Err(DomError::Unsupported(path.to_path_buf())),
+        }?;
+        if !include(path.file_name().map(Path::new).unwrap_or(path)) {
+            graph.scripts.clear();
+            graph.remotes.clear();
         }
+        Ok(graph)
     }
 }
 
@@ -331,14 +343,15 @@ fn load_single_script(path: &Path) -> Result<ProjectGraph, DomError> {
     })
 }
 
-fn load_directory(root: &Path) -> Result<ProjectGraph, DomError> {
+fn load_directory(root: &Path, include: &dyn Fn(&Path) -> bool) -> Result<ProjectGraph, DomError> {
     let has_rojo = root.join("default.project.json").exists();
     let mut scripts = Vec::new();
     let mut blink_files = Vec::new();
     let mut zap_files = Vec::new();
 
     let mut walked_entries = 0usize;
-    let mut parsed_sources = 0usize;
+    let mut source_count = 0usize;
+    let mut script_count = 0usize;
     for entry in WalkDir::new(root)
         .max_depth(33)
         .sort_by_file_name()
@@ -373,17 +386,26 @@ fn load_directory(root: &Path) -> Result<ProjectGraph, DomError> {
         if !matches!(ext.as_str(), "blink" | "zap" | "luau" | "lua") {
             continue;
         }
-        parsed_sources += 1;
-        if parsed_sources > 25_000 {
+        source_count += 1;
+        if source_count > 25_000 {
             return Err(DomError::Limit(root.to_owned(), "25,000 source files"));
         }
+        // Count before filtering to retain full-tree limits and script IDs
+        // without opening or allocating the contents of unchanged files.
+        let schema = ext == "blink" || ext == "zap";
+        if !schema {
+            script_count += 1;
+        }
+        let rel = path.strip_prefix(root).unwrap_or(path);
+        if !include(rel) {
+            continue;
+        }
         let source = read_source_lossy(path)?;
-        if ext == "blink" || ext == "zap" {
+        if schema {
             let files = if ext == "blink" { &mut blink_files } else { &mut zap_files };
             files.push(BlinkFile { path: path.to_owned(), source });
             continue;
         }
-        let rel = path.strip_prefix(root).unwrap_or(path);
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         let name = path
             .file_name()
@@ -395,7 +417,7 @@ fn load_directory(root: &Path) -> Result<ProjectGraph, DomError> {
         let is_in_workspace = rel_str.to_ascii_lowercase().contains("workspace");
 
         scripts.push(ScriptUnit {
-            id: format!("fs-{}", scripts.len() + 1),
+            id: format!("fs-{script_count}"),
             name,
             roblox_path: rel_str,
             disk_path: Some(path.to_path_buf()),

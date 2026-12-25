@@ -1,0 +1,164 @@
+# Arbiter CLI reference
+
+[Start with the walkthrough](../README.md) · [Read a real sample report](example.md) · [Compare builds](../benches/README.md)
+
+## Choose a target
+
+| Your project | Example | Scope |
+| --- | --- | --- |
+| A script | `arbiter scan Shop.server.luau` | Just this file. The filename and path inform the script context. |
+| A Rojo project | `arbiter scan src` | Source files under this directory. Pass the directory, not the project manifest. |
+| A Studio place | `arbiter scan "My Game.rbxl"` | Scripts in the saved place, including their instance paths. XML `.rbxlx` also works. |
+| A saved model | `arbiter scan Tree.rbxm` | Scripts in the saved model. XML `.rbxmx` also works. |
+
+Save changes before scanning. A directory scan walks `.luau`, `.lua`, `.blink` and `.zap` files. It does not open nested places or models or resolve a Rojo project's full mapping. It skips `.git`, `node_modules`, `target`, `Packages`, `ServerPackages`, `DevPackages`, `luau_packages` and `roblox_packages`. It stops with an error beyond 32 levels, 250,000 files or 25,000 sources. A full walk does not use `.gitignore`.
+
+A folder containing only a saved place can yield zero scripts. Pass the place itself. Add `--require-scripts` when an empty result should fail your workflow. Disabled scripts count toward the legacy JSON field `scripts_scanned` but the rule checks skip them. Human and Markdown summaries separate checked and disabled scripts.
+
+## Read a finding
+
+```sh
+arbiter rules
+arbiter explain ARB-007
+arbiter scan src --show-code --show-waived
+arbiter ledger src
+```
+
+Start at the script and line in the result. `explain` gives a plain-language reason, a suggested review and a verification step. A helper elsewhere may already address the warning. Check the surrounding code before changing it.
+
+`ledger` groups findings by the script containing a recognized interaction. Several handlers in one script may share a flag. The JSON status `VerifiedSafe` means no matching finding. It offers no runtime guarantee. `ledger --strict` exits 1 when the ledger contains an unresolved entry.
+
+## Baselines
+
+A baseline lets you take on a project with a backlog and make the next edit without accepting new warnings by accident.
+
+```sh
+arbiter baseline src --out before.json
+# Edit and save the game.
+arbiter scan src --baseline before.json --fail-on high
+arbiter scan src --baseline before.json --format json --compact
+```
+
+- Use the same target spelling, directory layout, configuration and Arbiter version for both runs. A baseline comparison requires at least one enabled script. You cannot combine it with `--diff`.
+- `--out` creates a new file and refuses to overwrite an existing one. Omit it to write JSON to standard output. Store the snapshot outside your script files. Keep the approved copy under review so a change cannot quietly reset its own check.
+- The snapshot contains a schema version, target name, source format and sorted BLAKE3 fingerprints. The input to each fingerprint includes the rule ID, project-relative or instance path, severity, confidence, target parameter and trimmed source excerpt. No raw excerpts or waiver notes are saved. Treat the snapshot as project metadata.
+- Line numbers are excluded. Inserting blank lines usually keeps the match. Changing a path or the flagged line can produce a new match. Identical occurrences count separately where the rule reports them. If two occurrences are indistinguishable, the first consumes the earlier match.
+- The tool checks the target name and format. Two folders called `src` can still represent different games. A snapshot is a comparison aid, not a project identity check. `no longer seen` includes deleted, edited, disabled and newly waived code. It does not prove a fix.
+- Only newly reported findings count toward the threshold. Previously reported findings may still be important. Run `arbiter scan src` periodically to review the entire backlog.
+
+## Git changes
+
+```sh
+arbiter scan src --diff HEAD
+arbiter scan src --diff origin/main --fail-on high --format sarif > arbiter.sarif
+```
+
+Use a locally available base commit. Arbiter compares that revision with the working tree, including staged, unstaged and non-ignored untracked files. It checks **whole changed files**. An older warning in an edited file can fail the threshold. For an edited place, pass the file directly to check all its scripts.
+
+Deleted files have no current source to scan. Changing the target's `arbiter.toml` triggers a full scan. Directory traversal still checks limits, but Arbiter skips reading unchanged sources when filtering a directory. Run a full scan to include dependencies outside the change.
+
+## Reports and exit codes
+
+| Output | Intended use | Contents |
+| --- | --- | --- |
+| Default | Terminal review | Locations, reasons and next steps. `--show-code` includes source lines except for ARB-010. `--show-waived` includes waiver details. |
+| `--format markdown` | Review brief or CI summary | All selected rule groups, up to three locations per rule, omitted counts and suggested checks. Paths may be shortened. No code excerpts or waiver notes. |
+| `--format json` | Editors and tools | Full findings, source excerpts, paths, waiver details and ledger. With a baseline, `baseline.new_finding_indices` gives zero-based indices into the full `findings` array, alongside `unchanged` and `no_longer_seen` counts. |
+| `--format sarif` | Compatible reporting tools | SARIF 2.1.0 results. A baseline adds `baselineState` of `new` or `unchanged` to each current result. |
+
+Use `--compact` with JSON or SARIF to reduce whitespace. Only human and Markdown output limit the list to new findings during a comparison. The ledger and machine-readable results retain all current findings in scope. Full JSON can contain private code and credentials. Review paths, instance names and any sensitive data before sharing reports.
+
+| Scan exit | Meaning |
+| --- | --- |
+| 0 | Completed without reaching the requested threshold. With no threshold, any number of findings can exit 0. Empty diffs normally exit 0. |
+| 1 | An unwaived, non-advisory finding met the threshold. The report is still written. |
+| 2 | Invalid arguments, input, baseline, revision, traversal or output error. Includes no enabled scripts when using `--require-scripts` or a baseline. |
+
+Choose `--fail-on medium`, `high` or `critical`. Higher severity findings count too. `--fail-on-critical` is an alias for `--fail-on critical`.
+
+## GitHub Actions
+
+With your game checked out and Arbiter installed on the runner, add this step to an existing job. It checks the whole source folder. Set the path to match your repository.
+
+```yaml
+- name: Review Roblox scripts
+  shell: bash
+  run: arbiter scan src --require-scripts --fail-on high --format markdown >> "$GITHUB_STEP_SUMMARY"
+```
+
+GitHub renders the [job summary](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands#adding-a-job-summary) even if the threshold causes the command to fail. For a large backlog, supply `--baseline` with a trusted snapshot from the base revision. For a changed-file check, fetch the base revision and use `--diff`. Omit `--require-scripts` if documentation-only changes should pass.
+
+## Editor integration
+
+For an MCP client that accepts an `mcpServers` object, point it at the installed executable. The process communicates over standard input and output. Use an absolute executable path if the editor cannot find `arbiter`.
+
+```json
+{
+  "mcpServers": {
+    "arbiter": {
+      "command": "arbiter",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Ask the editor to run `scan_place` on a saved script, explain a rule and repeat the scan after editing. If the editor uses a cloud model, its own data-sharing settings apply to any results it sends to that model. The CLI's baseline and Markdown options run in the terminal.
+
+A running MCP server can reuse the last `scan_place` result for one Luau file
+with default configuration. It revalidates the path and loads the input on
+every request. It compares the complete graph and format before reuse.
+The session retains at most one document (up to 1 MiB of source) and response
+(up to 256 KiB of text) in memory. Closing the process clears it.
+
+## Auditing exceptions
+
+Put a line comment directly above the relevant line or at its end.
+
+```luau
+-- arbiter-ignore ARB-007: legacy prompt tracked in UI-42 expires=2027-06-01
+local answer = Prompt:InvokeClient(player)
+```
+
+Only Luau line comments count. Strings and block comments cannot waive findings.
+Use the exact rule ID. A trailing comment applies only to its own line.
+The optional final `expires=YYYY-MM-DD` is inclusive through that UTC date.
+An invalid or expired date keeps the finding visible. Omitting the field
+makes the waiver permanent. Use `--show-waived` for human output or inspect
+`waived_findings` in JSON. The MCP cache skips documents containing directives.
+
+## Applying fixes
+
+Review `arbiter patch path/to/src` before running `arbiter patch path/to/src --apply`.
+The apply command regenerates proposals from current files. It preserves
+line endings outside each edit and refuses stale, read-only or symlinked
+targets. On Unix it also rejects files with multiple hard links. The patcher checks
+source bytes against the in-memory proposal, stages the batch beside the
+destinations and checks again before each replacement. An individual rename
+is atomic. A later filesystem failure can still leave earlier files updated.
+Review the diff and rerun the scan. Syntax verification cannot validate game
+behavior. Saved places and models require Studio for edits.
+
+## Development
+
+Use Rust 1.92.0 and Git. Run the following from the checkout root.
+
+```sh
+cargo build --locked --bin arbiter
+cargo test --workspace --locked
+cargo clippy --locked -p arbiter-cli --all-targets --no-deps -- -D warnings
+cargo build --release --locked --bin arbiter
+```
+
+| Component | Responsibility |
+| --- | --- |
+| `crates/arbiter-dom` | Read saved files and source trees into the project graph. |
+| `crates/arbiter-adapters` | Recognize interactions and framework callbacks. |
+| `crates/arbiter-taint` | Run the 18 rules and produce findings, the ledger and SARIF. |
+| `crates/arbiter-patcher` | Build and syntax-check proposed edits. |
+| `crates/arbiter-cli` | Select the scan scope, compare snapshots, explain rules and format reports. |
+| `crates/arbiter-mcp` | Serve editor tools over standard input and output. |
+| `crates/arbiter-fuzzer` | Existing test harness support. |
+| `studio-plugin` | Connect Studio to the local bridge. |
+
+For timing methodology, previous results and scripts, see the [benchmark guide](../benches/README.md).

@@ -14,6 +14,7 @@ arbiter-fuzzer = { path = "../arbiter-fuzzer" }
 arbiter-mcp = { path = "../arbiter-mcp" }
 arbiter-patcher = { path = "../arbiter-patcher" }
 arbiter-taint = { path = "../arbiter-taint" }
+blake3 = "1.8"
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

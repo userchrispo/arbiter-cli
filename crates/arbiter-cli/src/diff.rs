@@ -1,6 +1,6 @@
 use arbiter_dom::ProjectGraph;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -19,9 +19,15 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     String::from_utf8(out.stdout).map_err(|_| "Git returned a non-UTF-8 path".to_owned())
 }
 
-pub fn select(graph: &mut ProjectGraph, target: &Path, base: &str) -> Result<(), String> {
-    let directory = target.is_dir();
-    let root = if directory {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    Full,
+    ChangedFiles,
+    ConfigChanged,
+}
+
+pub fn load(target: &Path, base: &str) -> Result<(ProjectGraph, Scope), String> {
+    let root = if target.is_dir() {
         target
     } else {
         target
@@ -65,27 +71,21 @@ pub fn select(graph: &mut ProjectGraph, target: &Path, base: &str) -> Result<(),
             ".",
         ],
     )?;
-    let paths: HashSet<PathBuf> = tracked
+    let paths: HashSet<&Path> = tracked
         .split_terminator('\0')
         .chain(untracked.split_terminator('\0'))
-        .map(|name| root.join(name))
+        .map(Path::new)
         .collect();
 
-    // Configuration changes affect every script. A place is one Git artifact
-    // even though it contains multiple scripts with virtual instance paths.
-    if paths.contains(&root.join("arbiter.toml")) {
+    // Both Git commands return paths relative to the directory passed to Git.
+    // Keep selection inside the normal loader so traversal rules still apply.
+    if paths.contains(Path::new("arbiter.toml")) {
         eprintln!("arbiter.toml changed, scanning the entire target");
-        return Ok(());
+        return ProjectGraph::load(target)
+            .map(|graph| (graph, Scope::ConfigChanged))
+            .map_err(|e| e.to_string());
     }
-    if directory {
-        graph
-            .scripts
-            .retain(|s| s.disk_path.as_ref().is_some_and(|p| paths.contains(p)));
-        graph.blink_files.retain(|f| paths.contains(&f.path));
-        graph.zap_files.retain(|f| paths.contains(&f.path));
-    } else if !paths.contains(&root.join(target.file_name().ok_or("missing file name")?)) {
-        graph.scripts.clear();
-        graph.remotes.clear();
-    }
-    Ok(())
+    ProjectGraph::load_filtered(target, |relative| paths.contains(relative))
+        .map(|graph| (graph, Scope::ChangedFiles))
+        .map_err(|e| e.to_string())
 }

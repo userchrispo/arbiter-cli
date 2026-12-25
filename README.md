@@ -1,142 +1,103 @@
-# Arbiter CLI
+# Arbiter
 
-Arbiter checks Roblox projects against 18 security rules, explains each finding,
-and previews Luau fixes. Scan a script, a Rojo directory, or a Roblox place or
-model file. Use human-readable output for local review, JSON for automation,
-or SARIF 2.1.0 for CI.
+**Check the Luau in your Roblox game after every AI edit.** Arbiter runs 18 local checks on a saved Studio place, a model, a source folder or a single script. It points to the script and line, explains what could go wrong, and gives you a way to test the change.
 
-## Quick start
+Say an assistant adds a “Ready” popup. In a quick playtest, the popup appears. But does the server need to wait for the client to reply before starting the round?
 
-From the repository root, use Rust and Cargo (tested with Rust 1.92.0).
-Git is required for differential scans and the workspace integration tests.
-
-```sh
-cargo build --locked --bin arbiter
-cargo test --workspace --locked
-./target/debug/arbiter rules
-./target/debug/arbiter scan studio-plugin
+```text
+[High · ARB-007 · static check] Notice.server.luau:1
+  Does the server need a reply?
+  InvokeClient waits for the client code to return. A notification can stall the server task that sent it.
 ```
 
-To see findings and suggested fixes, try the bundled demo in a temporary
-directory. The preview leaves the place file unchanged.
+[See a sample report](docs/example.md) · [Try the before-and-after example](#try-it-on-one-line) · [CLI reference](docs/cli.md) · [Benchmarks](benches/README.md)
+
+## When to use it
+
+| What just changed? | Run | What to review |
+| --- | --- | --- |
+| An assistant edited your shop or trading system | `arbiter scan src --diff HEAD` | Look at the affected scripts. Does the server decide the price and grant the item once? |
+| You saved a place after importing a model | `arbiter scan MyGame.rbxl` | Check where new scripts live and whether you recognize their dependencies. |
+| You inherited a project with existing warnings | `arbiter baseline src -o before.json` | Save the starting point. After editing, [check only new findings](#did-this-edit-introduce-a-warning). |
+| You want a second opinion on a change | `arbiter scan src --format markdown` | Share a short list of locations, review steps and playtests without pasting source lines. |
+
+### Why use it alongside AI?
+
+An assistant can explain why a shop gives a discount, write the UI and reason about your design. Give Arbiter the actual saved files and it runs the same checks on every edit, including scripts outside your conversation. You can compare two revisions, require a threshold in CI and reproduce a result on a teammate’s machine given the same inputs, version and active waivers.
+
+`arbiter scan` runs locally without an API key, a model call or a running Studio session. It does not execute the game. A warning is a reason to read the code. A clean report can still miss bugs, including a discount that uses the wrong price.
+
+## Install
+
+Install [Rust and Cargo](https://rustup.rs/) and Git. The project is tested with Rust 1.92.0. Run these commands in a terminal.
 
 ```sh
-demo_dir=$(mktemp -d)
-./target/debug/arbiter init-demo "$demo_dir/demo.rbxl"
-./target/debug/arbiter scan "$demo_dir/demo.rbxl"
-./target/debug/arbiter patch "$demo_dir/demo.rbxl"
+cargo install --locked --git https://github.com/userchrispo/arbiter-cli arbiter-cli
+arbiter --version
 ```
 
-For editor integration, configure your MCP client to launch
-`./target/debug/arbiter mcp` from the repository root. It communicates over
-standard input and output. No web server is required.
+**Using Studio?** Save a local copy and pass the file itself, for example `arbiter scan "My Game.rbxl"`. A folder scan checks Luau source files and skips nested place and model files. For Rojo, pass the source directory, such as `src`.
 
-## Reviewing a change
-
-Use `HEAD` to review local edits. For a branch review, substitute a locally
-available base revision such as `origin/main`. The SARIF example writes the
-report even when a high or critical finding triggers exit code 1.
+**No game handy?** Try the included sample in an empty directory. Use a fresh filename. The scans and patch preview leave the sample unchanged.
 
 ```sh
-./target/debug/arbiter scan . --diff HEAD --show-waived
-./target/debug/arbiter scan . --diff origin/main --fail-on high --format sarif > arbiter.sarif
-./target/debug/arbiter ledger . --strict
+arbiter init-demo PetPlaza.rbxl
+arbiter scan PetPlaza.rbxl
+arbiter patch PetPlaza.rbxl
 ```
 
-`--diff` compares the base commit to the current working tree. It includes
-staged and unstaged changes plus untracked files that Git does not ignore.
-It selects whole files, so an existing finding in a changed file can fail CI.
-Pass a changed place file directly to include all its scripts. A change to the target's
-`arbiter.toml` triggers a full scan, which uses Arbiter's directory exclusions
-and does not consult `.gitignore`. Deleted files have no current source to scan.
-The report counts, waivers and coverage ledger refer to the selected scope.
+## Try it on one line
 
-| Scan exit | Meaning |
-| --- | --- |
-| 0 | Scan completed and no requested threshold was met. This includes an empty diff. |
-| 1 | At least one unwaived, non-advisory finding meets the threshold. |
-| 2 | Invalid options, unavailable revision, Git error, input error or traversal limit. |
-
-Choose `--fail-on medium`, `high` or `critical`. Higher severities count too.
-`--fail-on-critical` remains an alias for the critical threshold. By default
-findings do not change the scan exit code. A directory walk stops with an
-error beyond 32 levels, 250,000 files or 25,000 sources. Use a smaller target
-if a limit is reached. The ledger matches findings by exact source path and
-does not distinguish handlers in the same script. The existing JSON label
-`VerifiedSafe` means no matching findings. It is not a runtime guarantee.
-
-### Auditing exceptions
-
-Put a line comment directly above the relevant line or at its end.
+In a scratch folder, save this single line as `Notice.server.luau`. This is a static check of a snippet, so you can run it without creating any Studio objects.
 
 ```luau
--- arbiter-ignore ARB-007: legacy prompt tracked in UI-42 expires=2027-06-01
-local answer = Prompt:InvokeClient(player)
+Notice:InvokeClient(player, "Ready")
 ```
 
-Only Luau line comments count. Strings and block comments cannot waive findings.
-Use the exact rule ID. A trailing comment applies only to its own line.
-The optional final `expires=YYYY-MM-DD` is inclusive through that UTC date.
-An invalid or expired date keeps the finding visible. Omitting the field
-makes the waiver permanent. Use `--show-waived` for human output or inspect
-`waived_findings` in JSON. The MCP cache skips documents containing directives.
+```sh
+arbiter scan Notice.server.luau --fail-on high
+arbiter explain ARB-007
+```
 
-### Applying fixes
+The first command reports **ARB-007** and exits **1**. For a notice that needs no reply, replace the line with this version and rerun the scan.
 
-Review `arbiter patch path/to/src` before running `arbiter patch path/to/src --apply`.
-The apply command regenerates proposals from current files. It preserves
-line endings outside each edit and refuses stale, read-only or symlinked
-targets. On Unix it also rejects files with multiple hard links. The patcher checks
-source bytes against the in-memory proposal, stages the batch beside the
-destinations and checks again before each replacement. An individual rename
-is atomic. A later filesystem failure can still leave earlier files updated.
-Review the diff and rerun the scan. Syntax verification cannot validate game
-behavior. Binary places require Studio for edits.
+```luau
+Notice:FireClient(player, "Ready")
+```
 
-## Performance and output size
+The same check now exits **0**. In the actual game, change `Notice` to a `RemoteEvent` and connect the receiving code to `OnClientEvent`. Changing a method name alone would leave a broken feature. If the game needs a reply, decide how to handle a timeout instead.
 
-Use `cargo build --release --locked --bin arbiter` for measurements. Release
-binaries strip symbols. Use a development build for debugging.
-For smaller files or pipes, run
-`target/release/arbiter scan path/to/project --format json --compact`.
-The same flag works with SARIF. Default scan output remains pretty printed.
-JSON object key order in `analyze` can differ because it serializes directly.
+Use [Studio’s client and server views](https://create.roblox.com/docs/studio/testing-modes) to check that the player sees the popup once and the round starts on time. Roblox documents the behavior of [events and callbacks](https://create.roblox.com/docs/scripting/events/remote).
 
-A running MCP server can reuse the last `scan_place` result for one Luau file
-with default configuration. It revalidates the path and loads the input on
-every request. It compares the complete graph and format before reuse.
-The session retains at most one document (up to 1 MiB of source) and response
-(up to 256 KiB of text) in memory. Closing the process clears it.
+## Did this edit introduce a warning?
 
-### Measured results
+Run the first command **before** editing. Save your changes, then run the second command against the same target.
 
-The [nine-run release comparison](benches/README.md#follow-up-after-ci-and-patch-safeguards)
-used commit `8b89ed8` as the baseline. Default scan JSON matched byte for byte
-on all four inputs.
+```sh
+arbiter baseline src -o before.json
+arbiter scan src --baseline before.json --fail-on high
+```
 
-| Workload | Baseline median | Updated median |
-| --- | ---: | ---: |
-| Studio plugin, one CLI scan | 5.442 ms | 5.240 ms |
-| Demo place, one CLI scan | 9.894 ms | 9.946 ms |
-| Synthetic 30,000-field catalog, one CLI scan | 112.653 ms | 5.033 ms |
-| Synthetic 4,000-finding file, one CLI scan | 370.094 ms | 28.278 ms |
-| Unchanged catalog, repeated MCP request | 74.074 ms | 0.209 ms |
+Old warnings stay visible in the counts. Only new, unwaived findings at high or critical severity can fail this check. Moving the same flagged line down a few lines does not make it new. Renaming the file or editing the line can. [See the comparison rules and limits](docs/cli.md#baselines).
 
-The largest gain (about 354×) came from reusing a result in a running MCP
-session. A fresh CLI scan of the same catalog was about 22× faster.
-The demo place took about the same time in both builds.
-See the [benchmark guide](benches/README.md) for reproduction steps and
-regression thresholds.
+To get help from an assistant, generate a review brief.
 
-## Architecture (7 Rust Crates + Studio Plugin)
+```sh
+arbiter scan src --baseline before.json --format markdown > review.md
+```
 
-| Component | Path | Responsibility |
-| :--- | :--- | :--- |
-| `arbiter-dom` | `crates/arbiter-dom` | Parses binary `.rbxl`/`.rbxm` (`rbx_binary 3.0.1`), XML `.rbxlx`/`.rbxmx` (`rbx_xml 3.0.1`), Rojo directories, and `.luau` scripts into `ProjectGraph` |
-| `arbiter-adapters` | `crates/arbiter-adapters` | Discovers Raw `RemoteEvent`/`RemoteFunction`, Blink `.blink` IDL, ByteNet, Knit Services, and Zap callbacks |
-| `arbiter-taint` | `crates/arbiter-taint` | `full_moon 3.0.0` Luau AST + `TaintMask` bitflag engine covering 18 Roblox security rules (`ARB-001`–`ARB-018`) + SARIF 2.1.0 output |
-| `arbiter-patcher` | `crates/arbiter-patcher` | Lossless Luau patch generator with `full_moon` AST verification and unified diffs |
-| `arbiter-fuzzer` | `crates/arbiter-fuzzer` | Generates single-task batched Roblox Studio / Open Cloud Luau fuzzer harnesses (including schema-aware binary `buffer` mutations and 20x concurrency bursts) |
-| `arbiter-mcp` | `crates/arbiter-mcp` | JSON-RPC 2.0 stdio server for MCP clients, with tools including `scan_place`, `list_rules`, and `generate_patch` |
-| `arbiter-cli` | `crates/arbiter-cli` | Unified `arbiter` CLI binary (`scan`, `ledger`, `patch`, `analyze`, `fuzz`, `redteam`, `mcp`, `rules`, `init-demo`) |
-| Studio Plugin | `studio-plugin/ArbiterPlugin.server.luau` | Roblox Studio plugin using loopback `127.0.0.1:49122` and `ChangeHistoryService` undoable patching |
+Read it before sharing. It includes file and instance names. Try this prompt with an assistant that has access to your code.
+
+> Read the flagged function and its callers. Explain what the player should experience, whether this warning applies, and the smallest change that preserves that behavior. Show me the diff and a Studio test. Leave the baseline and waivers alone.
+
+Rerun `arbiter scan src --baseline before.json --fail-on high` after reviewing the edit. For team use, see [GitHub Actions, editor integration and exceptions](docs/cli.md).
+
+## How fast is a small Git review?
+
+In a [reproducible benchmark](benches/README.md#git-review-with-one-edited-script) with one edited script and 64 MiB of unchanged Luau, skipping unchanged source reads reduced the median review time from **203 ms to 24 ms**. Both versions returned identical JSON. This measures a synthetic Git change. Full place scans follow a different path.
+
+## Limits
+
+Arbiter uses static patterns and Luau parsing. Some rules report only the first match per script. A helper in another file can make a warning misleading. A changed-file scan can miss interactions with unchanged files. Run a full scan before publishing and test the game in Studio.
+
+For contributors, the [developer guide](docs/cli.md#development) covers building, testing and the workspace layout.

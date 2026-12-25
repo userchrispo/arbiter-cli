@@ -1,4 +1,8 @@
+mod baseline;
 mod diff;
+mod guides;
+mod review;
+mod scan;
 
 use arbiter_dom::{write_demo_vulnerable_rbxl, ProjectGraph};
 use arbiter_fuzzer::redteam::{
@@ -8,7 +12,7 @@ use arbiter_fuzzer::redteam::{
 };
 use arbiter_fuzzer::{generate_fuzz_harness_with_mode, FuzzMode};
 use arbiter_patcher::{apply_all_patches, generate_merged_patches, generate_patches};
-use arbiter_taint::{all_rules, scan_project, scan_project_with_diff, to_sarif_json, Confidence, Severity};
+use arbiter_taint::{all_rules, scan_project};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::{self, Write};
 use std::fs;
@@ -19,35 +23,17 @@ use std::process::ExitCode;
 #[command(
     name = "arbiter",
     version,
-    about = "Pre-release Roblox exploit scanner, active fuzzer harness generator, lossless Luau patcher, and MCP server."
+    about = "Review Roblox code locally before you publish. Check Luau scripts and saved places, then verify changes in Studio.",
+    after_help = "Getting started:
+  arbiter scan MyGame.rbxl             Review a saved Studio place
+  arbiter scan src --diff HEAD         Check local edits in Git
+  arbiter explain ARB-007              Understand a warning and how to verify a fix
+  arbiter baseline src -o before.json  Save a reference before editing
+  arbiter scan src --baseline before.json --fail-on high"
 )]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
-}
-
-#[derive(Copy, Clone, ValueEnum)]
-enum Threshold {
-    Critical,
-    High,
-    Medium,
-}
-
-impl Threshold {
-    fn includes(self, severity: Severity) -> bool {
-        match self {
-            Self::Critical => severity == Severity::Critical,
-            Self::High => matches!(severity, Severity::Critical | Severity::High),
-            Self::Medium => true,
-        }
-    }
-}
-
-#[derive(Copy, Clone, ValueEnum)]
-enum OutputFormat {
-    Human,
-    Json,
-    Sarif,
 }
 
 #[derive(Copy, Clone, ValueEnum)]
@@ -71,41 +57,34 @@ enum CliRedTeamMode {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Scan a .rbxl, .rbxlx, Rojo directory, or .luau script for exploits and backdoors
-    Scan {
-        /// Path to .rbxl/.rbxlx place file, Rojo folder, or .luau script
+    /// Review a script, source directory, place or model without running the game
+    Scan(scan::Scan),
+    /// Save a snapshot of current findings to compare after an edit
+    Baseline {
+        /// Use the same target for the later scan
         path: PathBuf,
-        #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
-        format: OutputFormat,
-        /// Remove JSON/SARIF whitespace for smaller files and pipes
-        #[arg(long)]
-        compact: bool,
-        /// Only report findings in files changed since <base-ref> (git diff blast radius)
-        #[arg(long)]
-        diff: Option<String>,
-        /// Exit 1 for non-advisory findings at or above this severity
-        #[arg(long, value_enum, conflicts_with = "fail_on_critical")]
-        fail_on: Option<Threshold>,
-        /// Include individual waiver reasons and expiration dates in human output
-        #[arg(long)]
-        show_waived: bool,
-        /// Exit with code 1 when any High-Static or Confirmed Critical finding is detected
-        #[arg(long)]
-        fail_on_critical: bool,
+        /// Create a new JSON file. Without this flag, write JSON to stdout
+        #[arg(short, long, value_name = "FILE")]
+        out: Option<PathBuf>,
     },
-    /// Emit the parser-enforced Coverage Ledger for all discovered client-triggerable surfaces
+    /// Explain a rule and how to check your change in Studio
+    Explain {
+        /// Rule ID from a scan, for example ARB-007
+        id: String,
+    },
+    /// List recognized interactions and whether their scripts have findings
     Ledger {
         path: PathBuf,
         #[arg(long)]
         json: bool,
-        /// Exit with code 1 if any attack surface remains Vulnerable
+        /// Exit 1 if a listed interaction has an unwaived finding in its script
         #[arg(long)]
         strict: bool,
     },
-    /// Preview or apply lossless full_moon-verified Luau patches
+    /// Preview suggested changes to Luau code. Add --apply to write source files
     Patch {
         path: PathBuf,
-        /// Write verified patches directly to disk (Rojo / .luau files)
+        /// Write proposed edits to local .lua and .luau files
         #[arg(long)]
         apply: bool,
         #[arg(long)]
@@ -171,12 +150,12 @@ enum Commands {
     },
     /// Run the JSON-RPC 2.0 MCP server over stdio
     Mcp,
-    /// List all built-in Arbiter exploit detection rules
+    /// List available checks. Use `arbiter explain <ID>` for help with one rule
     Rules {
         #[arg(long)]
         json: bool,
     },
-    /// Generate a demo binary .rbxl place file with realistic Roblox vulnerabilities for testing
+    /// Create a sample .rbxl for trying a scan locally
     InitDemo {
         #[arg(default_value = "PetPlaza_Demo.rbxl")]
         out: PathBuf,
@@ -194,100 +173,22 @@ fn print_json(value: &impl serde::Serialize, compact: bool) -> io::Result<()> {
     out.flush()
 }
 
+fn input_error(message: String) -> ExitCode {
+    eprintln!("error: {message}");
+    ExitCode::from(2)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Scan {
-            path,
-            format,
-            compact,
-            diff,
-            fail_on,
-            fail_on_critical,
-            show_waived,
-        } => {
-            let mut graph = match ProjectGraph::load(&path) {
-                Ok(g) => g,
-                Err(e) => {
-                    eprintln!("error: {}", e);
-                    return ExitCode::from(2);
-                }
-            };
-            if let Some(base) = &diff {
-                if let Err(e) = diff::select(&mut graph, &path, base) {
-                    eprintln!("error: {e}");
-                    return ExitCode::from(2);
-                }
-            }
-            let report = scan_project_with_diff(&graph, diff, None);
-            match format {
-                OutputFormat::Json => {
-                    print_json(&report, compact).expect("writing JSON to stdout");
-                }
-                OutputFormat::Sarif => {
-                    print_json(&to_sarif_json(&report), compact).expect("writing JSON to stdout");
-                }
-                OutputFormat::Human => {
-                    println!(
-                        "Arbiter scanned {} [{}] ({} scripts, {} surfaces, ServerAuthority={}, waived={})",
-                        report.target_name,
-                        report.source_format,
-                        report.scripts_scanned,
-                        report.coverage_ledger.total_surfaces,
-                        report.server_authority,
-                        report.waived_findings.len()
-                    );
-                    if let Some(base) = &report.diff_base {
-                        println!("Scope: changes since {base}, including untracked files");
-                    }
-                    if show_waived {
-                        for w in &report.waived_findings {
-                            println!("Waived {} {}:{} (expires {}): {}", w.rule_id,
-                                w.roblox_path, w.line, w.expires.as_deref().unwrap_or("never"), w.reason);
-                        }
-                    }
-                    if report.scripts_scanned == 0 {
-                        println!("No scripts in scope.");
-                    } else if report.findings.is_empty() {
-                        println!("No unwaived findings in scope.");
-                    } else {
-                        for f in &report.findings {
-                            println!(
-                                "\n[{} | {}] {}  {}:{}",
-                                f.severity.as_str().to_uppercase(),
-                                f.confidence.as_str(),
-                                f.rule_id,
-                                f.roblox_path,
-                                f.line
-                            );
-                            println!("  {}", f.title);
-                            println!("  why:  {}", f.message);
-                            println!("  code: {}", f.code_excerpt);
-                            println!("  fix:  {}", f.remediation);
-                        }
-                        println!(
-                            "\nTotal: {} finding(s) | Coverage Ledger: {}/{} without findings, {} flagged, {} waived. Run `arbiter patch {}` to preview fixes.",
-                            report.findings.len(),
-                            report.coverage_ledger.verified_safe,
-                            report.coverage_ledger.total_surfaces,
-                            report.coverage_ledger.vulnerable,
-                            report.coverage_ledger.waived,
-                            path.display()
-                        );
-                    }
-                }
-            }
-
-            let threshold = fail_on.or(fail_on_critical.then_some(Threshold::Critical));
-            if threshold.is_some_and(|level| report.findings.iter().any(|f| {
-                level.includes(f.severity) && f.confidence != Confidence::Advisory
-            }))
-            {
-                return ExitCode::from(1);
-            }
-            ExitCode::SUCCESS
+        Commands::Scan(options) => options.run().unwrap_or_else(input_error),
+        Commands::Baseline { path, out } => {
+            scan::baseline(&path, out.as_deref()).unwrap_or_else(input_error)
         }
+        Commands::Explain { id } => guides::explain(&id)
+            .map(|()| ExitCode::SUCCESS)
+            .unwrap_or_else(input_error),
 
         Commands::Ledger { path, json, strict } => {
             let graph = match ProjectGraph::load(&path) {
@@ -618,11 +519,11 @@ fn main() -> ExitCode {
             } else {
                 for r in rules {
                     println!(
-                        "{:<7} {:<8} {:<13} {}",
+                        "{:<7} {:<8} {:<15} {}",
                         r.id,
                         r.severity.as_str(),
                         r.category,
-                        r.name
+                        guides::guide(r.id).map_or(r.name, |g| g.title)
                     );
                 }
             }
@@ -634,7 +535,7 @@ fn main() -> ExitCode {
                 eprintln!("error: {}", e);
                 return ExitCode::from(2);
             }
-            println!("Created demo vulnerable place file: {}", out.display());
+            println!("Created sample place at {}. Use it for a local scan only.", out.display());
             ExitCode::SUCCESS
         }
     }

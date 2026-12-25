@@ -65,3 +65,31 @@ and produced byte-identical default scan JSON on all four inputs.
 
 The executable now occupies 7,223,784 bytes. All timed measurements compare
 against the original baseline, so they include the earlier optimizations.
+
+## Git review with one edited script
+
+`scan --diff` still walks the source tree and enforces the same limits. The directory loader now skips opening unchanged source files. This helps when the total source size is large compared with the edit.
+
+Using two release builds on Linux x86-64 with Rust 1.92.0, run the following from the checkout root. The first executable should be built from `977047a`.
+
+```sh
+python3 benches/diff_io.py /tmp/arbiter-reference target/release/arbiter --runs 21
+python3 benches/compare.py /tmp/arbiter-reference target/release/arbiter --runs 31 --check
+```
+
+The first command creates a temporary Git checkout with one edited script and 512 unchanged synthetic scripts of 128 KiB each (64 MiB total unchanged). It checks identical scan JSON, warms up once and alternates the order of the binaries.
+
+| Median wall time | Reference | With filtered directory reads |
+| --- | ---: | ---: |
+| One edited script, 21 measurements per binary | 202.500 ms | 23.683 ms |
+
+That is about 8.5× faster on this particular synthetic case. Timing varies with the host and disk cache. Small games, edits that touch most files and binary place files may see little benefit.
+
+The second command checked unchanged full-scan JSON byte for byte. The final 31-run comparison passed the CPU, memory and warm MCP thresholds. An earlier 11-run check on an intermediate build exceeded the CPU threshold for the demo place. Its median returned within the threshold on the larger run. These results do not establish a general full-scan speedup.
+
+| Full scan, 31 measurements per binary | Reference median wall time | Updated median wall time |
+| --- | ---: | ---: |
+| Studio plugin | 21.980 ms | 23.389 ms |
+| Demo place | 18.166 ms | 17.031 ms |
+| Catalog | 7.462 ms | 7.246 ms |
+| Dense findings | 54.018 ms | 48.666 ms |
