@@ -94,3 +94,17 @@ The second command checked unchanged full-scan JSON byte for byte. The 31-run co
 | Demo place | 16.346 ms | 17.797 ms |
 | Catalog | 7.139 ms | 7.898 ms |
 | Dense findings | 56.961 ms | 51.717 ms |
+
+## Process startup, imports and pipelined editor sessions
+
+Run from the repository root on Linux with Python 3.9+, a C compiler and readable procfs. Use release binaries. Passing the same binary twice is an A/A check that estimates host noise. Compare builds with the same CLI version, since this script checks `--version` output too.
+
+```sh
+python3 benches/workflows.py ./reference ./target/release/arbiter --runs 21 --requests 4096 --depth 8 > measurements.jsonl
+```
+
+Each JSON line names a case and binary (0 reference, 1 candidate). The first five pairs measure new processes and compare stdout byte for byte, checking the script count in compact JSON. Inputs are the version command, real plugin source, the generated binary demo, synthetic XML with one script and 2,000 pairs of folders and parts, and a Rojo-shaped tree of 2,000 modules. Adjust both large fixtures with `--count`. The Rojo manifest marks the directory. Arbiter does not resolve its mapping.
+
+`first_wall_ms` is the first process for that input, with the OS page cache uncontrolled. Later runs alternate order. Wall and CPU in milliseconds and peak RSS in KiB use the C launcher. Summaries give median, population standard deviation and nearest-rank p95 and p99. Small samples give poor estimates of rare tails.
+
+The final pair runs one stdio process per build, checks recovery from a malformed line, primes a small saved script, then submits batches of outstanding requests to that same server. This exercises pipelining and pipe backpressure. Dispatch remains sequential. Batch wall time includes client scheduling, JSON-RPC decoding and ID checks. Throughput divides total requests by summed batch times. Session CPU comes from the main thread's Linux scheduler clock. High-water RSS covers the process lifetime. Logical bytes (`rchar`, `wchar`) include pipes and warm filesystem reads. Storage bytes (`read_bytes`, `write_bytes`) can be zero. All replies must match the warmup payload, and complete response streams must hash identically across binaries. The 120-second watchdog bounds each process or session. This test measures unchanged requests. Measure actual edits separately.
