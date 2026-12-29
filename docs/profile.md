@@ -27,38 +27,59 @@ This is a **simulated Studio layout with synthetic data**. The illustrated FPS c
 
 * **FPS** means frames per second. Higher values can make movement look smoother. **+** means the new reading went up and **−** means it went down. Run the same test several times before deciding. A change in one pair can be normal variation.
 * **Time between updates** measures a different thing. Each bar is the longest wait in one of 24 consecutive groups of updates. Shorter bars mean less waiting. Orange is Before and blue is After. Both recordings use the same scale. Groups line up by progress through the update count, even if the recordings lasted different amounts of time.
-* **95% took at most** means at least 95 in 100 game updates arrived within that time. A millisecond (ms) is one thousandth of a second. Look at **Longest wait** for a pause that this summary can hide. When client frame data is unavailable in either recording, the large numbers show these 95% times. Lower is better.
+* **95% took up to** means at least 95 in 100 game updates arrived within that time. A millisecond (ms) is one thousandth of a second. Look at **Longest wait** for a pause that this summary can hide. When client frame data is unavailable in either recording, the large numbers show these 95% times. Lower is better.
 * **Mixed results** means the indicators disagree. A higher frame rate may have come with a longer pause or more missed goals. Check the tallest bars. The dashed line shows the selected goal. **Set goal to 60** compares against 16.67 ms, and 30 uses 33.34 ms. These buttons only change how slow updates are counted.
 * If the result is worse, restore your saved source and test again. Check both runs in MicroProfiler to find the cause. To uninstall, clear the saved summary, close Studio, remove **Arbiter.lua** and discard the local exports.
 
-## Optional game edit in the bundle
+## Check scripts and review one edit at a time
 
-**Make a saved development copy first.** After saving Before, stop Play. Choose **Optimize** and **Check player scripts**. To narrow the check, select an enabled LocalScript or client Script in Explorer and choose **Check selection**. The check runs locally and may require Studio script permissions. It looks for one specific kind of wasted work. If there is no match, nothing changes.
+**Make a saved development copy first.** After saving Before, stop Play. Choose **Optimize** and **Check scripts**. To narrow the check, select an enabled LocalScript or client Script in Explorer and choose **Selected script**. The check runs locally and may require Studio script permissions. Use **Next** to cycle through up to 20 suggestions. Each shows why the change may help and what to test. If there is no match, nothing changes.
 
 ![Simulated review with original and proposed code](playtest-edit.png)
 
+In the example, every new line copies the old text. Building a list of lines and joining them once can help a long menu open faster. A short label can take longer with the extra list. Check the longest menu for missing rows, spacing and order. Other supported edits build reversed lists without shifting every earlier item, avoid repeated searches for duplicate values, and stop at the first object when checking whether a folder is empty.
+
 Sometimes a script builds an entire list of objects to ask whether one belongs to Workspace. Asking that object directly can save work, especially if the check runs repeatedly. See the [rule and its limits](https://github.com/userchrispo/arbiter-cli/blob/9838e0d4f498a72d9db2767f0f51e283ac0fae02/docs/hierarchy-membership.md). This rule cannot establish how often the code runs. Confirm the cost in Script Profiler.
 
-1. Review the script name, line and full proposed condition. Start with a working script using ordinary Roblox functions and unrestricted access to the object. If you are unsure, choose **Back** and ask the script owner. The recognizer cannot compile the entire game in Studio.
-2. **Apply this edit** changes only the displayed condition. The plugin rechecks the object, path, mode and exact editor contents before writing. If Studio refuses a permission or the source changed, check the current script and preview it again. Check Studio Script Analysis before playing.
+1. Review the script name, line and full proposed change. Start with a working script using ordinary Roblox functions and unrestricted access to the object. If you are unsure, choose **Back** and ask the script owner. The recognizer cannot compile the entire game in Studio.
+2. **Apply this edit** changes only the displayed block. The plugin rechecks the object, path, mode and exact editor contents before writing. If Studio refuses a permission or the source changed, check the current script and preview it again. Check Studio Script Analysis before playing.
 3. Use **Record again** and check for any difference in behavior, animation, controls, object visibility and frame rate. Include removed, nested and reparented objects. Never keep a change based on a single result.
 4. Use **Restore previous code** in Optimize for the last confirmed edit in this plugin session, or Studio Undo. Restore also checks that the source is unchanged. Closing Studio, switching sessions or applying another edit can discard the in-memory backup. Your saved copy is the durable fallback.
 
 ### Rebuild the single file
 
-From a checkout containing this PR and the [reviewed rule in #18](https://github.com/userchrispo/arbiter-cli/pull/18), use Python 3.9+ to create one file outside your game. Only bundle local code you trust. The build script embeds the module into the plugin with its Studio permissions. Existing output files are protected.
+Use Python 3.9+ with a checkout containing #5, #18 and #20–24. The Bash example embeds the reviewed modules with Studio plugin permissions. Use trusted local files only. Leave out unwanted rules or omit the optional activity module. The tests below expect the full set in this order. Existing output files are protected.
 
-```sh
-python3 studio-plugin/build.py studio-plugin/HierarchyMembership.luau --output ../Arbiter.lua
-luau-compile --null ../Arbiter.lua
-python3 benches/review.py studio-plugin/HierarchyMembership.luau --luau /path/to/luau
+```bash
+rules=(studio-plugin/{HierarchyMembership,TextWork,TableWork,WorldWork,UniqueWork}.luau --load studio-plugin/PlaytestLoad.luau)
+python3 studio-plugin/build.py "${rules[@]}" --output ../Arbiter.lua
+luau-compile -O2 --null ../Arbiter.lua
+python3 benches/review.py "${rules[@]}" --luau /path/to/luau
 ```
 
 The full check asks Studio for BaseScript descendants once. Studio materializes that list. Arbiter then considers up to 512 entries and reads up to 4 MiB of accepted source (128 KiB per script). It yields between groups of scripts. It skips disabled or sandboxed targets, inaccessible source, unsupported code, and paths or lines that cannot fit in review. Select one script to bypass an early stop. No background scan runs.
 
+## Game activity
+
+If a recording includes these readings, choose **Game activity**. How long did physics steps take? Did the interface ask the engine to draw many things? Compare the same action with the menu closed and open. A draw call is a request to draw something. More requests can mean more work. The count alone cannot tell how long the GPU took. Confirm the cause in MicroProfiler.
+
+![Simulated activity ranges in the current playtest](playtest-activity.png)
+
+The [optional sampler](https://github.com/userchrispo/arbiter-cli/pull/24) checks five client properties every 30 accepted updates. It keeps ranges for up to 40 checks and hides unavailable fields. It can miss a brief pause. Neither the saved Before nor the JSON export includes these ranges.
+
+## Ask for an explanation
+
+**Ask AI** works from a recording or an edit preview. Read the question and use **Select question** to copy it into any chat. A direct connection is optional. Pairing checks the code locally. Only **Send question** or **Share question** passes the question to the helper. The dashboard omits source, script paths, game names and player names. Answers cannot apply edits.
+
+![Simulated share screen after pairing a local MCP client](playtest-ai.png)
+
+- For **Claude or Google Antigravity**, follow the [MCP setup](https://github.com/userchrispo/arbiter-cli/blob/1e96dbdf34463069308eb56cd3881648957e3353/docs/studio-mcp.md). Ask your app to call `arbiter_pair_studio`. Paste its private code into **Ask AI → Connect**. Choose **Share question**, then ask the app to run `arbiter_read_question`. Read the answer in your app.
+- For **answers in Studio**, use the [desktop helper](https://github.com/userchrispo/arbiter-cli/blob/7680cf33859adc2e4d117b777d72215370ec2018/docs/ai-helper.md). Choose Claude, OpenAI or an installed Ollama model. Keep API keys in the helper. Copy only the temporary code into Studio. Select **Send question** after reviewing the preview.
+- Use a trusted device. The optional local address is `127.0.0.1:49123`. Providers may charge and retain shared text. Keep the code private. Disconnect in Studio and close the helper or ask your app to run `arbiter_disconnect`. No AI tool is needed for comparisons or edits.
+
 ## Optional CLI export
 
-Use **Show JSON** after a completed run. Copy the selected JSON before leaving Play or starting a new recording. Save it in a UTF-8 file. Repeat for the other run. These files can also be checked automatically.
+Use **Export data** after a completed run. Copy the selected JSON before leaving Play or starting a new recording. Save it in a UTF-8 file. Repeat for the other run. These files can also be checked automatically.
 
 Build from this checkout with Rust and Cargo. On Windows, use `target\release\arbiter.exe`.
 
@@ -108,7 +129,7 @@ cargo test --locked --release -p arbiter-cli --test profile
 python3 benches/profile.py target/release/arbiter --luau /path/to/luau
 ```
 
-The harness loads the actual plugin into a mock host. It checks single-sample and mixed comparisons, both budget settings, local settings round trips, malformed data, read and write failures, offline startup with an old token and stale bridge responses. It exercises opt-in, interruption, stale callbacks, missing metrics, failure to encode, automatic stop and teardown. It passes a synthetic full-size export through the Rust reader twice per process. One warmup is discarded. The callback comparison alternates the order of idle and recording runs and times 200 batches of 1,199 mock events per sample. The measured loop includes a mocked client frame-time property read. It excludes setup, native engine calls, teardown, encoding and GUI work.
+The harness loads the actual plugin into a mock host. It also exercises fake AI responses for all four connection modes, disconnection, expired sessions, duplicate sends and delayed replies. It checks single-sample and mixed comparisons, both budget settings, local settings round trips, malformed data, read and write failures, offline startup with an old token and stale bridge responses. It exercises opt-in, interruption, stale callbacks, missing metrics, failure to encode, automatic stop and teardown. It passes a synthetic full-size export through the Rust reader twice per process. One warmup is discarded. The callback comparison alternates the order of idle and recording runs and times 200 batches of 1,199 mock events per sample. The measured loop includes a mocked client frame-time property read. It excludes setup, native engine calls, teardown, encoding and GUI work.
 
 Linux x86-64, Rust 1.101.0 release, Luau CLI `658989e`, 21 measured samples. The mock export held 1,200 intervals in 7,468 bytes. The JSON comparison report used 1,449 bytes.
 

@@ -1,4 +1,4 @@
-"""Exercise the Studio edit flow with a reviewed membership rule and a mock host."""
+"""Exercise the Studio edit flow with the membership rule and optional companion rules and a mock host."""
 from argparse import ArgumentParser
 from pathlib import Path
 from subprocess import run
@@ -6,10 +6,10 @@ from sys import executable
 from tempfile import TemporaryDirectory
 
 
-def check(luau, rule):
+def check(luau, rules, load):
     with TemporaryDirectory() as tmp:
         bundle = Path(tmp) / "Arbiter.lua"
-        run([executable, "studio-plugin/build.py", rule, "--output", bundle], check=True)
+        run([executable, "studio-plugin/build.py", *rules, *(["--load", load] if load else []), "--output", bundle], check=True)
         mock = Path("benches/profile_host.luau").read_text(encoding="utf-8")
         host = mock.split("-- INSERT ACTUAL PLUGIN HERE")[0]
         test = Path("benches/review_host.luau").read_text(encoding="utf-8")
@@ -21,7 +21,8 @@ def check(luau, rule):
 
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument("rule", type=Path)
+    parser.add_argument("rules", type=Path, nargs="+")
+    parser.add_argument("--load", type=Path)
     parser.add_argument("--luau", default="luau")
     args = parser.parse_args()
-    check(args.luau, args.rule)
+    check(args.luau, args.rules, args.load)

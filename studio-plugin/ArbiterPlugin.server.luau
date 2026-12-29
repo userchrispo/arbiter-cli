@@ -1,6 +1,7 @@
 --!strict
 -- Arbiter Open-Source Roblox Studio Plugin (auditable, zero external internet access)
--- Strictly loopback 127.0.0.1:49122 with per-session Bearer token.
+-- Loopback only. The optional user-started AI helper on port 49123 can send
+-- the displayed question to the selected provider on an explicit click.
 -- Local playtest comparison. Pair separately to use the legacy bridge.
 
 local ChangeHistoryService = game:GetService("ChangeHistoryService")
@@ -27,6 +28,8 @@ local scanBtn = toolbar:CreateButton(
 )
 
 local optimizationRule: any = nil -- BUNDLE_RULE
+local loadModule: any = nil -- BUNDLE_LOAD
+local latestLoad: any = nil
 local widgetInfo = DockWidgetPluginGuiInfo.new(
 	Enum.InitialDockState.Float, false, false, 780, 500, 320, 320
 )
@@ -133,8 +136,11 @@ end
 local wordmark = label(header, "Brand", 0, 48, "Arbiter", 18, ink, bold)
 box(wordmark, 33, 0, 90, 48)
 local localTag = label(header, "Mode", 0, 48, "Local session", 13, muted, medium)
-box(localTag, -155, 0, 155, 48, 1)
+box(localTag, -244, 0, 151, 48, 1)
 localTag.TextXAlignment = Enum.TextXAlignment.Right
+
+local aiButton = button(header, "AskAI", 8, "Ask AI", panelColor, blue)
+box(aiButton, -80, 8, 80, 32, 1)
 
 local rail = block(body, "Session", 0, 0, bg)
 local dividingLine = block(body, "Rule", 0, 0, lineColor)
@@ -194,7 +200,7 @@ local function step(index: number, title: string, description: string)
 end
 step(1, "Click Play in Studio", "Then record a short walk or open a menu.")
 step(2, "Save as Before", "Keep this result on your device.")
-step(3, "Record after one change", "Repeat the same action with the same settings.")
+step(3, "Change one thing", "Record the same action again with those settings.")
 
 local results = block(body, "Measurements", 0, 0, bg)
 local function metric(side: number, name: string, color: Color3)
@@ -213,8 +219,8 @@ local beforeNumber, beforeInfo, beforeLabel, beforeDot, beforeRoot = metric(0, "
 local nowNumber, nowInfo, nowLabel, nowDot, nowRoot = metric(1, "After", blue)
 local split = block(rail, "Rule", 0, 0, lineColor)
 box(split, 0, 134, 1, 67, 0.5)
-local chartTitle = label(results, "ChartTitle", 0, 26, "Time between updates", 18, ink, bold)
-local chartHelp = label(results, "How to read", 29, 34, "Bars show the longest waits. Aim below the dashed line.", 13, muted)
+local chartTitle = label(results, "ChartTitle", 0, 26, "When did the game slow down?", 18, ink, bold)
+local chartHelp = label(results, "How to read", 29, 34, "Taller bars mean longer waits. Try to stay below the dashed line.", 13, muted)
 local plot = block(results, "Chart", 0, 0, bg)
 local scaleText: {TextLabel} = {}
 local grid: {Frame} = {}
@@ -262,11 +268,13 @@ local privacy = label(rail, "Privacy", 0, 0, "", 12, muted)
 local clearBtn = button(rail, "Clear", 0, "Clear Before", bg, secondary)
 local footer = block(body, "Options", 0, 0, bg)
 block(footer, "Rule", 0, 1, lineColor)
-local exportBtn = button(footer, "Export", 7, "Show JSON", bg, blue)
+local exportBtn = button(footer, "Export", 7, "Export data", bg, blue)
 local exportPanel = block(footer, "Data", 46, 94, bg)
 exportPanel.Visible = false
 local profileBox = field(exportPanel, "Recording", 2, "No recording yet")
 label(exportPanel, "CopyHelp", 41, 48, "Copy the selected JSON before leaving Play. You only need this for the CLI.", 13, muted)
+local loadBtn = button(footer, "Work", 0, "Game activity", bg, blue)
+loadBtn.Visible = false
 local bridgeBtn = button(footer, "Bridge", 0, "Studio bridge", bg, muted)
 local bridgePanel = block(footer, "BridgeSettings", 0, 210, bg)
 bridgePanel.Visible = false
@@ -285,6 +293,7 @@ local disclaimer = label(footer, "Scope", 0, 39, "Recording stays on this device
 
 local function layout()
 	local wide = scroll.AbsoluteSize ~= nil and scroll.AbsoluteSize.X >= 675
+	localTag.Visible = scroll.AbsoluteSize.X >= 450
 	local empty = guide.Visible
 	local rowY = if empty then 60 else 67
 	local rowH = if empty then (if wide then 398 else 342) else 391
@@ -332,13 +341,18 @@ local function layout()
 	footer.Position = UDim2.new(0, 0, 0, bottom)
 	exportBtn.Visible = profileBox.Text ~= ""
 	local y = 41
-	box(exportBtn, 0, 4, 142, 34)
-	box(bridgeBtn, -142, 4, 142, 34, 1)
+	loadBtn.Visible = loadModule ~= nil and latestLoad ~= nil
+	box(exportBtn, 0, 4, -2, 34, 0, 0.31)
+	box(loadBtn, 2, 4, -4, 34, 0.31, 0.38)
+	box(bridgeBtn, 2, 4, -2, 34, 0.69, 0.31)
+	bridgeBtn.TextSize = wide and 14 or 12
+	loadBtn.TextSize = wide and 14 or 13
+	exportBtn.TextSize = wide and 14 or 13
 	if exportPanel.Visible then y += 98 end
 	bridgePanel.Position = UDim2.new(0, 0, 0, y)
 	if bridgePanel.Visible then y += 157 end
-	disclaimer.Visible = wide and not exportBtn.Visible
-	box(disclaimer, 0, 0, -146, 41, 0, 1)
+	disclaimer.Visible = wide and not exportBtn.Visible and not loadBtn.Visible
+	box(disclaimer, 0, 0, -6, 41, 0, 0.69)
 	footer.Size = UDim2.new(1, 0, 0, y)
 	box(body, 16, 0, -32, bottom + y, 0, 1)
 	scroll.CanvasSize = UDim2.new(0, 0, 0, bottom + y)
@@ -349,7 +363,7 @@ end
 exportBtn.MouseButton1Click:Connect(function()
 	if profileBox.Text == "" then return end
 	exportPanel.Visible = not exportPanel.Visible
-	exportBtn.Text = if exportPanel.Visible then "Hide JSON" else "Show JSON"
+	exportBtn.Text = if exportPanel.Visible then "Hide data" else "Export data"
 	layout()
 	if exportPanel.Visible then
 		profileBox:CaptureFocus()
@@ -402,7 +416,7 @@ local function compareCaptures(before: Summary, after: Summary)
 	local detail = "The 95% mark moved by less than 0.01 ms. Repeat the same test."
 	if delta == 0 then
 		title = "Same 95% mark"
-		detail = "The 95% mark stayed the same. Check the longest gap for brief spikes."
+		detail = "Most waits were similar. Check the longest gap for brief spikes."
 	end
 	-- A similar p95 can hide an isolated hitch. Compare proportions when
 	-- runs differ in length. A change in this pair cannot establish a cause.
@@ -543,6 +557,7 @@ local function displayRun(sample: Sample?, value: TextLabel, info: TextLabel, ba
 end
 
 local function refresh(message: string?)
+	aiButton.Visible = not stopProfile
 	local before, after = savedSample, currentSample
 	local sample = after or before
 	if before == after then after = nil end
@@ -565,7 +580,7 @@ local function refresh(message: string?)
 	nowDot.BackgroundColor3 = if after then blue else lineColor
 	beforeLabel.TextColor3 = if before then warm else muted
 	nowLabel.TextColor3 = if after then blue else muted
-	localTag.Text = if sample then "Local   /   " .. sample.context else "Local playtest"
+	localTag.Text = if not sample then "On this device" elseif sample.context == "client" then "Player view" elseif sample.context == "server" then "Server view" else "Run mode"
 	profileBtn.Text = if sample then "Record again" else "Record playtest"
 	profileBtn.BackgroundColor3 = if pinBtn.Visible then panelColor else blue
 	profileBtn.TextColor3 = if pinBtn.Visible then ink else bg
@@ -588,12 +603,12 @@ local function refresh(message: string?)
 		end
 		displayRun(before, beforeNumber, beforeInfo, beforeBars, ceiling, both, 0, showFps)
 		displayRun(after, nowNumber, nowInfo, nowBars, ceiling, both, 1, showFps)
-		goalLabel.Text = if target60 then "Goal   60 updates a second" else "Goal   30 updates a second"
+		goalLabel.Text = if target60 then "Goal   60 updates/sec" else "Goal   30 updates/sec"
 		goalBtn.Text = if target60 then "Set goal to 30" else "Set goal to 60"
-		legend[1].Text, legend[2].Text, legend[3].Text = "Game updates", "Before", if both then "After" else "This run"
-		timing[1].Text = "95% took at most"
+		legend[1].Text, legend[2].Text, legend[3].Text = "Update time", "Before", if both then "After" else "This run"
+		timing[1].Text = "95% took up to"
 		longest[1].Text = "Longest wait"
-		slowCount.Text = if target60 then "Over 16.67 ms" else "Over 33.34 ms"
+		slowCount.Text = "Missed goal"
 		local function stats(which: number, item: Sample?)
 			timing[which].Text = if item then duration(item.p95) else "—"
 			longest[which].Text = if item then duration(item.worst) else "—"
@@ -629,19 +644,19 @@ local function refresh(message: string?)
 					else "Look at the longest waits to check for occasional stutters."
 			end
 			delta.TextSize = if #delta.Text > 11 then 23 else 31
-			advice.Text = "Try the same action again. Check motion, controls and effects."
+			advice.Text = "Repeat the test. Keep the edit only if it helps and everything still looks and plays the same."
 		else
 			verdict.Text = if before then "Before saved" else "Playtest recorded"
 			hint.Text = if before then "Make one change, then repeat the same action on this device."
 				else "Save this run to see what changes after your next edit."
 			advice.Text = if showFps then "FPS means frames per second. Higher values can make motion look smoother."
-				else "95 out of 100 updates arrived in this time or less. Lower is better."
+				else "95 of 100 updates took this long or less. Shorter waits are better."
 		end
-		privacy.Text = if before then "Clear this local result before switching games."
+		privacy.Text = if before then "Clear Before when switching games."
 			else "Only timing data is saved on this device."
 	else
-		verdict.Text = "Compare playtests"
-		hint.Text = "Click Play in Studio, then record a short action to see if your game runs more smoothly."
+		verdict.Text = "Did the change help?"
+		hint.Text = "Try the same action twice. Did it look smoother? Did the game pause less?"
 	end
 	if stopProfile then
 		verdict.Text = "Recording…"
@@ -745,6 +760,7 @@ profileBtn.MouseButton1Click:Connect(function()
 	local function lastFrame()
 		return if stats then stats.FrameTime else nil
 	end
+	local tracker = loadModule and stats and loadModule.new()
 	local renderSum: number? = if stats then 0 else nil
 	local heartbeat: RBXScriptConnection
 	local runState: RBXScriptConnection
@@ -768,6 +784,7 @@ profileBtn.MouseButton1Click:Connect(function()
 		if renderSum and renderSum > 0 then
 			completeSample.fps = count * 1000000 / renderSum
 		end
+		latestLoad = tracker and tracker:finish()
 		currentSample = completeSample
 		local ok, complete = pcall(function()
 			local json = HttpService:JSONEncode({
@@ -791,8 +808,8 @@ profileBtn.MouseButton1Click:Connect(function()
 
 	profileBox.Text = ""
 	exportPanel.Visible = false
-	exportBtn.Text = "Show JSON"
-	currentSample = nil
+	exportBtn.Text = "Export data"
+	currentSample, latestLoad = nil, nil
 	stopProfile = finish
 	runState = state:Connect(function()
 		finish("Playtest paused or stopped. Record again.")
@@ -807,6 +824,7 @@ profileBtn.MouseButton1Click:Connect(function()
 			return
 		end
 		frames[count] = us
+		if tracker and count % 30 == 0 then tracker:sample(stats) end
 		if renderSum then
 			local ok, dtRender = pcall(lastFrame)
 			if ok and type(dtRender) == "number" and dtRender >= 0.000001 and dtRender <= 600 then
@@ -821,7 +839,210 @@ profileBtn.MouseButton1Click:Connect(function()
 	refresh(nil)
 end)
 
+-- Keep these spot checks out of saved settings and shared questions.
+local function attachLoad()
+	local panel = Instance.new("ScrollingFrame")
+	panel.Name = "Activity"
+	panel.BackgroundColor3 = bg
+	panel.BorderSizePixel = 0
+	panel.ScrollBarThickness = 4
+	panel.Size = UDim2.new(1, 0, 1, 0)
+	panel.ScrollingDirection = Enum.ScrollingDirection.Y
+	panel.Visible = false
+	panel.Parent = widget
+	local content = block(panel, "Details", 0, 640, bg)
+	box(content, 20, 0, -40, 640, 0, 1)
+	local back = button(content, "ActivityBack", 13, "Back", panelColor, ink)
+	box(back, -74, 13, 74, 32, 1)
+	local name = label(content, "Title", 10, 40, "Game activity", 21, ink, bold)
+	box(name, 0, 10, -76, 40, 0, 1)
+	local info = label(content, "Intro", 55, 60, "Your latest recording • A drawing request asks the device to draw part of the picture. More requests can mean more work, even if the frame rate stays the same.", 14, secondary)
+	local readings = label(content, "Readings", 130, 260, "", 16, ink, medium)
+	readings.TextYAlignment = Enum.TextYAlignment.Top
+	readings.LineHeight = 1.3
+	local function resize()
+		local wide = panel.AbsoluteSize.X >= 625
+		box(info, 0, 55, 0, wide and 60 or 122, 0, 1)
+		box(readings, 0, wide and 135 or 197, 0, wide and 350 or 510, 0, 1)
+		panel.CanvasSize = UDim2.new(0, 0, 0, wide and 490 or 710)
+	end
+	panel:GetPropertyChangedSignal("AbsoluteSize"):Connect(resize)
+	loadBtn.MouseButton1Click:Connect(function()
+		if not latestLoad or stopProfile then return end
+		readings.Text = loadModule.explain(latestLoad)
+		scroll.Visible, panel.Visible = false, true
+		resize()
+	end)
+	back.MouseButton1Click:Connect(function() panel.Visible, scroll.Visible = false, true end)
+end
+if loadModule then attachLoad() end
+
+-- Only the question on screen can leave through the advice endpoint.
+local function attachAdvice()
+	local page = Instance.new("ScrollingFrame")
+	page.Name = "Advice"
+	page.Size = UDim2.new(1, 0, 1, 0)
+	page.BackgroundColor3 = bg
+	page.BorderSizePixel = 0
+	page.ScrollBarThickness = 4
+	page.ScrollBarImageColor3 = muted
+	page.ScrollingDirection = Enum.ScrollingDirection.Y
+	page.Visible = false
+	page.Parent = widget
+	local pane = block(page, "AdvicePanel", 0, 0, bg)
+	local title = label(pane, "Title", 12, 36, "Ask AI", 21, ink, bold)
+	box(title, 0, 12, -80, 36, 0, 1)
+	local back = button(pane, "Return", 14, "Back", panelColor, ink)
+	box(back, -74, 14, 74, 32, 1)
+	local help = label(pane, "Help", 46, 44, "Copy this question into any AI chat, or connect your own AI below. No code, names or keys are included.", 14, secondary)
+	local question = field(pane, "Question", 94, "")
+	question.MultiLine, question.TextWrapped, question.TextEditable = true, true, false
+	question.Font = regular
+	local selectText = button(pane, "SelectQuestion", 170, "Select question", panelColor, ink)
+	local hint = label(pane, "Copy", 0, 38, "Then press Ctrl+C or Cmd+C to copy.", 13, muted)
+	local how = label(pane, "Setup", 0, 42, "", 14, secondary)
+	local access = field(pane, "Code", 0, "Paste your ARB- code")
+	local connect = button(pane, "ConnectAI", 0, "Connect", panelColor, ink)
+	local send = button(pane, "SendAI", 0, "Send question", blue, bg)
+	local status = label(pane, "Progress", 0, 50, "", 14, warm)
+	local answer = label(pane, "Answer", 0, 128, "", 15, ink)
+	answer.TextYAlignment = Enum.TextYAlignment.Top
+	local origin: ScrollingFrame? = nil
+	local ticket = 0
+	local busy = false
+	local provider, session, original = "", "", ""
+	local function arrange()
+		local w = math.max(280, page.AbsoluteSize.X - 40)
+		local wide = w >= 550
+		box(pane, 20, 0, -40, 1800, 0, 1)
+		local y = 52
+		local function row(obj: GuiObject, height: number)
+			box(obj, 0, y, 0, height, 0, 1)
+			y += height + 8
+		end
+		row(help, wide and 36 or 68)
+		local rows = math.ceil(#question.Text / math.floor(w / 8.5))
+		row(question, math.max(70, 23 * (rows + 1)))
+		box(selectText, 0, y, 135, 32)
+		local copyH = wide and 34 or 50
+		box(hint, 146, y, -146, copyH, 0, 1)
+		y += copyH + 8
+		local paired = session ~= ""
+		send.Text = provider == "MCP" and "Share question" or "Send question"
+		access.Visible, send.Visible = not paired, paired and not busy
+		connect.Text = paired and "Disconnect" or "Connect"
+		how.Text = provider == "MCP" and "Connected to your AI app. Share the question, then ask Claude or Antigravity to read it."
+			or paired and ("Connected to " .. provider .. ". Only Send shares the question above. Your provider may charge you.")
+			or "Use the Arbiter AI helper, or ask Claude or Antigravity to pair Arbiter. Paste the ARB- code here. Never paste an API key."
+		row(how, wide and 46 or 85)
+		box(access, 0, y, -116, 35, 0, 1)
+		box(send, 0, y, -116, 35, 0, 1)
+		box(connect, -108, y, 108, 35, 1)
+		y += 43
+		status.Visible = status.Text ~= ""
+		if status.Visible then row(status, wide and 40 or 72) end
+		answer.Visible = answer.Text ~= ""
+		if answer.Visible then
+			row(answer, 24 * (2 + math.ceil(#answer.Text / math.floor(w / 10))))
+		end
+		page.CanvasSize = UDim2.new(0, 0, 0, y + 8)
+	end
+	page:GetPropertyChangedSignal("AbsoluteSize"):Connect(arrange)
+	local function close()
+		ticket += 1
+		busy = false
+		access.Text, answer.Text, status.Text, question.Text, original = "", "", "", "", ""
+		page.Visible = false
+		if origin then origin.Visible = true end
+		origin = nil
+	end
+	local function describe(name: string, sample: Sample): string
+		local rate = sample.fps and string.format(" %.1f sampled FPS.", sample.fps) or " FPS unavailable."
+		return string.format(" %s (%s, %d updates).%s 95%% within %.2f ms. Longest wait %.2f ms.",
+			name, sample.context, sample.n, rate, sample.p95, sample.worst)
+	end
+	local function open(parent: ScrollingFrame, topic: string?)
+		if stopProfile or not widget.Enabled or page.Visible then return end
+		local text = "Roblox playtest."
+		if savedSample then text ..= describe("Before", savedSample) end
+		if currentSample and currentSample ~= savedSample then
+			text ..= describe(savedSample and "After" or "This run", currentSample)
+		end
+		if topic then text ..= " Possible change to test. " .. topic end
+		text ..= " Explain what this means and one way to test for smoother play without changing how the game looks or behaves."
+		original, question.Text = text, text
+		origin = parent
+		parent.Visible, page.Visible = false, true
+		arrange()
+	end
+	local function request(pair: boolean)
+		if busy or not page.Visible or not widget.Enabled or not RunService:IsStudio() or stopProfile then return end
+		if not pair and (session == "" or question.Text ~= original) then return end
+		local token = pair and access.Text or session
+		if #token ~= 36 or not token:match("^ARB%-%x+$") then
+			access.Text = ""
+			status.Text = "Paste the ARB- code. Keep your API key out of Studio."
+			arrange()
+			return
+		end
+		ticket += 1
+		local seq = ticket
+		busy = true
+		access.Text, answer.Text = "", ""
+		status.Text = pair and "Checking the local connection…" or "Waiting for your AI…"
+		arrange()
+		local ok, res, data = pcall(function()
+			local response = HttpService:RequestAsync({
+				Url = "http://127.0.0.1:49123/" .. (pair and "connect" or "advice"),
+				Method = "POST", Headers = {["Content-Type"]="application/json", ["X-Arbiter-Code"]=token},
+				Body = pair and "{}" or HttpService:JSONEncode({question=original}),
+			})
+			if #response.Body > 12000 then error("Large answer") end
+			return response, HttpService:JSONDecode(response.Body)
+		end)
+		if seq ~= ticket then return end
+		busy = false
+		if not page.Visible or not widget.Enabled then return end
+		if not ok or type(data) ~= "table" then
+			status.Text = "Open the helper and allow local HTTP in Studio. You can still copy the question."
+		elseif res.StatusCode == 403 or res.StatusCode == 410 or res.StatusCode == 429 then
+			session, provider = "", ""
+			status.Text = "This code is invalid, expired or out of questions. Start a new session in the app."
+		elseif res.Success and pair and (data.provider == "OpenAI" or data.provider == "Ollama" or data.provider == "Claude" or data.provider == "MCP") then
+			provider, session = data.provider, token
+			status.Text = "Ready. No question has been sent yet."
+		elseif res.Success and not pair and type(data.answer) == "string" and #data.answer <= 4800 then
+			status.Text = provider == "MCP" and "Question shared. Continue in your AI app." or "AI advice can be wrong. Check it in a saved copy before making changes."
+			answer.Text = data.answer:gsub("%s+", " ")
+		else
+			status.Text = "No answer. Check the model name, provider access and account limits."
+		end
+		arrange()
+	end
+	selectText.MouseButton1Click:Connect(function()
+		question:CaptureFocus()
+		question.CursorPosition = #question.Text + 1
+		question.SelectionStart = 1
+	end)
+	connect.MouseButton1Click:Connect(function()
+		if session == "" then request(true) return end
+		ticket += 1
+		busy, session, provider, answer.Text = false, "", "", ""
+		status.Text = "Disconnected. End the session in the app to invalidate the code."
+		arrange()
+	end)
+	send.MouseButton1Click:Connect(function() request(false) end)
+	back.MouseButton1Click:Connect(close)
+	aiButton.MouseButton1Click:Connect(function() open(scroll, nil) end)
+	return open, function()
+		session, provider = "", ""
+		if page.Visible then close() end
+	end
+end
+local openAdvisor, resetAdvisor = attachAdvice()
+
 widget:GetPropertyChangedSignal("Enabled"):Connect(function()
+	if not widget.Enabled then resetAdvisor() end
 	scanBtn:SetActive(widget.Enabled)
 	if not widget.Enabled and stopProfile then
 		stopProfile("The window closed. Recording cancelled.")
@@ -1208,7 +1429,7 @@ end)
 
 bridgeBtn.MouseButton1Click:Connect(function()
 	bridgePanel.Visible = not bridgePanel.Visible
-	bridgeBtn.Text = if bridgePanel.Visible then "Hide Studio bridge" else "Studio bridge"
+	bridgeBtn.Text = if bridgePanel.Visible then "Close bridge" else "Studio bridge"
 	layout()
 end)
 
@@ -1266,6 +1487,7 @@ local logConn = LogService.MessageOut:Connect(function(message: string, _msgType
 end)
 
 plugin.Unloading:Connect(function()
+	resetAdvisor()
 	if stopProfile then stopProfile(" Unloading") end
 	stopPolling()
 	recordingTrace = false

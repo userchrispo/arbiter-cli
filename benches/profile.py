@@ -14,6 +14,10 @@ def describe(label, values):
 def capture(directory, luau):
     mock = Path("benches/profile_host.luau").read_text()
     plugin = Path("studio-plugin/ArbiterPlugin.server.luau").read_text()
+    advice = directory / "advice.luau"
+    advice.write_text(mock.split("-- INSERT ACTUAL PLUGIN HERE")[0] + plugin + "\n" +
+                      Path("benches/advice_host.luau").read_text())
+    subprocess.run([luau, "-O2", advice], check=True)
     program = directory / "heartbeat.luau"
     program.write_text(mock.replace("-- INSERT ACTUAL PLUGIN HERE", plugin))
     output = subprocess.check_output([luau, program], text=True).splitlines()

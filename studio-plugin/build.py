@@ -1,27 +1,36 @@
-"""Bundle the local recorder and an explicitly reviewed membership rule for Studio."""
+"""Bundle explicitly reviewed local preview rules into one Studio plugin."""
 from argparse import ArgumentParser
 from pathlib import Path
 
 
-def bundle(rule: Path) -> str:
+def bundle(*rules: Path, load=None) -> str:
     here = Path(__file__).resolve().parent
     plugin = (here / "ArbiterPlugin.server.luau").read_text(encoding="utf-8")
     review = (here / "OptimizationReview.luau").read_text(encoding="utf-8")
     marker = "local optimizationRule: any = nil -- BUNDLE_RULE"
-    if plugin.count(marker) != 1:
-        raise ValueError("Missing or ambiguous rule insertion point")
-    source = rule.read_text(encoding="utf-8")
-    loaded = "local optimizationRule: any = (function()\n" + source + "\nend)()"
+    if plugin.count(marker) != 1 or not 1 <= len(rules) <= 8:
+        raise ValueError("Expected one marker and one to eight reviewed rules")
+    if len({path.resolve() for path in rules}) != len(rules):
+        raise ValueError("Cannot bundle duplicate modules")
+    if load:
+        sampler = "local loadModule: any = (function()\n" + load.read_text(encoding="utf-8") + "\nend)()"
+        meter = "local loadModule: any = nil -- BUNDLE_LOAD"
+        if plugin.count(meter) != 1:
+            raise ValueError("Unrecognized load module marker")
+        plugin = plugin.replace(meter, sampler)
+    modules = ["(function()\n" + path.read_text(encoding="utf-8") + "\nend)()," for path in rules]
+    loaded = "local optimizationRule: any = {\n" + "\n".join(modules) + "\n}"
     return plugin.replace(marker, loaded) + "\n" + review
 
 
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument("rule", type=Path, help="Reviewed local HierarchyMembership.luau")
+    parser.add_argument("rule", type=Path, nargs="+", help="Local rule modules in review order")
     parser.add_argument("--output", type=Path, required=True, help="New .lua file outside the game")
+    parser.add_argument("--load", type=Path, help="Optional reviewed PlaytestLoad.luau sampler")
     args = parser.parse_args()
     if args.output.suffix != ".lua":
         parser.error("Studio requires a .lua file")
-    contents = bundle(args.rule)
+    contents = bundle(*args.rule, load=args.load)
     with args.output.open("xb") as dest:
         dest.write(contents.encode("utf-8"))

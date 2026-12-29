@@ -155,3 +155,64 @@ services.ScriptEditorService.UpdateSourceAsync = realUpdate
 click("Restore")
 assert(source == original and edits == 4 and history[5] == "Commit")
 print("Mock Studio preview, eligibility, apply, edit conflicts and restore passed.")
+
+-- Full release bundle, in build order. Execute only fixed test inputs.
+if #optimizationRule == 5 then
+	local fixtures = {
+		[[local label = ""
+for _, item in ipairs(items) do
+    label ..= tostring(item.Name) .. "\n"
+end]],
+		[[local newest = {}
+for _, card in ipairs(cards) do
+    table.insert(newest, 1, card)
+end]],
+		[[local enemies = workspace:WaitForChild("Enemies")
+if #enemies:GetChildren() == 0 then
+    showNextWave()
+end]],
+		[[local out = {}
+for _, item in ipairs(items) do
+    if not table.find(out, item) then
+        table.insert(out, item)
+    end
+end]],
+	}
+	for n, input in ipairs(fixtures) do
+		source = input
+		click("Selected")
+		assert(control("Apply").Visible, "missing rule " .. n)
+		click("AskChange")
+		local text = control("Question", "TextBox").Text
+		assert(text:find("Roblox playtest.", 1, true))
+		for _, private in ipairs({testScript.path, "showNextWave", "newest", "item.Name", "table.find("}) do
+			assert(not text:find(private, 1, true))
+		end
+		click("Return")
+		click("Apply")
+		assert(source ~= input and loadstring(source))
+		click("Restore")
+		assert(source == input)
+	end
+	source = fixtures[3] .. "\n" .. fixtures[2]
+	click("Selected")
+	local first = control("Original", "TextLabel").Text
+	click("Next")
+	assert(control("Original", "TextLabel").Text ~= first)
+	assert(requests == 0 and writeCount == 0)
+	print("All five edit flows, question privacy and multiple matches passed.")
+end
+if loadModule then
+	click("Back")
+	run.running = true
+	metrics.PhysicsStepTime = 0.005
+	metrics.SceneDrawcallCount = 125
+	click("Record")
+	for _ = 1, 101 do run.Heartbeat:fire(1/60) end
+	click("Record")
+	assert(latestLoad.checks == 3 and latestLoad.physicsMs.high == 5 and latestLoad.scene.low == 125)
+	click("Work")
+	click("ActivityBack")
+	assert(scroll.Visible and requests == 0 and writeCount == 0)
+	print("Game activity samples and navigation passed.")
+end
