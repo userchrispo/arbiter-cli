@@ -7,7 +7,7 @@ use std::io::{self, Write};
 // Paths, Git refs and waiver text can contain newlines or terminal escapes.
 // Markdown uses code spans with embedded backticks replaced. Limit path length
 // there too so the summary stays small even for deeply nested place files.
-fn line(text: &str) -> String {
+pub(super) fn line(text: &str) -> String {
     let mut result = String::new();
     for c in text.chars() {
         if c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
