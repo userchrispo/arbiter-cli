@@ -1,6 +1,6 @@
 # Arbiter
 
-**Check the Luau in your Roblox game after every AI edit.** Arbiter runs 18 local checks on a saved Studio place, a model, a source folder or a single script. It points to the script and line, explains what could go wrong, and gives you a way to test the change.
+**Check your game in Studio and review Luau after every edit.** Arbiter runs 18 local checks on a saved Studio place, a model, a source folder or a single script. It points to the script and line, explains what could go wrong, and gives you a way to test the change.
 
 Say an assistant adds a “Ready” popup. In a quick playtest, the popup appears. But does the server need to wait for the client to reply before starting the round?
 
@@ -14,15 +14,24 @@ Say an assistant adds a “Ready” popup. In a quick playtest, the popup appear
 
 ## Compare playtests in Studio
 
-Use [the Studio dashboard](https://github.com/userchrispo/arbiter-cli/blob/a7439c3df23cf3fa5b500943d6a000aacd241f2a/docs/profile.md) without a terminal. Put **Arbiter.lua** in Studio’s **Plugins Folder** and restart Studio. Keep it outside the game. Leave the optional Studio bridge unpaired.
+Use [the Studio dashboard](https://github.com/userchrispo/arbiter-cli/blob/e29b3d1c016b7aff5d79b1e4787e20b362abd48b/docs/profile.md) without a terminal. Put **Arbiter.lua** in Studio’s **Plugins Folder** and restart Studio. Keep it outside the game. Leave the optional Studio bridge unpaired.
 
-1. Open a saved copy of the game, click Play, open **Arbiter** and **Record playtest**. Open a shop or take a short walk. Choose **Stop and review**, then **Save as Before**.
-2. Stop Play. Make one edit. The [optional bundle](GAME-OPTIMIZATION.md#try-the-studio-optimizer) can check for a script that builds a list just to find one object. You review the proposed line and decide whether to apply it.
+1. Open a saved copy of the game, click Play, open **Arbiter** and **Record playtest**. Open a shop or take a short walk. Wait for **Cancel** to change to **Stop and review**. Finish your action, stop and select **Save as Before**.
+2. Stop Play. Make one edit. The [optional bundle](GAME-OPTIMIZATION.md#try-the-studio-optimizer) checks five kinds of repeated work in player scripts. Choose **Optimize**, then **Check scripts**. Review why a change might help and how to test it. You decide whether to apply it.
 3. **Record again** under the same conditions. Compare frame rate and the tallest bars for pauses. If either run lacks client render data, the large numbers compare update times instead. Check motion, controls and effects before keeping the edit.
 
-![Wide dashboard with synthetic sample data](https://raw.githubusercontent.com/userchrispo/arbiter-cli/a7439c3df23cf3fa5b500943d6a000aacd241f2a/docs/playtest-comparison.png)
+![Wide dashboard with synthetic sample data](https://raw.githubusercontent.com/userchrispo/arbiter-cli/e29b3d1c016b7aff5d79b1e4787e20b362abd48b/docs/playtest-comparison.png)
 
-*Simulated layout with synthetic inputs. No game FPS improvement has been measured.* Use the [standalone recorder](https://github.com/userchrispo/arbiter-cli/blob/a7439c3df23cf3fa5b500943d6a000aacd241f2a/studio-plugin/ArbiterPlugin.server.luau) from PR #5 for recording only. Save its raw text as **Arbiter.lua**. The bundle adds the separately reviewed rule from #18.
+*Simulated layout with synthetic inputs. No game FPS improvement has been measured.* Use the [standalone recorder](https://github.com/userchrispo/arbiter-cli/blob/e29b3d1c016b7aff5d79b1e4787e20b362abd48b/studio-plugin/ArbiterPlugin.server.luau) from PR #5 for recording without game edits. Save its raw text as **Arbiter.lua**. The [full build](BENCHMARKS.md#build-and-check-the-five-rule-kit) adds five review rules and a **Game activity** view. The view can show how long physics steps took and how many drawing requests the game made.
+
+### Ask about a playtest
+
+Select **Ask AI** and copy the question into any chat. You can review results and edit suggestions without connecting an account. For a direct connection, use Python 3.10+ with Tk and open **Arbiter AI** in the kit's **AI** folder.
+
+- **[In Claude or Antigravity](https://github.com/userchrispo/arbiter-cli/blob/ad36101059903492cee9716b4fe1a0869fcc5d68/docs/studio-setup.md)** lets you use your existing app. Choose its settings file, check the preview and confirm. After restarting the app, paste the pairing request into your chat. In Studio, connect with the private code and share the question. Read the answer in that chat. [Manual setup and Claude Code](https://github.com/userchrispo/arbiter-cli/blob/1e96dbdf34463069308eb56cd3881648957e3353/docs/studio-mcp.md).
+- **[In Roblox Studio](https://github.com/userchrispo/arbiter-cli/blob/5e37e0f7c0f8cff27577b23afc17b90f1e209ff7/docs/ai-helper.md)** displays a reply from Claude, OpenAI or your installed Ollama model. Put any provider key in the helper. Only the temporary code goes in Studio.
+
+Each question is yours to review before sending. Services can charge you and retain shared text. Arbiter never executes an AI reply. Native Studio and AI client testing is still required.
 
 ## Find the cost of an edit
 

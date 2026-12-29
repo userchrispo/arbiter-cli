@@ -86,7 +86,7 @@ for _, count in {4, 64, 256, 512, 1024, 1536, 2048, 4096, 8192} do
 end
 ```
 
-## Final combined release
+## Earlier combined release
 
 At tree `b8ba705`, the first fourteen implementation and benchmark proposals, including the Studio panel and final diagnostic corrections, were rebuilt against the pinned main. The tree hash and exact revisions are in [the replay instructions](BENCHMARKS.md). The unchanged plugin control uses main's original source in a neutral temporary path. The expanded panel is tested separately because the two diagnostic corrections change its expected report.
 
@@ -101,7 +101,7 @@ On the mixed case p95 improved from 46.285 to 28.182 ms, but p99 rose from 71.45
 
 ## Wide dashboard release
 
-The final implementation tree `ccb9a1d` combines PRs #4–18 against main at `5b60499`. The 15 proposals include the new Studio dashboard with separately sampled client FPS, guarded editing in the optional bundle, and a revised parser budget for large scripts with many independent declarations. This is a separate run on the shared host. Compare only the two arms in a row.
+The earlier implementation tree `ccb9a1d` combines PRs #4–18 against main at `5b60499`. The 15 proposals include the new Studio dashboard with separately sampled client FPS, guarded editing in the optional bundle, and a revised parser budget for large scripts with many independent declarations. This is a separate run on the shared host. Compare only the two arms in a row.
 
 | Synthetic workload | Pairs | Wall median ms before → after | Population SD ms | CPU median ms | Peak KiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -118,3 +118,26 @@ The final implementation tree `ccb9a1d` combines PRs #4–18 against main at `5b
 **Actual source coverage.** The previous script-wide syntax charge rejected the expanded plugin. The updated static preflight retains a global operator budget, peak depth, per-span guard and byte/token caps. It parsed the 48,363-byte recorder and 65,746-byte bundle in 22.740 ms (SD 11.437) and 27.639 ms (SD 2.889) over 31 launches on the static-review branch. This is a coverage improvement. Conservative rejection of some valid scripts remains possible.
 
 **An eligible game edit.** For 10,000 child-membership checks over 256 mock children, the snapshot-and-search batch took 8.780 ms (sample SD 1.216) versus 0.584 ms (0.237) for direct checks. A 4,096-descendant control gave the snapshot path free traversal and charged it only for cloning and searching the array. For 3,000 checks, 62.202 ms (21.270) fell to 0.331 ms (0.086). Each comparison used 31 alternating pairs and matched checksums. The [benchmark and limitations](https://github.com/userchrispo/arbiter-cli/blob/9838e0d4f498a72d9db2767f0f51e283ac0fae02/docs/hierarchy-membership.md) explain why Lua tables cannot establish native query cost. These results cannot predict the FPS change in any game.
+
+## Five optional Studio edits
+
+The timings below cover specific algorithms in a standalone Luau process. All five are synthetic. We matched the inputs, outputs and work in each pair. The first columns report the separate PR trials and the last column reports a second run from the combined checkout. Each uses 31 alternating pairs after warmup, release Luau `658989e` at `-O2`, Linux x86-64, one logical CPU. Batch medians and standard deviations are in milliseconds. SD is sample SD for the first two rows and population SD for the rest.
+
+| Repeated work per batch | Original median (SD) | Proposed median (SD) | Independent repeat, original → proposed (SD) |
+| --- | ---: | ---: | ---: |
+| Look up one of 256 children 10,000 times | 8.780 (1.216) | 0.584 (0.237) | 10.529 (4.473) → 0.561 (0.104) |
+| Rebuild 4 newest-first lists of 4,096 cards | 13.188 (2.424) | 0.433 (0.211) | 15.298 (19.950) → 0.608 (0.821) |
+| Join 512 text rows 8 times | 11.596 (5.638) | 0.442 (0.247) | 13.510 (3.785) → 0.469 (0.464) |
+| Check emptiness 4,000 times, 1,024 children, 25% empty | 5.563 (8.029) | 0.433 (0.350) | 6.627 (1.383) → 0.387 (0.542) |
+| Build 4 lists of 4,096 names with 1,024 distinct | 8.470 (1.806) | 0.699 (0.216) | 8.983 (1.279) → 0.755 (0.199) |
+
+The repeat had shared-host noise. The card batches ranged from 11.836 to 120.067 ms before and 0.440 to 5.007 after. Label batches ranged from 9.013 to 26.113 and 0.358 to 2.329. Name batches ranged from 7.429 to 13.680 and 0.550 to 1.513. Results track the extra copies, shifts or searches eliminated in each loop. A stress case joining a single 128 KiB label reduced 126.319 ms to 0.863 on repeat. This does not measure a normal frame.
+
+**Where the change loses.** Four-row text batches slowed from 0.373 to 0.613 ms on repeat. Eight-name lists slowed from 1.556 to 1.680. A one-child empty check took 2.297 versus 2.548. Temporary arrays and lookup tables cost memory. Hierarchy surrogates do not include native C++ calls, visibility rules or real scene traversal. Skip small inputs. Skip code whose behavior depends on unusual equality, weak references, introspection or custom globals. The share of a game's frame time spent in any of these loops is unknown. No ratios can be added or translated into FPS.
+
+## Cost of the dashboard and AI connections
+
+- Over 21 measured pairs, the final standalone recorder mock took 44.555 ns per idle signal (population SD 7.938) and 205.201 recording (17.269). Median paired addition was 150.551 ns (17.506). The release reader compared full synthetic captures in 1.416 ms wall (0.953), 1.326 ms CPU (0.875), peak RSS 2,900 KiB (53.082). Native event dispatch, Studio rendering and engine calls are excluded.
+- The optional activity sampler added 0.04037 ms (0.02321) per 1,200 mock updates. Repeats added 0.04223 and 0.02791 ms. This measures 40 table-backed checks with setup and teardown. It cannot bound engine latency or establish a graphics bottleneck.
+- Separate 100-request tests used real loopback and simulated clients. A synthetic provider reply took 0.4150 ms median (SD 0.5140, p95 0.7375). Sharing and reading through a stdio subprocess took 0.562 ms (1.528, p95 1.330). Repeats took 0.3568 and 0.4584 ms. No live inference, internet delay or Studio UI is included.
+- The static review now charges operators on the most expensive nested group path. The previous guard rejected a 110,518-byte release candidate. It passed in 31.575 ms on the updated branch (SD 4.503 over 31 launches). The final 110,886-byte kit also passed. This extends coverage. Limits can still decline otherwise valid inputs.

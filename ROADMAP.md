@@ -5,10 +5,16 @@ The immediate release decision is whether the independent [10WH changes](10WH-LE
 ## Before recommending Studio budgets
 
 1. **Native capture validation.** In an authorized private place on Studio for Windows and macOS, run a client, server and Run session. Compare Heartbeat samples with MicroProfiler over the same action. Verify pause, unload, cancellation, clipboard length, no HTTP when unpaired, and no changes to saved scripts or instances. Test the UI with existing plugin settings. Record the Studio and plugin versions.
-2. **Optional edit review.** In a saved private copy verify membership queries and native Folder measurements, live editor conflicts during retries, disabled and sandboxed targets, undo and restore after a read failure. Confirm that normal hierarchy visibility holds. Check Script Analysis, streaming and animation. Leave the optional rule out of a release if applicability or recovery is uncertain.
+2. **Optional edit review.** In a saved private copy verify all five edits with representative inventory sizes, native Folder measurements, live editor conflicts during retries, disabled and sandboxed targets, undo and restore after a read failure. Confirm that normal hierarchy visibility holds. Check Script Analysis, streaming and animation. Leave a rule out of a release if applicability or recovery is uncertain.
 3. **Observer cost.** Alternate unloaded, idle, recording and export runs on the same hardware. Measure endpoint reads, UI, JSON encoding, callback time and retained memory after teardown separately. Reject the design if recording changes the performance decision. The mock cannot settle this.
 4. **Device and gameplay checks.** Record a camera path, animation transitions, collision outcomes, purchase and rejoin sequence. Repeat on representative low-end mobile hardware and desktop with fixed quality. Check player-count scaling, delayed and dropped traffic, and sandbox DataStore throttling. Compare exact behavior before adopting any game-side change.
 5. **Calibration.** Compare repeated unchanged captures before setting CI tolerances. Record OS, device, graphics, revision, client/server side, frequency, warmup, player count and action outside the exported JSON. A single failure should trigger investigation.
+
+## Before distributing the AI helper
+
+1. Test first launch, keyboard navigation, high display scaling and copying on Windows and macOS. Check both launchers and Python installation guidance. Confirm both configuration locations with current clients. Use test profiles with existing tools and verify restore.
+2. Test client pairing, restart, revocation and question replacement in Claude Desktop, Claude Code and Antigravity on a trusted device. Use an authorized test account for each hosted provider. Check local Ollama with outbound access disabled. Record consent, actual model latency, failure handling and retention policy. Never commit credentials.
+3. Exercise the handoff with the packaged plugin in Studio. Confirm HTTP permissions, the exact preview, no unintended requests, cancellation, no prior timings in edit questions and no execution of returned text. Test offline operation without installing Python.
 
 ## Before the next release
 

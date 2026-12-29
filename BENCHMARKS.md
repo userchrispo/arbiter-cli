@@ -151,3 +151,68 @@ luau -O2 benches/membership.luau
 ```
 
 Ensure the release Luau binaries are on PATH. The mock review uses the actual packaged plugin. It covers selected and project checks, limits, permissions, stale buffers, a same-name reparent, retries, failed readback, exact restoration and absence of network calls. The membership benchmark compares two algorithms on the same synthetic objects. It also includes an optional [Studio-only native procedure](https://github.com/userchrispo/arbiter-cli/blob/9838e0d4f498a72d9db2767f0f51e283ac0fae02/docs/hierarchy-membership.md). No Studio or device performance was measured here.
+
+## Build and check the five-rule kit
+
+Continue from the wide dashboard tree above to reproduce the reviewed snapshot. A combined source archive already includes the code. If you use that archive, skip the Git block. The earlier documentation revision is part of the recorded tree. The current documentation update is outside it.
+
+```bash
+set -eu
+while read -r number revision
+do
+    git fetch origin "refs/pull/${number}/head"
+    git merge-base --is-ancestor "$revision" FETCH_HEAD
+    git merge --no-ff --no-edit "$revision" </dev/null
+done <<'KIT'
+19 d84c2be95ad5951e9fa3c00fffad892ac34efa21
+20 31a247b72f53a71349f23cd312f0a2eee63e2960
+21 87ffdcf9c634661bb9e8df9cdb84ae78cba28897
+22 a2db67d51e13c3c465f5f5f931f09f1df97f9aa4
+23 74af394c849fd7508ac9eb075143575076702fea
+24 cce95d529de13299151d46f47dc3cc17f84b522e
+25 5e37e0f7c0f8cff27577b23afc17b90f1e209ff7
+26 1e96dbdf34463069308eb56cd3881648957e3353
+6 730e9b8edccab0268bdc88a9a45a71ff8f98dcf2
+5 e29b3d1c016b7aff5d79b1e4787e20b362abd48b
+27 ad36101059903492cee9716b4fe1a0869fcc5d68
+28 7fa6cc7e4a3b23a3c5d29f1dd109b207e4e458d1
+KIT
+test "$(git rev-parse 'HEAD^{tree}')" = 4f8c0e6c44dd7851ca6c215ea8e3f5054a0aef1c
+```
+
+The commands below use Bash, Python 3.10+, Tk, Luau on PATH and the Linux tools above. Use a trusted checkout. Close any Arbiter AI helper before the connection replay. It temporarily binds the local port. No API keys are necessary.
+
+```bash
+set -eu
+cargo build --locked --release --bin arbiter
+cargo test --locked --release --workspace
+cargo clippy --workspace --locked --release --all-targets -- -D warnings
+cargo +1.92.0 check --workspace --locked --all-targets
+kit=$(mktemp -d)
+rules=(studio-plugin/{HierarchyMembership,TextWork,TableWork,WorldWork,UniqueWork}.luau --load studio-plugin/PlaytestLoad.luau)
+python3 studio-plugin/build.py "${rules[@]}" --output "$kit/Arbiter.lua"
+mkdir "$kit/AI"
+cp companion/*.py companion/*.command companion/*.cmd "$kit/AI"
+sha256sum "$kit/Arbiter.lua"
+luau-compile -O2 --null "$kit/Arbiter.lua"
+target/release/arbiter optimize "$kit/Arbiter.lua" --format json
+python3 benches/review.py "${rules[@]}"
+python3 benches/profile.py target/release/arbiter
+for test in tests/*.luau
+do
+    luau -O2 "$test"
+done
+for run in membership textwork tablework unique worldwork
+do
+    luau -O2 "benches/$run.luau" -a raw
+done
+luau -O2 tests/playtest-load.luau -a bench
+python3 -B -m unittest discover -v -s tests -p 'test*.py'
+python3 -I benches/studio_connections.py "$kit" benches/profile_host.luau
+python3 -I tests/test_studio_mcp.py --benchmark
+python3 -B benches/bench_advisor.py
+```
+
+Expected SHA-256 for LF sources is `5409560a33f0b06012d09f1ab6711bc16161fe685fe5a3d84b46c67e3d3e20b0`. Use a graphical session or prefix the unittest line with `xvfb-run -a` to cover the window. Check for skipped tests. The Python setup tests use temporary client settings. The package replay drives Luau callbacks, records the exact bodies and sends them over real loopback to a mock provider helper and a real stdio connector. It verifies the displayed questions and excludes hidden data. It cannot certify native Studio networking or AI app support.
+
+Use one idle CPU for timing if available. Prefix each measured invocation with `taskset -c 2` on hosts where CPU 2 is available. The list, label and hierarchy workloads use 31 alternating pairs. Inspect the control cases and correctness checks before interpreting [timings](PERFORMANCE.md#five-optional-studio-edits).
