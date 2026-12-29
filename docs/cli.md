@@ -15,6 +15,14 @@ Save changes before scanning. A directory scan walks `.luau`, `.lua`, `.blink` a
 
 A folder containing only a saved place can yield zero scripts. Pass the place itself. Add `--require-scripts` when an empty result should fail your workflow. Disabled scripts count toward the legacy JSON field `scripts_scanned` but the rule checks skip them. Human and Markdown summaries separate checked and disabled scripts.
 
+### How source paths affect Workspace review
+
+ARB-016 uses a case-insensitive `Workspace` folder as a hint for server scripts. `Workspace/Spawn.server.lua` qualifies. `WorkspaceDebug.server.lua` and `MyWorkspace/Spawn.server.lua` alone do not. A directory scan considers the selected folder itself and folders beneath it. Choose the project root to include all relevant folder names.
+
+For one file, run Arbiter or start the MCP server at the root of your checkout. If that working directory has a regular `.git` file or directory, or a regular `default.project.json` file, an absolute target inside the project ignores a host folder like `/workspace/` **above** this root. Arbiter checks marker metadata only. It keeps a root itself named `Workspace` and does not search for markers in other folders. Relative paths use the supplied folders and the working directory's own name.
+
+These are heuristics. Marker contents are unchecked. Symlinked markers, parent traversal (`..`), an unmarked working directory, alternate path spellings or launching from a subdirectory can give different results. Mixed `Workspace` and replication hints can trigger both checks even if a single-file finding shows an inferred `ReplicatedStorage` path. Review the saved place to confirm actual instance ancestry. Review existing baselines on upgrade since inferred paths and rule counts can change.
+
 ## Read a finding
 
 ```sh
