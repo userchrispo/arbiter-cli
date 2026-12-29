@@ -2,7 +2,7 @@ use rbx_dom_weak::types::{Enum, Variant};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::BufReader;
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use walkdir::WalkDir;
@@ -159,9 +159,27 @@ impl ProjectGraph {
     }
 }
 
+// A complete binary place ends with an END chunk, never a physical EOF
+// during decoding. rbx_binary 3.0.1 uses take(n).read_to_end() for chunk
+// bodies and assumes it received n bytes. Turn an interrupted save into a
+// read error before a short chunk reaches the decoder.
+struct BinaryInput(File);
+
+impl Read for BinaryInput {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.0.read(buf) {
+            Ok(0) if !buf.is_empty() => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "incomplete binary place or model. Wait for the save to finish and retry",
+            )),
+            result => result,
+        }
+    }
+}
+
 fn load_binary_dom(path: &Path) -> Result<ProjectGraph, DomError> {
     let file = File::open(path)?;
-    let dom = rbx_binary::from_reader(BufReader::new(file))
+    let dom = rbx_binary::from_reader(BufReader::new(BinaryInput(file)))
         .map_err(|e| DomError::Binary(e.to_string()))?;
     let mut graph = extract_dom_graph(
         path.file_name()
