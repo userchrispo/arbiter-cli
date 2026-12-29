@@ -94,6 +94,15 @@ GitHub renders the [job summary](https://docs.github.com/en/actions/reference/wo
 
 ## Editor integration
 
+Send UTF-8 JSON with one message per line. Arbiter accepts up to 1 MiB
+(1,048,576 bytes) before the line feed, counting any carriage return. This
+limit applies to the request envelope. Pass paths to large files as usual.
+An oversized line gets a JSON-RPC server error (`-32000`). Invalid UTF-8
+or malformed JSON gets a parse error (`-32700`). These errors have a null
+ID. The server consumes the line through its delimiter or EOF and can
+process the next message. If a client disconnects without closing the
+input pipe, restart that client and its server.
+
 For an MCP client that accepts an `mcpServers` object, point it at the installed executable. The process communicates over standard input and output. Use an absolute executable path if the editor cannot find `arbiter`.
 
 ```json
