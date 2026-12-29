@@ -130,3 +130,44 @@ fn diagnostics_escape_paths_and_omit_untrusted_payloads() {
         assert!(!message.contains("secret"));
     }
 }
+
+#[test]
+fn fps_requires_real_client_frame_time_samples_on_each_side() {
+    let no_render = profile(BEFORE, &[], 0);
+    assert!(no_render["current"].get("sampled_fps").is_none());
+    let mut data: Value = serde_json::from_str(BEFORE).unwrap();
+    data["render_sum_us"] = json!(2_000_000);
+    let r = profile(&data.to_string(), &["--baseline", "before"], 0);
+    assert_eq!(r["current"]["sampled_fps"], 50.0);
+    assert!(r["current"]["heartbeat_hz"].as_f64().unwrap() > 59.9);
+    assert!(r.get("sampled_fps_delta").is_none());
+    for total in [0, 99, 60_000_000_001u64] {
+        data["render_sum_us"] = json!(total);
+        profile(&data.to_string(), &[], 2);
+    }
+    data["render_sum_us"] = json!(2_000_000);
+    data["context"] = json!("server");
+    profile(&data.to_string(), &[], 2);
+    data["context"] = json!("client");
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("before"), data.to_string()).unwrap();
+    data["render_sum_us"] = json!(1_600_000);
+    fs::write(temp.path().join("after"), data.to_string()).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_arbiter"))
+        .current_dir(temp.path())
+        .args([
+            "profile",
+            "after",
+            "--baseline",
+            "before",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["current"]["sampled_fps"], 62.5);
+    assert_eq!(report["sampled_fps_delta"], 12.5);
+    assert_eq!(report["p95_delta_ms"], 0.0);
+}

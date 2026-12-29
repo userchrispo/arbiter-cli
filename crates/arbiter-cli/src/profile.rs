@@ -25,7 +25,7 @@ Use the Arbiter plugin's local capture during a Studio playtest. Intervals measu
 simulation cadence. Use MicroProfiler to investigate the cause of a slow frame.
 Exit codes: 0 completed, 1 requested limit exceeded, 2 invalid input or output error.")]
 pub struct Profile {
-    /// JSON copied from Record Heartbeat in the Studio plugin
+    /// JSON copied from a recording in the Studio panel
     path: PathBuf,
     /// Compare a second capture from the same scenario and Studio context
     #[arg(long, value_name = "FILE")]
@@ -66,6 +66,9 @@ struct Capture {
     schema: String,
     context: Context,
     frames_us: Vec<u32>,
+    // Optional sum of sampled client Stats.FrameTime, in microseconds.
+    // Never estimate render speed from the simulation signal.
+    render_sum_us: Option<u64>,
     start: Option<Snapshot>,
     finish: Option<Snapshot>,
 }
@@ -76,6 +79,8 @@ struct Summary {
     frames: usize,
     elapsed_ms: f64,
     heartbeat_hz: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sampled_fps: Option<f64>,
     p50_ms: f64,
     p95_ms: f64,
     p99_ms: f64,
@@ -116,6 +121,12 @@ fn read(path: &Path) -> Result<Capture, String> {
     {
         return Err("intervals must be between 1 microsecond and 600 seconds".into());
     }
+    if let Some(total) = capture.render_sum_us {
+        let n = capture.frames_us.len() as u64;
+        if capture.context != Context::Client || !(n..=n * 600_000_000).contains(&total) {
+            return Err("invalid client render duration".into());
+        }
+    }
     for s in capture.start.iter().chain(&capture.finish) {
         if [s.memory_mb, s.data_receive_kbps, s.data_send_kbps]
             .iter()
@@ -151,6 +162,9 @@ fn summarize(path: &Path, budget: f64) -> Result<Summary, String> {
         frames,
         elapsed_ms: elapsed_us as f64 / 1000.0,
         heartbeat_hz: frames as f64 * 1e6 / elapsed_us as f64,
+        sampled_fps: capture
+            .render_sum_us
+            .map(|total| frames as f64 * 1e6 / total as f64),
         p50_ms: quantile(50),
         p95_ms: quantile(95),
         p99_ms: quantile(99),
@@ -172,6 +186,8 @@ struct Report {
     current: Summary,
     baseline: Option<Summary>,
     p95_delta_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sampled_fps_delta: Option<f64>,
     budget_exceeded: bool,
     increase_exceeded: bool,
     blocked: bool,
@@ -205,6 +221,12 @@ impl Report {
             s.worst_start_ms / 1000.0,
             s.worst_ms
         )?;
+        if let Some(fps) = s.sampled_fps {
+            writeln!(out, "Client render samples   {fps:.2} FPS")?;
+            if let Some(delta) = self.sampled_fps_delta {
+                writeln!(out, "Change from baseline   {delta:+.2} FPS")?;
+            }
+        }
         for (label, snapshot) in [("Start", &s.start), ("End", &s.finish)] {
             if let Some(m) = snapshot {
                 writeln!(out, "{label:5}   {:.2} MB · {} instances · DataReceiveKbps {:.2} · DataSendKbps {:.2}",
@@ -260,7 +282,12 @@ impl Profile {
             .zip(self.max_p95_increase_ms)
             .is_some_and(|(delta, limit)| delta > limit);
         let blocked = (self.fail_on_budget && budget_exceeded) || increase_exceeded;
+        let sampled_fps_delta = current
+            .sampled_fps
+            .zip(baseline.as_ref().and_then(|b| b.sampled_fps))
+            .map(|(after, before)| after - before);
         let report = Report {
+            sampled_fps_delta,
             budget_ms: self.budget_ms,
             fail_on_budget: self.fail_on_budget,
             max_p95_increase_ms: self.max_p95_increase_ms,

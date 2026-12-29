@@ -26,45 +26,51 @@ local scanBtn = toolbar:CreateButton(
 	"Arbiter"
 )
 
+local optimizationRule: any = nil -- BUNDLE_RULE
 local widgetInfo = DockWidgetPluginGuiInfo.new(
-	Enum.InitialDockState.Right, false, false, 384, 670, 320, 320
+	Enum.InitialDockState.Float, false, false, 780, 500, 320, 320
 )
-local widget = plugin:CreateDockWidgetPluginGuiAsync("ArbiterWorkbench", widgetInfo)
-widget.Title = "Arbiter • Playtest"
+local widget = plugin:CreateDockWidgetPluginGuiAsync("ArbiterPlaytestV2", widgetInfo)
+widget.Title = "Arbiter Playtest"
 scanBtn.ClickableWhenViewportHidden = true
 scanBtn:SetActive(widget.Enabled)
 
--- Keep all UI in the Studio dock. No ScreenGui or place objects.
+-- All graphics belong to the Studio dock. No game UI or per-frame graph updates.
 local rgb = Color3.fromRGB
-local bg, panelColor, ink = rgb(18, 22, 32), rgb(30, 36, 50), rgb(244, 247, 252)
-local dim, lineColor = rgb(182, 194, 215), rgb(52, 62, 83)
-local mint, violet, amber = rgb(101, 230, 193), rgb(184, 169, 255), rgb(255, 190, 122)
-local function rounded(control: GuiObject, radius: number)
+local bg, panelColor, lineColor = rgb(21, 23, 28), rgb(35, 39, 47), rgb(52, 58, 68)
+local ink, secondary, muted = rgb(244, 246, 250), rgb(196, 203, 216), rgb(159, 171, 190)
+local blue, warm, good = rgb(129, 181, 255), rgb(255, 183, 126), rgb(102, 219, 176)
+local regular, medium, bold, code = Enum.Font.BuilderSans, Enum.Font.BuilderSansMedium, Enum.Font.BuilderSansBold, Enum.Font.Code
+
+local function box(item: GuiObject, x: number, y: number, w: number, h: number, left: number?, width: number?)
+	item.Position = UDim2.new(left or 0, x, 0, y)
+	item.Size = UDim2.new(width or 0, w, 0, h)
+end
+
+local function round(item: GuiObject, radius: number)
 	local corner = Instance.new("UICorner")
 	corner.CornerRadius = UDim.new(0, radius)
-	corner.Parent = control
+	corner.Parent = item
 end
 
 local function block(parent: Instance, name: string, y: number, h: number, color: Color3)
-	local frame = Instance.new("Frame")
-	frame.Name = name
-	frame.Position = UDim2.new(0, 0, 0, y)
-	frame.Size = UDim2.new(1, 0, 0, h)
-	frame.BorderSizePixel = 0
-	frame.BackgroundColor3 = color
-	frame.Parent = parent
-	return frame
+	local item = Instance.new("Frame")
+	item.Name = name
+	box(item, 0, y, 0, h, 0, 1)
+	item.BorderSizePixel = 0
+	item.BackgroundColor3 = color
+	item.Parent = parent
+	return item
 end
 
-local function label(parent: Instance, name: string, y: number, h: number, text: string, size: number, color: Color3, bold: boolean?)
+local function label(parent: Instance, name: string, y: number, h: number, text: string, size: number, color: Color3, font: Enum.Font?)
 	local item = Instance.new("TextLabel")
 	item.Name = name
-	item.Position = UDim2.new(0, 0, 0, y)
-	item.Size = UDim2.new(1, 0, 0, h)
+	box(item, 0, y, 0, h, 0, 1)
 	item.BackgroundTransparency = 1
 	item.TextXAlignment = Enum.TextXAlignment.Left
 	item.TextYAlignment = Enum.TextYAlignment.Center
-	item.Font = if bold then Enum.Font.BuilderSansBold else Enum.Font.BuilderSans
+	item.Font = font or regular
 	item.TextSize = size
 	item.TextColor3 = color
 	item.TextWrapped = true
@@ -73,17 +79,16 @@ local function label(parent: Instance, name: string, y: number, h: number, text:
 	return item
 end
 
-local function button(parent: Instance, name: string, y: number, text: string, color: Color3)
+local function button(parent: Instance, name: string, y: number, title: string, color: Color3, text: Color3)
 	local item = Instance.new("TextButton")
 	item.Name = name
-	item.Position = UDim2.new(0, 0, 0, y)
-	item.Size = UDim2.new(1, 0, 0, 38)
+	box(item, 0, y, 0, 34, 0, 1)
 	item.BackgroundColor3 = color
-	item.TextColor3 = if color == mint then bg else ink
-	item.Font = Enum.Font.BuilderSansBold
-	item.TextSize = 15
-	item.Text = text
-	rounded(item, 8)
+	item.TextColor3 = text
+	item.Font = bold
+	item.TextSize = 14
+	item.Text = title
+	round(item, 6)
 	item.Parent = parent
 	return item
 end
@@ -91,18 +96,17 @@ end
 local function field(parent: Instance, name: string, y: number, empty: string)
 	local item = Instance.new("TextBox")
 	item.Name = name
-	item.Size = UDim2.new(1, 0, 0, 36)
-	item.Position = UDim2.new(0, 0, 0, y)
+	box(item, 0, y, 0, 34, 0, 1)
 	item.BackgroundColor3 = panelColor
 	item.TextColor3 = ink
-	item.PlaceholderColor3 = dim
+	item.PlaceholderColor3 = muted
 	item.PlaceholderText = empty
 	item.ClearTextOnFocus = false
 	item.TextXAlignment = Enum.TextXAlignment.Left
-	item.Font = Enum.Font.Code
-	item.TextSize = 13
+	item.Font = code
+	item.TextSize = 14
 	item.Text = ""
-	rounded(item, 6)
+	round(item, 5)
 	item.Parent = parent
 	return item
 end
@@ -112,136 +116,240 @@ scroll.Name = "Playtest"
 scroll.Size = UDim2.new(1, 0, 1, 0)
 scroll.BackgroundColor3 = bg
 scroll.BorderSizePixel = 0
-scroll.ScrollBarThickness = 5
-scroll.ScrollBarImageColor3 = lineColor
+scroll.ScrollBarThickness = 4
+scroll.ScrollBarImageColor3 = muted
 scroll.ScrollingDirection = Enum.ScrollingDirection.Y
 scroll.Parent = widget
-
 local body = block(scroll, "Content", 0, 0, bg)
-body.Position = UDim2.new(0, 16, 0, 0)
-body.Size = UDim2.new(1, -32, 0, 0)
-body.BackgroundTransparency = 1
-for i, h in ipairs({8, 17, 12, 22}) do
-	local bar = block(body, "Mark", 38 - h, h, mint)
-	bar.Position = UDim2.new(0, (i - 1) * 6, 0, 38 - h)
-	bar.Size = UDim2.new(0, 4, 0, h)
-	rounded(bar, 2)
+local header = block(body, "Header", 0, 49, bg)
+block(header, "Rule", 48, 1, lineColor)
+-- A simple folded chevron, drawn locally.
+for i, x in ipairs({4, 11, 18}) do
+	local mark = block(header, "Mark", 0, 0, if i == 3 then warm else blue)
+	box(mark, x, if i == 3 then 23 else 15, 5, if i == 3 then 11 else 19)
+	mark.Rotation = if i == 1 then 24 else -24
+	round(mark, 1)
 end
-local wordmark = label(body, "Title", 12, 28, "Arbiter", 20, ink, true)
-wordmark.Position = UDim2.new(0, 31, 0, 12)
-wordmark.Size = UDim2.new(0, 108, 0, 28)
-local localTag = label(body, "Mode", 13, 26, "LOCAL PLAYTEST", 11, mint, true)
+local wordmark = label(header, "Brand", 0, 48, "Arbiter", 18, ink, bold)
+box(wordmark, 33, 0, 90, 48)
+local localTag = label(header, "Mode", 0, 48, "Local session", 13, muted, medium)
+box(localTag, -155, 0, 155, 48, 1)
 localTag.TextXAlignment = Enum.TextXAlignment.Right
-localTag.Position = UDim2.new(1, -136, 0, 13)
-localTag.Size = UDim2.new(0, 136, 0, 26)
-local verdict = label(body, "Verdict", 54, 34, "", 23, ink, true)
-local hint = label(body, "Hint", 92, 60, "", 14, dim)
-local profileBtn = button(body, "Record", 162, "Record playtest", mint)
 
-local guide = block(body, "Guide", 218, 218, panelColor)
-rounded(guide, 12)
+local rail = block(body, "Session", 0, 0, bg)
+local dividingLine = block(body, "Rule", 0, 0, lineColor)
+local guide = block(rail, "Guide", 0, 130, bg)
+-- A stopwatch, never sample data. The hands stay still during recording.
+local dial = block(guide, "Stopwatch", 0, 0, lineColor)
+box(dial, -41, 40, 82, 82, 0.5)
+round(dial, 41)
+local face = block(dial, "Face", 0, 0, panelColor)
+box(face, 2, 2, 78, 78)
+round(face, 39)
+for i = 0, 23 do
+	local major = i % 6 == 0
+	local angle = i * 15
+	local tick = block(dial, "Tick", 0, 0, if major then secondary else rgb(92, 102, 119))
+	local h = if major then 7 else 3
+	local distance = 35 - h / 2
+	box(tick, 40 + math.sin(math.rad(angle)) * distance, 41 - math.cos(math.rad(angle)) * distance - h / 2, if major then 2 else 1, h)
+	tick.Rotation = angle
+end
+local crown = block(dial, "Crown", 0, 0, blue)
+box(crown, 34, -8, 14, 4)
+round(crown, 2)
+local stem = block(dial, "Stem", 0, 0, blue)
+box(stem, 39, -5, 4, 6)
+local lap = block(dial, "Lap", 0, 0, secondary)
+box(lap, 69, 7, 11, 4)
+lap.Rotation = 45
+round(lap, 2)
+local hand = block(dial, "Hand", 0, 0, blue)
+box(hand, 48, 17, 3, 29)
+hand.Rotation = 42
+round(hand, 2)
+local pivot = block(dial, "Pivot", 0, 0, blue)
+box(pivot, 37, 37, 8, 8)
+round(pivot, 4)
+
+local verdict = label(rail, "Result", 0, 32, "", 21, ink, bold)
+local hint = label(rail, "Explanation", 0, 46, "", 14, secondary)
+local delta = label(rail, "Difference", 0, 0, "", 31, ink, bold)
+delta.TextXAlignment = Enum.TextXAlignment.Left
+local controls = block(rail, "Actions", 0, 35, bg)
+local profileBtn = button(controls, "Record", 0, "Record playtest", blue, bg)
+local optimizeBtn = button(controls, "Optimize", 0, "Optimize", lineColor, ink)
+local pinBtn = button(controls, "Save", 0, "Save as Before", blue, bg)
+
+local steps = block(body, "Steps", 0, 196, bg)
 local function step(index: number, title: string, description: string)
-	local y = 12 + (index - 1) * 66
-	local badge = label(guide, "Step", y, 32, tostring(index), 16, mint, true)
-	badge.Size = UDim2.new(0, 46, 0, 32)
-	badge.TextXAlignment = Enum.TextXAlignment.Center
-	local heading = label(guide, "Action", y, 22, title, 15, ink, true)
-	heading.Position = UDim2.new(0, 46, 0, y)
-	heading.Size = UDim2.new(1, -56, 0, 22)
-	local desc = label(guide, "Description", y + 22, 38, description, 13, dim)
-	desc.Position = UDim2.new(0, 46, 0, y + 22)
-	desc.Size = UDim2.new(1, -56, 0, 38)
+	local y = (index - 1) * 62
+	local number = label(steps, "Index", y, 22, string.format("%02d", index), 14, blue, code)
+	box(number, 0, y, 27, 22)
+	local heading = label(steps, "Action", y, 22, title, 15, ink, medium)
+	box(heading, 32, y, -32, 22, 0, 1)
+	local detail = label(steps, "Description", y + 22, 33, description, 13, muted)
+	box(detail, 32, y + 22, -32, 33, 0, 1)
+	detail.TextYAlignment = Enum.TextYAlignment.Top
 end
-step(1, "Play a short scene", "Pick something repeatable, like opening your shop.")
-step(2, "Save your first result", "Stop recording, then choose Save as Before.")
-step(3, "Try it again", "Make one change. Repeat the same action on the same device.")
+step(1, "Click Play in Studio", "Then record a short walk or open a menu.")
+step(2, "Save as Before", "Keep this result on your device.")
+step(3, "Record after one change", "Repeat the same action with the same settings.")
 
-local results = block(body, "Comparison", 218, 592, bg)
+local results = block(body, "Measurements", 0, 0, bg)
 local function metric(side: number, name: string, color: Color3)
-	local card = block(results, name, 0, 104, panelColor)
-	card.Position = UDim2.new(side / 2, side * 4, 0, 0)
-	card.Size = UDim2.new(0.5, -4, 0, 104)
-	rounded(card, 10)
-	local function row(y: number, height: number, size: number, shade: Color3, bold: boolean)
-		local item = label(card, "Value", y, height, "", size, shade, bold)
-		item.Position = UDim2.new(0, 12, 0, y)
-		item.Size = UDim2.new(1, -24, 0, height)
-		return item
-	end
-	local title = row(8, 22, 12, color, true)
-	title.Text = name
-	return row(30, 38, 21, ink, true), row(69, 26, 12, dim, false)
+	local root = block(rail, name, 0, 65, bg)
+	box(root, side * 8, 130, -8, 76, side / 2, 0.5)
+	local dot = block(root, "Legend", 0, 0, color)
+	box(dot, 0, 7, 8, 8)
+	round(dot, 2)
+	local caption = label(root, "Legend", 0, 22, name, 14, color, medium)
+	box(caption, 14, 0, -14, 22, 0, 1)
+	local number = label(root, "Reading", 22, 35, "", 25, ink, bold)
+	local info = label(root, "Samples", 57, 17, "", 12, muted)
+	return number, info, caption, dot, root
 end
-local beforeNumber, beforeInfo = metric(0, "BEFORE", violet)
-local nowNumber, nowInfo = metric(1, "THIS RUN", mint)
-label(results, "Guide", 111, 46, "95 out of 100 updates took this long or less. Lower means less waiting.", 13, dim)
-local chartTitle = label(results, "ChartTitle", 165, 22, "Longest waits", 15, ink, true)
-local function timeline(name: string, y: number, color: Color3)
-	local key = label(results, name, y, 43, name, 12, color, true)
-	key.Size = UDim2.new(0, 62, 0, 43)
-	local plot = block(results, "Timeline", y, 43, panelColor)
-	plot.Position = UDim2.new(0, 66, 0, y)
-	plot.Size = UDim2.new(1, -66, 0, 43)
+local beforeNumber, beforeInfo, beforeLabel, beforeDot, beforeRoot = metric(0, "Before", warm)
+local nowNumber, nowInfo, nowLabel, nowDot, nowRoot = metric(1, "After", blue)
+local split = block(rail, "Rule", 0, 0, lineColor)
+box(split, 0, 134, 1, 67, 0.5)
+local chartTitle = label(results, "ChartTitle", 0, 26, "Time between updates", 18, ink, bold)
+local chartHelp = label(results, "How to read", 29, 34, "Bars show the longest waits. Aim below the dashed line.", 13, muted)
+local plot = block(results, "Chart", 0, 0, bg)
+local scaleText: {TextLabel} = {}
+local grid: {Frame} = {}
+for i = 1, 4 do
+	grid[i] = block(plot, "Grid", 0, 1, if i == 4 then muted else lineColor)
+	local axis = label(results, "Scale", 0, 0, "", 12, muted, code)
+	axis.TextXAlignment = Enum.TextXAlignment.Right
+	scaleText[i] = axis
+end
+local function timeline(name: string, color: Color3)
 	local bars: {Frame} = {}
 	for i = 1, 24 do
-		local bar = block(plot, "Gap", 0, 0, color)
+		local bar = block(plot, name, 0, 0, color)
 		bar.Visible = false
 		bars[i] = bar
 	end
 	return bars
 end
-local beforeBars = timeline("Before", 196, violet)
-local nowBars = timeline("This run", 245, mint)
-label(results, "ChartGuide", 292, 40, "Each bar shows the longest wait in part of the run. Taller bars mean bigger pauses.", 13, dim)
-local slowCount = label(results, "Waits", 336, 44, "", 14, ink, true)
-local goalBtn = button(results, "Goal", 387, "Goal • 30 updates per second", panelColor)
-local advice = label(results, "NextStep", 434, 62, "", 13, dim)
-local pinBtn = button(body, "Save", 162, "Save as Before", mint)
-pinBtn.Size = UDim2.new(0.54, -4, 0, 38)
-local clearBtn = button(results, "Clear", 506, "Clear Before", lineColor)
-local privacy = label(results, "Privacy", 551, 42, "", 12, dim)
-
+local beforeBars = timeline("Before", warm)
+local nowBars = timeline("After", blue)
+-- A guide line overlays the measured bars at the selected update interval.
+local goalLine = block(plot, "Goal line", 0, 2, bg)
+goalLine.BackgroundTransparency = 1
+for i = 0, 23 do
+	local dash = block(goalLine, "Dash", 0, 0, secondary)
+	box(dash, 1, 0, -4, 2, i / 24, 1 / 24)
+end
+local left = label(results, "Start", 0, 0, "Start", 12, muted)
+local right = label(results, "End", 0, 0, "End", 12, muted)
+right.TextXAlignment = Enum.TextXAlignment.Right
+local function stat(y: number)
+	local item = label(results, "Measure", y, 27, "", 13, secondary, medium)
+	local a = label(results, "Before", y, 27, "", 14, warm, code)
+	local b = label(results, "After", y, 27, "", 14, blue, code)
+	a.TextXAlignment, b.TextXAlignment = Enum.TextXAlignment.Right, Enum.TextXAlignment.Right
+	return {item, a, b}
+end
+local legend, timing, longest, missed = stat(0), stat(0), stat(0), stat(0)
+local slowCount = missed[1]
+block(results, "Rule", 257, 1, lineColor)
+local goalLabel = label(results, "Guide", 0, 0, "", 13, secondary, medium)
+local goalBtn = button(results, "Goal", 0, "", panelColor, ink)
+local advice = label(rail, "NextStep", 0, 0, "", 14, secondary)
+local privacy = label(rail, "Privacy", 0, 0, "", 12, muted)
+local clearBtn = button(rail, "Clear", 0, "Clear Before", bg, secondary)
 local footer = block(body, "Options", 0, 0, bg)
-local exportBtn = button(footer, "Export", 0, "Show recording data", panelColor)
-local exportPanel = block(footer, "Data", 44, 94, bg)
+block(footer, "Rule", 0, 1, lineColor)
+local exportBtn = button(footer, "Export", 7, "Show JSON", bg, blue)
+local exportPanel = block(footer, "Data", 46, 94, bg)
 exportPanel.Visible = false
-local profileBox = field(exportPanel, "Recording", 3, "No recording yet")
-label(exportPanel, "CopyHelp", 41, 48, "Select all and copy the JSON to a local file before leaving Play. Only needed for the CLI.", 13, dim)
-local bridgeBtn = button(footer, "Bridge", 0, "Advanced • Studio bridge", panelColor)
+local profileBox = field(exportPanel, "Recording", 2, "No recording yet")
+label(exportPanel, "CopyHelp", 41, 48, "Copy the selected JSON before leaving Play. You only need this for the CLI.", 13, muted)
+local bridgeBtn = button(footer, "Bridge", 0, "Studio bridge", bg, muted)
 local bridgePanel = block(footer, "BridgeSettings", 0, 210, bg)
 bridgePanel.Visible = false
-local statusLabel = label(bridgePanel, "Status", 0, 58, "Pairing allows a separate app to edit scripts. Leave this off to measure playtests.", 13, dim)
+local statusLabel = label(bridgePanel, "Status", 0, 56, "Pairing allows a separate app to edit scripts. Leave this off during playtests.", 13, secondary)
 local tokenBox = field(bridgePanel, "Token", 64, "Session token")
 local function settingString(key: string): string
 	local ok, value = pcall(function() return plugin:GetSetting(key) end)
 	return if ok and type(value) == "string" then value else ""
 end
 tokenBox.Text = settingString("ArbiterSessionToken")
-tokenBox.Size = UDim2.new(1, -88, 0, 36)
-local saveBtn = button(bridgePanel, "Pair", 64, "Pair", lineColor)
-saveBtn.Position = UDim2.new(1, -80, 0, 64)
-saveBtn.Size = UDim2.new(0, 80, 0, 36)
-local traceBtn = button(bridgePanel, "Trace", 110, "Record Phase-1 Playtest Trace", lineColor)
-local disclaimer = label(footer, "Scope", 0, 48, "Measures time between game updates. Screen frames and graphics need separate checks.", 12, dim)
+tokenBox.Size = UDim2.new(1, -88, 0, 34)
+local saveBtn = button(bridgePanel, "Pair", 64, "Pair", panelColor, ink)
+box(saveBtn, -80, 64, 80, 34, 1)
+local traceBtn = button(bridgePanel, "Trace", 110, "Record Phase-1 Playtest Trace", panelColor, ink)
+local disclaimer = label(footer, "Scope", 0, 39, "Recording stays on this device and leaves your game unchanged.", 13, muted)
 
 local function layout()
-	local bottom = if results.Visible then (if clearBtn.Visible then 826 else 776) else 456
+	local wide = scroll.AbsoluteSize ~= nil and scroll.AbsoluteSize.X >= 675
+	local empty = guide.Visible
+	local rowY = if empty then 60 else 67
+	local rowH = if empty then (if wide then 398 else 342) else 391
+	local railW = if wide then 0.415 else 1
+	local chartX = if wide then 0.415 else 0
+	local inset = if wide then 22 else 0
+	box(rail, 0, rowY, -inset, rowH, 0, railW)
+	dividingLine.Visible = wide
+	box(dividingLine, 0, rowY + 9, 1, rowH - 28, railW)
+	local lowerY = if empty then 0 else rowY + rowH
+	box(steps, inset + 8, if wide then 155 else rowY + rowH - 42, -inset - 16, 191, chartX, 1 - chartX)
+	box(results, inset, if wide then rowY else lowerY, -inset, rowH, chartX, 1 - chartX)
+	if empty then
+		box(dial, -41, if wide then 69 else 40, 82, 82, 0.5)
+		box(verdict, 0, if wide then 165 else 136, 0, 32, 0, 1)
+		box(hint, 0, if wide then 202 else 173, 0, 56, 0, 1)
+		box(controls, 0, if wide then 274 else 245, 0, 34, 0, 1)
+	else
+		box(verdict, 0, 0, 0, 30, 0, 1)
+		box(delta, 0, 36, 0, 38, 0, 1)
+		box(hint, 0, if delta.Visible then 78 else 37, 0, if delta.Visible then 46 else 76, 0, 1)
+		box(controls, 0, 225, 0, if pinBtn.Visible then 74 else 34, 0, 1)
+		box(advice, 0, if pinBtn.Visible then 310 else 270, 0, 48, 0, 1)
+		box(privacy, 0, 317, 0, 35, 0, 1)
+		box(clearBtn, 0, 352, 0, 29, 0, 1)
+	end
+	local plotH = 119
+	box(plot, 67, 78, -67, plotH + 1, 0, 1)
+	for i = 1, 4 do
+		local top = math.round(plotH * (i - 1) / 3)
+		box(grid[i], 0, top, 0, 1, 0, 1)
+		box(scaleText[i], 0, 69 + top, 63, 18)
+	end
+	box(left, 67, 201, 45, 19)
+	box(right, -45, 201, 45, 19, 1)
+	for i, row in ipairs({legend, timing, longest, missed}) do
+		local line = 230 + (i - 1) * 27
+		box(row[1], 0, line, -154, 27, 0, 1)
+		box(row[2], -151, line, 73, 27, 1)
+		box(row[3], -73, line, 73, 27, 1)
+	end
+	box(goalLabel, 0, 347, -106, 32, 0, 1)
+	box(goalBtn, -103, 347, 103, 32, 1)
+	local bottom = if wide then rowY + rowH else (if empty then rowY + rowH + 155 else lowerY + rowH + 8)
 	footer.Position = UDim2.new(0, 0, 0, bottom)
 	exportBtn.Visible = profileBox.Text ~= ""
-	local y = if exportBtn.Visible then 46 else 0
+	local y = 41
+	box(exportBtn, 0, 4, 142, 34)
+	box(bridgeBtn, -142, 4, 142, 34, 1)
 	if exportPanel.Visible then y += 98 end
-	bridgeBtn.Position = UDim2.new(0, 0, 0, y)
-	bridgePanel.Position = UDim2.new(0, 0, 0, y + 44)
-	y += if bridgePanel.Visible then 204 else 44
-	disclaimer.Position = UDim2.new(0, 0, 0, y)
-	footer.Size = UDim2.new(1, 0, 0, y + 60)
-	body.Size = UDim2.new(1, -32, 0, bottom + y + 60)
-	scroll.CanvasSize = UDim2.new(0, 0, 0, bottom + y + 60)
+	bridgePanel.Position = UDim2.new(0, 0, 0, y)
+	if bridgePanel.Visible then y += 157 end
+	disclaimer.Visible = wide and not exportBtn.Visible
+	box(disclaimer, 0, 0, -146, 41, 0, 1)
+	footer.Size = UDim2.new(1, 0, 0, y)
+	box(body, 16, 0, -32, bottom + y, 0, 1)
+	scroll.CanvasSize = UDim2.new(0, 0, 0, bottom + y)
+end
+if scroll.AbsoluteSize then
+	scroll:GetPropertyChangedSignal("AbsoluteSize"):Connect(layout)
 end
 exportBtn.MouseButton1Click:Connect(function()
 	if profileBox.Text == "" then return end
 	exportPanel.Visible = not exportPanel.Visible
-	exportBtn.Text = if exportPanel.Visible then "Hide recording data" else "Show recording data"
+	exportBtn.Text = if exportPanel.Visible then "Hide JSON" else "Show JSON"
 	layout()
 	if exportPanel.Visible then
 		profileBox:CaptureFocus()
@@ -350,7 +458,7 @@ local function playContext(): string?
 	return if RunService:IsRunMode() then "run" elseif RunService:IsClient() then "client" else "server"
 end
 
-type Sample = Summary & {context: string}
+type Sample = Summary & {context: string, fps: number?}
 local BASELINE_SETTING = "ArbiterBeforeV1"
 
 local function numberIn(n: any, low: number, high: number): boolean
@@ -361,6 +469,7 @@ local function readSaved(): Sample?
 	local ok, sample = pcall(function() return plugin:GetSetting(BASELINE_SETTING) end)
 	if not ok or type(sample) ~= "table" then return nil end
 	if sample.context ~= "client" and sample.context ~= "server" and sample.context ~= "run" then return nil end
+	if sample.fps ~= nil and (sample.context ~= "client" or not numberIn(sample.fps, 1 / 600, 1000000)) then return nil end
 	if not numberIn(sample.n, 100, MAX_FRAMES) or sample.n % 1 ~= 0 then return nil end
 	if not numberIn(sample.worstIndex, 1, sample.n) or sample.worstIndex % 1 ~= 0 then return nil end
 	if not numberIn(sample.over, 0, sample.n) or sample.over % 1 ~= 0 then return nil end
@@ -394,15 +503,41 @@ local function duration(ms: number): string
 	return string.format("%.2f ms", ms)
 end
 
-local function displayRun(sample: Sample?, value: TextLabel, info: TextLabel, bars: {Frame}, ceiling: number)
-	value.Text = if sample then duration(sample.p95) else "—"
-	info.Text = if sample then string.format("%d updates", sample.n) else "No sample"
+local function measuredFps(item: Sample?): number?
+	if not item or item.context ~= "client" then return nil end
+	local value = (item :: any).fps
+	if type(value) == "number" and value > 0 and value < math.huge then return math.round(value * 10) / 10 end
+	return nil
+end
+
+-- Match the values shown by duration(), including when the units change.
+local function displayHundredths(ms: number): number
+	if ms < 0.01 then return 0 end
+	local unit = if ms >= 1000 then 1000 else 1
+	local shown = assert(tonumber(string.format("%.2f", ms / unit)))
+	return math.round(shown * unit * 100)
+end
+
+-- Compare proportions using the original sample counts. Even when the 95th
+-- percentiles match, a single longer wait may undermine a frame rate gain.
+local function morePauses(a: Summary, b: Summary): boolean
+	return a.worst > b.worst
+		or a.over * b.n > b.over * a.n
+		or a.severe * b.n > b.severe * a.n
+end
+
+local function displayRun(sample: Sample?, value: TextLabel, info: TextLabel, bars: {Frame}, ceiling: number, paired: boolean, index: number, fps: boolean)
+	local speed = measuredFps(sample)
+	value.Text = if sample then (if fps and speed then string.format("%.1f FPS", speed) else duration(sample.p95)) else "—"
+	value.TextSize = if #value.Text > 10 then 15 elseif #value.Text > 8 then 20 elseif #value.Text == 8 then 23 else 24
+	info.Text = if sample then string.format("%d updates", sample.n) else "No recording"
 	for i, bar in ipairs(bars) do
 		bar.Visible = sample ~= nil
 		if sample then
-			local h = math.max(1, math.round(43 * sample.bins[i] / ceiling))
-			bar.Size = UDim2.new(1 / 24, -2, 0, h)
-			bar.Position = UDim2.new((i - 1) / 24, 1, 1, -h)
+			local height = math.max(1, math.round(119 * sample.bins[i] / ceiling))
+			local pieces = if paired then 2 else 1
+			local start = (i - 1 + (if paired then index * 0.5 else 0)) / 24
+			box(bar, 1, 119 - height, -2, height, start, 1 / (24 * pieces))
 		end
 	end
 end
@@ -410,60 +545,112 @@ end
 local function refresh(message: string?)
 	local before, after = savedSample, currentSample
 	local sample = after or before
-	-- Immediately after pinning, display that run once under Before.
 	if before == after then after = nil end
+	local both = before ~= nil and after ~= nil
 	guide.Visible = sample == nil
+	steps.Visible = sample == nil
 	results.Visible = sample ~= nil
 	pinBtn.Visible = after ~= nil and before == nil and not stopProfile
 	clearBtn.Visible = before ~= nil and not stopProfile
+	privacy.Visible = sample ~= nil and not pinBtn.Visible
+	advice.Visible = sample ~= nil
+	beforeRoot.Visible, nowRoot.Visible, split.Visible = sample ~= nil, sample ~= nil, sample ~= nil
 	verdict.TextColor3 = ink
-	localTag.Text = if sample then string.upper(sample.context) .. " • LOCAL" else "LOCAL PLAYTEST"
-	profileBtn.Text = if before then "Record another run" elseif after then "Record again" else "Record playtest"
-	profileBtn.BackgroundColor3 = if pinBtn.Visible then lineColor else mint
+	verdict.TextXAlignment = if sample then Enum.TextXAlignment.Left else Enum.TextXAlignment.Center
+	hint.TextXAlignment = verdict.TextXAlignment
+	hint.TextColor3 = secondary
+	nowLabel.Text = if both then "After" else "This run"
+	beforeLabel.Text = "Before"
+	beforeDot.BackgroundColor3 = if before then warm else lineColor
+	nowDot.BackgroundColor3 = if after then blue else lineColor
+	beforeLabel.TextColor3 = if before then warm else muted
+	nowLabel.TextColor3 = if after then blue else muted
+	localTag.Text = if sample then "Local   /   " .. sample.context else "Local playtest"
+	profileBtn.Text = if sample then "Record again" else "Record playtest"
+	profileBtn.BackgroundColor3 = if pinBtn.Visible then panelColor else blue
 	profileBtn.TextColor3 = if pinBtn.Visible then ink else bg
-	profileBtn.Position = if pinBtn.Visible then UDim2.new(0.54, 4, 0, 162) else UDim2.new(0, 0, 0, 162)
-	profileBtn.Size = if pinBtn.Visible then UDim2.new(0.46, -4, 0, 38) else UDim2.new(1, 0, 0, 38)
+	optimizeBtn.Visible = optimizationRule ~= nil and not stopProfile
+	local row = if pinBtn.Visible then 42 else 0
+	box(profileBtn, 0, row, if optimizeBtn.Visible then -4 else 0, 34, 0, if optimizeBtn.Visible then 0.56 else 1)
+	box(optimizeBtn, 4, row, -4, 34, 0.56, 0.44)
+	delta.Visible = false
 	if sample then
-		local maximum = math.max(33.34, if before then before.worst else 0, if after then after.worst else 0)
-		displayRun(before, beforeNumber, beforeInfo, beforeBars, maximum)
-		displayRun(after, nowNumber, nowInfo, nowBars, maximum)
-		chartTitle.Text = "Longest waits • " .. duration(maximum) .. " scale"
-		goalBtn.Text = if target60 then "Goal 60/s • Compare at 30/s" else "Goal 30/s • Compare at 60/s"
-		local budget = if target60 then "Over 16.67 ms   " else "Over 33.34 ms   "
-		local function rate(item: Sample)
-			return string.format("%.1f%%", (if target60 then item.over else item.severe) * 100 / item.n)
+		local baselineFps, currentFps = measuredFps(before), measuredFps(after)
+		local showFps = if both then (baselineFps ~= nil and currentFps ~= nil) else measuredFps(sample) ~= nil
+		local goal = if target60 then 16.67 else 33.34
+		local peak = math.max(goal, if before then before.worst else 0, if after then after.worst else 0)
+		-- Three even divisions. Keep the selected goal and both runs on one scale.
+		local interval = 10 ^ math.floor(math.log10(peak / 3))
+		local ceiling = 3 * interval * math.ceil(peak / (3 * interval))
+		box(goalLine, 0, 118 - math.round(119 * goal / ceiling), 0, 2, 0, 1)
+		for i = 1, 4 do
+			scaleText[i].Text = if i == 4 then "0" else duration(ceiling * (4 - i) / 3)
 		end
+		displayRun(before, beforeNumber, beforeInfo, beforeBars, ceiling, both, 0, showFps)
+		displayRun(after, nowNumber, nowInfo, nowBars, ceiling, both, 1, showFps)
+		goalLabel.Text = if target60 then "Goal   60 updates a second" else "Goal   30 updates a second"
+		goalBtn.Text = if target60 then "Set goal to 30" else "Set goal to 60"
+		legend[1].Text, legend[2].Text, legend[3].Text = "Game updates", "Before", if both then "After" else "This run"
+		timing[1].Text = "95% took at most"
+		longest[1].Text = "Longest wait"
+		slowCount.Text = if target60 then "Over 16.67 ms" else "Over 33.34 ms"
+		local function stats(which: number, item: Sample?)
+			timing[which].Text = if item then duration(item.p95) else "—"
+			longest[which].Text = if item then duration(item.worst) else "—"
+			missed[which].Text = if item then string.format("%.1f%%", (if target60 then item.over else item.severe) * 100 / item.n) else "—"
+		end
+		stats(2, before)
+		stats(3, after)
 		if before and after then
-			local change = compareCaptures(before, after)
-			verdict.Text, hint.Text = change.title, change.detail
-			verdict.TextColor3 = if change.tone == "good" then mint elseif change.tone == "bad" then amber else ink
-			slowCount.Text = "Longest wait   " .. duration(before.worst) .. " → " .. duration(after.worst)
-				.. "\n" .. budget .. rate(before) .. " → " .. rate(after)
-			advice.Text = if change.tone == "good" then "Check the same scene again. Make sure motion, controls and effects still feel right."
-				elseif change.tone == "bad" then "Undo the edit in a copy. Repeat the action and check if the longer waits disappear."
-				else "Repeat with the same scene, device and settings. Use MicroProfiler to investigate any spikes."
+			local result = compareCaptures(before, after)
+			verdict.Text = if result.title == "Same 95% mark" then "Similar timing" else result.title
+			hint.Text = if result.title == "Mixed results" then result.detail
+				else "95% of updates arrived within " .. duration(after.p95) .. ". Shorter waits can feel smoother."
+			delta.Visible = true
+			local gap = displayHundredths(after.p95) - displayHundredths(before.p95)
+			delta.Text = if gap == 0 then "0.00 ms" else string.format("%+.2f ms", gap / 100)
+			delta.TextColor3 = if result.tone == "good" then good elseif result.tone == "bad" then warm else ink
+			if gap == 0 and result.tone ~= "neutral" then
+				verdict.Text, delta.TextColor3 = "Similar timing", ink
+			end
+			if baselineFps and currentFps then
+				local gain = currentFps - baselineFps
+				delta.Text = if gain == 0 then "0.0 FPS" else string.format("%+.1f FPS", gain)
+				local mixed = result.title == "Mixed results"
+					or (gain > 0 and (gap > 0 or morePauses(after, before)))
+					or (gain < 0 and (gap < 0 or morePauses(before, after)))
+				verdict.Text = if mixed then "Mixed results" elseif gain > 0 then "Higher frame rate" elseif gain < 0 then "Lower frame rate" else "Similar frame rate"
+				delta.TextColor3 = if mixed or gain == 0 then ink elseif gain > 0 then good else warm
+				hint.Text = if mixed and gain > 0 then "More frames per second, but some updates took longer."
+					elseif mixed and gain < 0 then "Fewer frames per second, but some waits improved."
+					elseif mixed then "Some waits improved and others got worse. Check the tallest bars."
+					elseif gain > 0 then "More frames per second can make movement look smoother."
+					elseif gain < 0 then "Fewer frames per second can make movement look less smooth."
+					else "Look at the longest waits to check for occasional stutters."
+			end
+			delta.TextSize = if #delta.Text > 11 then 23 else 31
+			advice.Text = "Try the same action again. Check motion, controls and effects."
 		else
 			verdict.Text = if before then "Before saved" else "Playtest recorded"
-			hint.Text = if before then "Repeat the same action in this place after the edit. Keep the device, graphics and test length the same."
-				else "Save this result as Before, then change one thing and repeat the same action."
-			slowCount.Text = "Longest wait   " .. duration(sample.worst) .. "\n" .. budget .. rate(sample) .. " of updates"
-			advice.Text = "A long gap can feel like a stutter. Check the same moment in Studio’s MicroProfiler to see what was busy."
+			hint.Text = if before then "Make one change, then repeat the same action on this device."
+				else "Save this run to see what changes after your next edit."
+			advice.Text = if showFps then "FPS means frames per second. Higher values can make motion look smoother."
+				else "95 out of 100 updates arrived in this time or less. Lower is better."
 		end
-		privacy.Position = UDim2.new(0, 0, 0, if clearBtn.Visible then 551 else 498)
-		privacy.Text = if before then "One local summary shared across places. Clear it before testing a different game."
-			else "Saves one timing summary in your Studio settings. No game data or scripts."
+		privacy.Text = if before then "Clear this local result before switching games."
+			else "Only timing data is saved on this device."
 	else
-		verdict.Text = "How smooth is play?"
-		hint.Text = "Press Play in Studio, then record a short action. See how long your game waits between updates."
+		verdict.Text = "Compare playtests"
+		hint.Text = "Click Play in Studio, then record a short action to see if your game runs more smoothly."
 	end
 	if stopProfile then
 		verdict.Text = "Recording…"
 		profileBtn.Text = "Stop and review"
-		profileBtn.BackgroundColor3 = amber
-		hint.Text = "Repeat your action. Stop after at least 100 updates. Recording ends automatically at 1,200."
+		profileBtn.BackgroundColor3 = warm
+		hint.Text = "Repeat your action for at least 100 updates. Recording stops automatically at 1,200."
 	elseif message then
 		hint.Text = message
-		verdict.TextColor3 = amber
+		hint.TextColor3 = warm
 	end
 	layout()
 end
@@ -483,9 +670,11 @@ local function saveBefore(value: Sample?)
 	local ok = pcall(function() plugin:SetSetting(BASELINE_SETTING, stored) end)
 	if ok and value then
 		local readBack = readSaved()
-		if readBack then
+		if readBack and (value.fps == nil) == (readBack.fps == nil) then
 			for key, expected in pairs(value :: any) do
-				if key == "mean" then
+				if key == "fps" then
+					if not readBack.fps or math.abs(readBack.fps - expected) > 1e-6 then ok = false end
+				elseif key == "mean" then
 					if math.abs(readBack.mean - value.mean) > 1e-6 then ok = false end
 				elseif key ~= "bins" and (readBack :: any)[key] ~= expected then
 					ok = false
@@ -546,6 +735,17 @@ profileBtn.MouseButton1Click:Connect(function()
 
 	local frames: {number} = table.create(MAX_FRAMES)
 	local start = snapshotStats()
+	-- Use the engine's most recent client render duration. Heartbeat is
+	-- only the sampler. Never convert the simulation interval into FPS.
+	local stats: Stats? = nil
+	if context == "client" then
+		local available, service = pcall(function() return game:GetService("Stats") end)
+		if available then stats = service end
+	end
+	local function lastFrame()
+		return if stats then stats.FrameTime else nil
+	end
+	local renderSum: number? = if stats then 0 else nil
 	local heartbeat: RBXScriptConnection
 	local runState: RBXScriptConnection
 	local count = -1
@@ -565,12 +765,16 @@ profileBtn.MouseButton1Click:Connect(function()
 		local sample = summarizeCapture(frames)
 		local completeSample = sample :: Sample
 		completeSample.context = context
+		if renderSum and renderSum > 0 then
+			completeSample.fps = count * 1000000 / renderSum
+		end
 		currentSample = completeSample
 		local ok, complete = pcall(function()
 			local json = HttpService:JSONEncode({
 				schema = "arbiter.heartbeat.v1",
 				context = context,
 				frames_us = frames,
+				render_sum_us = renderSum,
 				start = start,
 				finish = last,
 			})
@@ -587,7 +791,7 @@ profileBtn.MouseButton1Click:Connect(function()
 
 	profileBox.Text = ""
 	exportPanel.Visible = false
-	exportBtn.Text = "Show recording data"
+	exportBtn.Text = "Show JSON"
 	currentSample = nil
 	stopProfile = finish
 	runState = state:Connect(function()
@@ -603,6 +807,15 @@ profileBtn.MouseButton1Click:Connect(function()
 			return
 		end
 		frames[count] = us
+		if renderSum then
+			local ok, dtRender = pcall(lastFrame)
+			if ok and type(dtRender) == "number" and dtRender >= 0.000001 and dtRender <= 600 then
+				renderSum += math.round(dtRender * 1000000)
+			else
+				-- One unavailable sample invalidates the rate for this run.
+				renderSum = nil
+			end
+		end
 		if count == MAX_FRAMES then finish(nil) end
 	end)
 	refresh(nil)
@@ -995,7 +1208,7 @@ end)
 
 bridgeBtn.MouseButton1Click:Connect(function()
 	bridgePanel.Visible = not bridgePanel.Visible
-	bridgeBtn.Text = if bridgePanel.Visible then "Hide Studio bridge" else "Advanced • Studio bridge"
+	bridgeBtn.Text = if bridgePanel.Visible then "Hide Studio bridge" else "Studio bridge"
 	layout()
 end)
 

@@ -92,15 +92,20 @@ local plugin = {
 		setting = copy(value)
 	end,
 }
+local created = {}
 local Instance = {new = function(class, parent)
-	return {
+	local obj = {
+		AbsoluteSize = {X=780,Y=500}, GetPropertyChangedSignal = function() return signal() end,
 		ClassName = class, Parent = parent, Visible = true,
 		MouseButton1Click = signal(),
 		CaptureFocus = function(self) self.focused = true end,
 	}
+	table.insert(created, obj)
+	return obj
 end}
 local Enum = {
-	InitialDockState = {Right = "Right"},
+	RunContext = {Client="Client"}, FinishRecordingOperation = {Commit="Commit", Cancel="Cancel"},
+	InitialDockState = {Float = "Float", Right = "Right"},
 	TextXAlignment = {Left = "Left", Center = "Center", Right = "Right"},
 	TextYAlignment = {Top = "Top", Center = "Center", Bottom = "Bottom"},
 	Font = {BuilderSans = "BuilderSans", BuilderSansBold = "BuilderSansBold",
@@ -140,6 +145,41 @@ do
 	assert(mixed.bins[24] == 600000 and mixed.worstIndex == 1200)
 	assert(compareCaptures(before, mixed).tone == "neutral")
 	assert(compareCaptures(mixed, before).tone == "neutral")
+end
+
+do
+	-- Intentional test-only inputs to verify the presentation logic.
+	local priorBefore, priorAfter = savedSample, currentSample
+	local function sampleForUI(interval: number, fps: number?, outlier: number?, n: number?)
+		local waits = table.create(n or 100, interval)
+		if outlier then waits[1] = outlier end
+		local sample = summarizeCapture(waits) :: Sample
+		sample.context, sample.fps = "client", fps
+		return sample
+	end
+	local function checkUI(a: Sample, b: Sample, heading: string, diff: string)
+		savedSample, currentSample = a, b
+		refresh(nil)
+		assert(verdict.Text == heading, "Expected "..heading.." got "..verdict.Text)
+		assert(delta.Text == diff, "Expected "..diff.." got "..delta.Text)
+	end
+	local even = sampleForUI(16000, 55.04)
+	local hitch = sampleForUI(16000, 56.16, 50000)
+	checkUI(even, hitch, "Mixed results", "+1.2 FPS")
+	assert(beforeNumber.Text == "55.0 FPS" and nowNumber.Text == "56.2 FPS")
+	checkUI(hitch, even, "Mixed results", "-1.2 FPS")
+	-- Same worst gap, different fraction crossing the threshold.
+	checkUI(sampleForUI(16000, 53, 50000, 200), hitch, "Mixed results", "+3.2 FPS")
+	checkUI(hitch, sampleForUI(16000, 53, 50000, 200), "Mixed results", "-3.2 FPS")
+	checkUI(sampleForUI(16000, 53, 23000, 200), sampleForUI(16000, 58, 23000, 100), "Mixed results", "+5.0 FPS")
+	checkUI(even, sampleForUI(16000, 60), "Higher frame rate", "+5.0 FPS")
+	checkUI(even, sampleForUI(16000, 55.01), "Similar frame rate", "0.0 FPS")
+	checkUI(sampleForUI(16001, nil), sampleForUI(16000, nil), "Similar timing", "0.00 ms")
+	checkUI(sampleForUI(16000, nil), sampleForUI(16000, nil), "Similar timing", "0.00 ms")
+	checkUI(sampleForUI(16123, nil), sampleForUI(16000, 55), "Shorter waits", "-0.12 ms")
+	checkUI(sampleForUI(1000000, nil), sampleForUI(1036000, nil), "Longer waits", "+40.00 ms")
+	savedSample, currentSample = priorBefore, priorAfter
+	refresh(nil)
 end
 
 local function toggle() profileBtn.MouseButton1Click:fire() end
@@ -239,6 +279,16 @@ toggle()
 idle()
 assert(profileBox.Text == "" and currentSample.n == 100 and currentSample.over == 100)
 json.JSONEncode = savedEncode
+assert(not currentSample.fps)
+metrics.FrameTime = 0.020
+start()
+for _=1,99 do run.Heartbeat:fire(0.016) end
+metrics.FrameTime = 0/0
+run.Heartbeat:fire(0.016)
+toggle()
+idle()
+assert(not currentSample.fps and not string.find(profileBox.Text, "render_sum_us", 1, true))
+metrics.FrameTime = 0.020
 start()
 metrics.InstanceCount = 113
 for i = 1,1200 do
@@ -251,6 +301,7 @@ assert(results.Visible and not guide.Visible and pinBtn.Visible and not clearBtn
 assert(nowBars[6].Size.Y.Offset > nowBars[5].Size.Y.Offset and not beforeBars[6].Visible)
 assert(writeCount == 0 and not savedSample and not setting)
 assert(not string.find(profileBox.Text, "mock-", 1, true))
+assert(currentSample.fps == 50 and nowNumber.Text == "50.0 FPS")
 print(profileBox.Text)
 
 -- Measure mock signal dispatch with and without a subscriber. Exclude
@@ -292,7 +343,8 @@ assert(writeCount == 2 and setting and savedSample)
 assert(not pinBtn.Visible and clearBtn.Visible and beforeBars[1].Visible and not nowBars[1].Visible)
 local before = readSaved()
 assert(before and before.n == 100 and before.context == "client" and before.p95 == currentSample.p95)
-local allowed = {context=true, n=true, p50=true, p95=true, p99=true, worst=true,
+assert(before.fps == 50 and setting.fps == 50)
+local allowed = {fps=true, context=true, n=true, p50=true, p95=true, p99=true, worst=true,
 	worstIndex=true, over=true, severe=true, mean=true, bins=true}
 for key in pairs(setting) do assert(allowed[key], "unexpected persisted data") end
 assert(#before.bins == 24)
@@ -309,15 +361,25 @@ start()
 state:fire()
 idle()
 assert(writeCount == 2 and setting.p95 == before.p95)
+metrics.FrameTime = 0.016
+record(0.016)
+assert(delta.Text == "+12.5 FPS" and beforeNumber.Text == "50.0 FPS" and nowNumber.Text == "62.5 FPS")
+metrics.FrameTime = 0.025
+record(0.016)
+assert(delta.Text == "-10.0 FPS")
+metrics.FrameTime = 0
+record(0.016)
+assert(not currentSample.fps and not delta.Text:find("FPS", 1, true))
+metrics.FrameTime = 0.025
 record(0.023)
 assert(verdict.Text ~= pinnedVerdict and currentSample.p95 > before.p95)
 assert(nowBars[1].Visible and beforeBars[1].Visible and nowBars[1].Size.Y.Offset > beforeBars[1].Size.Y.Offset)
 assert(writeCount == 2 and savedSample.p95 == before.p95)
 assert(string.find(slowCount.Text, "Over 33.34 ms", 1, true))
-assert(not string.find(slowCount.Text, "100.0%", 1, true))
+assert(not string.find(missed[3].Text, "100.0%", 1, true))
 goalBtn.MouseButton1Click:fire()
 assert(string.find(slowCount.Text, "Over 16.67 ms", 1, true))
-assert(string.find(slowCount.Text, "100.0%", 1, true))
+assert(string.find(missed[3].Text, "100.0%", 1, true))
 goalBtn.MouseButton1Click:fire()
 assert(string.find(slowCount.Text, "Over 33.34 ms", 1, true))
 run.context = "server"
@@ -341,12 +403,12 @@ missingRead, ignoreWrite = false, false
 clearBtn.MouseButton1Click:fire()
 assert(writeCount == 7 and not savedSample and not readSaved() and setting == false)
 record(0.016)
-assert(currentSample.context == "server" and writeCount == 7)
+assert(currentSample.context == "server" and not currentSample.fps and writeCount == 7)
 for _, invalid in ipairs({"old", {}, {context = "client", n = 1200}}) do
 	setting = invalid
 	assert(not readSaved())
 end
-for key, value in pairs({context = "invalid", n = 0, p95 = 0/0, bins = {}}) do
+for key, value in pairs({context = "invalid", fps = -12, n = 0, p95 = 0/0, bins = {}}) do
 	setting = copy(validSetting)
 	setting[key] = value
 	assert(not readSaved(), "invalid saved " .. key)
@@ -387,3 +449,15 @@ do
 		stopPolling()
 	end
 end
+
+-- A silent settings write failure must not confirm a stale optional FPS.
+local withFps = summarizeCapture(table.create(100, 16667)) :: Sample
+withFps.context, withFps.fps = "client", 60
+saveBefore(withFps)
+assert(savedSample and setting.fps == 60)
+savedSample = nil
+local withoutFps = table.clone(withFps)
+withoutFps.fps = nil
+ignoreWrite = true
+saveBefore(withoutFps)
+assert(not savedSample and readSaved().fps == 60)

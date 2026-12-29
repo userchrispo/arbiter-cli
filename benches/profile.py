@@ -18,7 +18,8 @@ def capture(directory, luau):
     program.write_text(mock.replace("-- INSERT ACTUAL PLUGIN HERE", plugin))
     output = subprocess.check_output([luau, program], text=True).splitlines()
     payload = json.loads(output[0])
-    assert set(payload) == {"schema", "context", "start", "finish", "frames_us"}
+    assert set(payload) == {"schema", "context", "start", "finish", "frames_us", "render_sum_us"}
+    assert payload["render_sum_us"] == 1200 * 20000
     assert payload["frames_us"] == [16667]*299 + [40000] + [16667]*900
     path = directory / "capture.json"
     path.write_text(output[0])
@@ -45,6 +46,7 @@ def compare(directory, binary, path):
         current = report["current"]
         assert current == report["baseline"] and report["p95_delta_ms"] == 0
         assert current["start"]["instances"] == 100 and current["finish"]["instances"] == 113
+        assert current["sampled_fps"] == 50 and report["sampled_fps_delta"] == 0
         assert current["p95_ms"] == 16.667 and current["over_double_budget"] == 1
         assert current["worst_frame"] == 300 and current["context"] == "client"
         if iteration:
