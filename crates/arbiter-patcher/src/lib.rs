@@ -110,43 +110,174 @@ pub fn generate_merged_patches(graph: &ProjectGraph, report: &ScanReport) -> Vec
                 .then_with(|| a.rule_id.cmp(&b.rule_id))
         });
 
-        let mut current = script.source.clone();
-        let mut applied_rules: Vec<String> = Vec::new();
-        let mut first_line = usize::MAX;
-
-        for f in findings {
-            if let Some(next) = build_patched_source(&current, f) {
-                if next != current && full_moon::parse(&next).is_ok() {
-                    current = next;
-                    applied_rules.push(f.rule_id.clone());
-                    first_line = first_line.min(f.line);
-                }
-            }
-        }
-
-        if current != script.source {
-            let ast_verified = full_moon::parse(&current).is_ok();
+        if let Some((current, rule_id, line)) = merge_findings(&script.source, &findings) {
             let diff = unified_diff(&script.roblox_path, &script.source, &current);
-            applied_rules.sort();
-            applied_rules.dedup();
             merged.push(PatchProposal {
-                rule_id: applied_rules.join("+"),
+                rule_id,
                 roblox_path: script.roblox_path.clone(),
                 disk_path: script.disk_path.clone(),
-                line: if first_line == usize::MAX {
-                    1
-                } else {
-                    first_line
-                },
+                line,
                 original_source: script.source.clone(),
                 patched_source: current,
                 unified_diff: diff,
-                ast_verified,
+                ast_verified: true,
             });
         }
     }
 
     merged
+}
+
+fn merge_findings(source: &str, findings: &[&Finding]) -> Option<(String, String, usize)> {
+    if let Some(patched) = quarantine_suffix(source, findings) {
+        if full_moon::parse(&patched).is_ok() {
+            return Some((patched, "ARB-005".into(), findings.last()?.line));
+        }
+    }
+    merge_sequentially(source, findings)
+}
+
+fn merge_sequentially(source: &str, findings: &[&Finding]) -> Option<(String, String, usize)> {
+    let mut current = source.to_owned();
+    let mut applied_rules = Vec::new();
+    let mut first_line = usize::MAX;
+
+    for f in findings {
+        if let Some(next) = build_patched_source(&current, f) {
+            if next != current && full_moon::parse(&next).is_ok() {
+                current = next;
+                applied_rules.push(f.rule_id.as_str());
+                first_line = first_line.min(f.line);
+            }
+        }
+    }
+
+    // Each assignment to current above has already passed syntax verification.
+    if current == source {
+        return None;
+    }
+    applied_rules.sort_unstable();
+    applied_rules.dedup();
+    Some((current, applied_rules.join("+"), first_line))
+}
+
+fn quarantine(indent: &str, line: &str) -> String {
+    format!(
+        "{indent}-- [Arbiter ARB-005] Quarantined suspicious dynamic loader: {}",
+        line.trim()
+    )
+}
+
+// Read the actual closing parenthesis. full_moon token iteration can visit
+// delimiters before the enclosed arguments, so next_back() is not sufficient.
+fn import_end(stmt: &full_moon::ast::Stmt) -> Option<usize> {
+    use full_moon::ast::{Call, Expression, FunctionArgs, Prefix, Stmt, Suffix};
+    use full_moon::tokenizer::TokenType;
+
+    let call = match stmt {
+        Stmt::FunctionCall(c) => c,
+        _ => {
+            let expressions = match stmt {
+                Stmt::Assignment(a) => a.expressions(),
+                Stmt::LocalAssignment(a) => a.expressions(),
+                _ => return None,
+            };
+            let mut items = expressions.iter();
+            let (Some(Expression::FunctionCall(c)), None) = (items.next(), items.next()) else {
+                return None;
+            };
+            c
+        }
+    };
+    let Prefix::Name(name) = call.prefix() else {
+        return None;
+    };
+    if !matches!(name.token_type(), TokenType::Identifier { identifier } if identifier.as_str() == "require")
+    {
+        return None;
+    }
+    let mut suffixes = call.suffixes();
+    let (Some(Suffix::Call(Call::AnonymousCall(args))), None) = (suffixes.next(), suffixes.next())
+    else {
+        return None;
+    };
+    let FunctionArgs::Parentheses {
+        parentheses,
+        arguments,
+    } = args.as_ref()
+    else {
+        return None;
+    };
+    if arguments.len() != 1 || !matches!(arguments.iter().next(), Some(Expression::Number(_))) {
+        return None;
+    }
+    Some(parentheses.tokens().1.token().end_position().bytes())
+}
+
+// A successful final parse alone would miss invalid intermediate edits. Only
+// batch a suffix of whole top-level statements. Removing them bottom-up leaves
+// a shorter valid block at every step, optionally followed by its final return.
+// Whole-line token bounds exclude shared lines, block comment delimiters and
+// continuations. Fall back to per-edit parsing for anything else.
+fn quarantine_suffix(source: &str, findings: &[&Finding]) -> Option<String> {
+    use full_moon::ast::LastStmt;
+    use full_moon::node::Node;
+
+    if findings.len() < 4
+        || findings.iter().any(|f| {
+            f.rule_id != "ARB-005" || !f.ast_verified || !f.code_excerpt.contains("require(")
+        })
+    {
+        return None;
+    }
+    // Cheap rejection for nested calls and continuations. Only the AST
+    // and full-line checks below can establish that batching is valid.
+    let following = source
+        .lines()
+        .skip(findings.first()?.line)
+        .map(str::trim_start)
+        .find(|line| !line.is_empty());
+    if following.is_some_and(|s| !s.starts_with("return") && !s.starts_with("--")) {
+        return None;
+    }
+    let ast = full_moon::parse(source).ok()?;
+    let block = ast.nodes();
+    if !matches!(block.last_stmt(), None | Some(LastStmt::Return(_))) {
+        return None;
+    }
+    let skip = block.stmts().count().checked_sub(findings.len())?;
+    let mut stmts = block.stmts_with_semicolon().skip(skip);
+    let mut targets = findings.iter().rev().peekable();
+    let mut output = String::with_capacity(source.len());
+    let mut offset = 0;
+    for (i, raw) in source.split_inclusive('\n').enumerate() {
+        if targets.peek().is_some_and(|f| f.line == i + 1) {
+            let (stmt, semicolon) = stmts.next()?;
+            let close = import_end(stmt)?;
+            let first = stmt.tokens().next()?.token().start_position().bytes();
+            let last = semicolon
+                .as_ref()
+                .map_or(close, |t| t.token().end_position().bytes());
+            let indent = raw.find(|c| c != ' ' && c != '\t')?;
+            if first != offset + indent
+                || last != offset + raw.trim_end().len()
+                || raw.trim_end().contains('\r')
+            {
+                return None;
+            }
+            output.push_str(&quarantine(&raw[..indent], raw));
+            if raw.ends_with("\r\n") {
+                output.push_str("\r\n");
+            } else if raw.ends_with('\n') {
+                output.push('\n');
+            }
+            targets.next();
+        } else {
+            output.push_str(raw);
+        }
+        offset += raw.len();
+    }
+    targets.next().is_none().then_some(output)
 }
 
 fn check_target(
@@ -279,10 +410,7 @@ fn build_patched_source(source: &str, finding: &Finding) -> Option<String> {
         }
         "ARB-005" => {
             replace_len = target_line.len();
-            replacement = format!(
-                "{indent}-- [Arbiter ARB-005] Quarantined suspicious dynamic loader: {}",
-                target_line.trim()
-            );
+            replacement = quarantine(&indent, target_line);
         }
         "ARB-011" => {
             let param = match finding.target_param.as_deref() {
@@ -329,6 +457,132 @@ mod tests {
     use super::*;
     use arbiter_dom::{ArbiterConfig, ExecContext, ScriptUnit};
     use arbiter_taint::scan_project;
+
+    fn fixture(source: &str) -> (ProjectGraph, ScanReport) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.server.luau");
+        fs::write(&path, source).unwrap();
+        let graph = ProjectGraph::load(&path).unwrap();
+        let report = scan_project(&graph);
+        (graph, report)
+    }
+
+    #[test]
+    fn verified_import_suffix_matches_every_sequential_preview() {
+        for final_line in [
+            "",
+            "\n",
+            "\r\n",
+            "\nreturn modules",
+            "\n-- tail\nreturn modules;\n",
+        ] {
+            let source = format!("-- header 🎮\nlocal modules = {{}}\r\n\trequire(12345)  \r\n\n  modules[1] = require(12346);\nlocal mod = --[[ note ]] require(12347);\n-- keep\r\nrequire(12348){final_line}");
+            let (graph, report) = fixture(&source);
+            let findings: Vec<_> = report.findings.iter().rev().collect();
+            assert_eq!(findings.len(), 4);
+            let expected = merge_sequentially(&source, &findings).unwrap();
+            let batch = quarantine_suffix(&source, &findings).unwrap();
+            assert_eq!(batch, expected.0);
+            assert_eq!(batch.matches("-- [Arbiter ARB-005]").count(), 4);
+            assert!(batch.ends_with(final_line));
+            let preview = generate_merged_patches(&graph, &report);
+            assert_eq!(preview.len(), 1);
+            let p = &preview[0];
+            assert!(p.ast_verified && full_moon::parse(&p.patched_source).is_ok());
+            assert_eq!(p.line, 3);
+            assert_eq!(p.rule_id, "ARB-005");
+            assert_eq!(p.patched_source, expected.0);
+            assert_eq!(
+                p.unified_diff,
+                unified_diff(&p.roblox_path, &source, &expected.0)
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_endings_and_block_comment_text_match_sequential_edits() {
+        for bits in 0..32 {
+            let mut source = "--[[\nrequire(67890)\n]]\n".to_owned();
+            for i in 0..5 {
+                source.push_str(&format!("  require({})  ", 12345 + i));
+                source.push_str(if bits & (1 << i) == 0 { "\n" } else { "\r\n" });
+            }
+            let (_, report) = fixture(&source);
+            let findings: Vec<_> = report.findings.iter().rev().collect();
+            assert_eq!(findings.len(), 5);
+            let batch = quarantine_suffix(&source, &findings).unwrap();
+            assert!(batch.starts_with("--[[\nrequire(67890)\n]]\n"));
+            assert_eq!(batch, merge_sequentially(&source, &findings).unwrap().0);
+        }
+    }
+
+    #[test]
+    fn ambiguous_edits_fall_back_to_per_edit_checks() {
+        let calls = "require(12345)\n".repeat(4);
+        for source in [
+            format!("do\n{calls}end\n"),
+            format!("{calls}return require(56789)"),
+            format!("{calls}require(12345); print(1)\n"),
+            format!("{calls}local x = (\nrequire(12345)\n)\n"),
+            format!("{calls}local x = [[\nrequire(12345)\n]]\n"),
+            format!("{calls}require(12345) --[[\nkeep\n]]\n"),
+            format!("{calls}require(12345) -- trailing text\n"),
+            format!("{calls}require(12345); -- trailing text\n"),
+            format!("{calls}require(12345)\n;\n"),
+            format!("{calls}local split =\nrequire(12345)\n"),
+            format!("{calls}require(12345)\n()\n"),
+            format!("{calls}require(12345)\nprint('after')\n"),
+            format!("{calls}require(12345)\nif\n"),
+            format!("{calls}--[[ opens\n]] require(12345)\n"),
+            format!("{calls}local x = require(56789) + 1\n"),
+            format!("{calls}local text = 'require(56789)'\n"),
+        ] {
+            let (_, report) = fixture(&source);
+            let findings: Vec<_> = report.findings.iter().rev().collect();
+            assert!(findings.len() >= 4, "{source}");
+            assert!(quarantine_suffix(&source, &findings).is_none(), "{source}");
+            assert_eq!(
+                merge_findings(&source, &findings),
+                merge_sequentially(&source, &findings),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_final_parse_cannot_hide_an_invalid_intermediate_edit() {
+        let source =
+            "require(12345)\nrequire(12346)\nlocal x = (require(12347)\n    + require(12348))\n";
+        let (graph, report) = fixture(source);
+        assert_eq!(report.findings.len(), 4);
+        let mut all = source.to_owned();
+        for f in report.findings.iter().rev() {
+            all = build_patched_source(&all, f).unwrap();
+        }
+        assert!(full_moon::parse(&all).is_ok());
+        let preview = generate_merged_patches(&graph, &report);
+        assert_eq!(preview.len(), 1);
+        assert_eq!(preview[0].patched_source.matches("-- [Arbiter").count(), 2);
+        assert!(preview[0]
+            .patched_source
+            .ends_with("local x = (require(12347)\n    + require(12348))\n"));
+    }
+
+    #[test]
+    fn duplicate_lines_and_other_rules_cannot_steal_a_statement() {
+        let source = "require(12345)\n".repeat(5);
+        let (_, mut report) = fixture(&source);
+        report.findings[1] = report.findings[0].clone();
+        for rule in ["ARB-005", "ARB-001", "ARB-015"] {
+            report.findings[1].rule_id = rule.into();
+            let findings: Vec<_> = report.findings.iter().rev().collect();
+            assert!(quarantine_suffix(&source, &findings).is_none());
+            assert_eq!(
+                merge_findings(&source, &findings),
+                merge_sequentially(&source, &findings)
+            );
+        }
+    }
 
     #[test]
     fn batch_preflight_preserves_edits_and_mixed_line_endings() {
