@@ -14,7 +14,10 @@ use std::path::{Path, PathBuf};
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 
 pub fn run_stdio_server() -> io::Result<()> {
-    let mut cache = ScanCache::default();
+    let mut cache = ScanCache {
+        disabled: std::env::var_os("ARBITER_MCP_NO_CACHE").is_some(),
+        ..ScanCache::default()
+    };
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
@@ -46,32 +49,47 @@ pub fn run_stdio_server() -> io::Result<()> {
 }
 
 pub fn handle_request(req: &Value) -> Option<Value> {
-    dispatch(req, &mut ScanCache::default())
+    let mut cache = ScanCache {
+        disabled: true,
+        ..ScanCache::default()
+    };
+    dispatch(req, &mut cache)
 }
 
 // Only the stdio session owns this entry. Compare the freshly loaded graph,
 // including configuration and paths, so even same-size edits invalidate it.
 #[derive(Default)]
 struct ScanCache {
+    disabled: bool,
     last: Option<(ProjectGraph, bool, String)>,
+    directory: arbiter_taint::DirectoryCache,
 }
 
 impl ScanCache {
+    fn scan(&mut self, graph: &ProjectGraph) -> arbiter_taint::ScanReport {
+        self.last = None;
+        if self.disabled {
+            scan_project(graph)
+        } else {
+            self.directory.scan(graph)
+        }
+    }
+
     fn render(&mut self, graph: ProjectGraph, sarif: bool) -> String {
         if let Some((previous, format, text)) = &self.last {
             if sarif == *format && graph == *previous {
                 return text.clone();
             }
         }
-        self.last = None;
-        let report = scan_project(&graph);
+        let report = self.scan(&graph);
         let text = if sarif {
             serde_json::to_string_pretty(&to_sarif_json(&report)).unwrap()
         } else {
             serde_json::to_string_pretty(&report).unwrap()
         };
         // Bound retained data to one small editor document and its response.
-        if graph.source_format == "Luau source"
+        if !self.disabled
+            && graph.source_format == "Luau source"
             && graph.scripts.len() == 1
             // A waiver may expire during a long-running session.
             && !graph.scripts[0].source.contains("arbiter-ignore")
@@ -361,7 +379,7 @@ fn call_tool(name: &str, args: &Value, cache: &mut ScanCache) -> Value {
             };
             match ProjectGraph::load(&path) {
                 Ok(graph) => {
-                    let report = scan_project(&graph);
+                    let report = cache.scan(&graph);
                     let text =
                         serde_json::to_string_pretty(&report.coverage_ledger).unwrap_or_default();
                     json!({ "content": [{ "type": "text", "text": text }] })
@@ -511,6 +529,47 @@ mod tests {
         assert_eq!(scan("json")["findings"][0]["ast_verified"], false);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn directory_scans_match_stateless_requests_as_slots_shift() {
+        let dir = std::env::temp_dir().join(format!("arbiter-directory-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let a = dir.join("a.server.luau");
+        let b = dir.join("b.server.luau");
+        let c = dir.join("c.server.luau");
+        let mut cache = ScanCache::default();
+        let mut verify = || {
+            for (name, format) in [
+                ("scan_place", "json"),
+                ("check_ledger", "json"),
+                ("scan_place", "sarif"),
+            ] {
+                let args = json!({"path": dir, "format": format});
+                let mut uncached = ScanCache {
+                    disabled: true,
+                    ..ScanCache::default()
+                };
+                let expected = call_tool(name, &args, &mut uncached);
+                assert!(expected.get("isError").is_none());
+                assert_eq!(call_tool(name, &args, &mut cache), expected);
+            }
+        };
+        std::fs::write(&b, "print(12345)  ").unwrap();
+        std::fs::write(&c, "Buy.OnServerEvent:Connect(function() end)").unwrap();
+        verify();
+        std::fs::write(&b, "require(12345)").unwrap();
+        verify();
+        std::fs::write(&a, "return 123").unwrap();
+        verify();
+        std::fs::remove_file(&a).unwrap();
+        std::fs::rename(&c, &a).unwrap();
+        verify();
+        std::fs::write(&b, "require(12345)\nlocal =").unwrap();
+        verify();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let missing = call_tool("scan_place", &json!({"path": dir}), &mut cache);
+        assert_eq!(missing["isError"], true);
     }
 
     #[test]

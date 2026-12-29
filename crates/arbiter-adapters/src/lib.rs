@@ -1,4 +1,4 @@
-use arbiter_dom::ProjectGraph;
+use arbiter_dom::{ProjectGraph, ScriptUnit};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -38,21 +38,33 @@ pub struct DiscoveredRemote {
 }
 
 pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
+    let mut found = discover_schema_remotes(graph);
+    discover_script_remotes(&graph.scripts, &mut found);
+    append_dom_remotes(graph, &mut found);
+    found
+}
+
+/// Blink and Zap declarations precede script handlers in the report.
+pub fn discover_schema_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
     let mut found = Vec::new();
-    let mut seen_names: HashSet<String> = HashSet::new();
 
     // 1. Parse .blink IDL files for schema-aware binary buffer events
     for blink in &graph.blink_files {
-        parse_idl_file(&blink.source, &blink.path.to_string_lossy(), AdapterKind::BlinkIdl, &mut found, &mut seen_names);
+        parse_idl_file(&blink.source, &blink.path.to_string_lossy(), AdapterKind::BlinkIdl, &mut found);
     }
 
     // 2. Parse .zap IDL files for schema-aware binary buffer events
     for zap in &graph.zap_files {
-        parse_idl_file(&zap.source, &zap.path.to_string_lossy(), AdapterKind::Zap, &mut found, &mut seen_names);
+        parse_idl_file(&zap.source, &zap.path.to_string_lossy(), AdapterKind::Zap, &mut found);
     }
 
+    found
+}
+
+/// Append a contiguous group of script handlers in source order.
+pub fn discover_script_remotes(scripts: &[ScriptUnit], found: &mut Vec<DiscoveredRemote>) {
     // 3. Scan Luau scripts for Raw RemoteEvent, ByteNet/ByteNet-Max, Knit, Zap, Flamework, ProximityPrompt, ClickDetector, TeleportData
-    for script in &graph.scripts {
+    for script in scripts {
         // Every handler marker uses a dot except these three forms.
         if !script.source.contains('.')
             && !script.source.contains("defineQuery(")
@@ -71,7 +83,6 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
             if trimmed.contains(".OnServerEvent:Connect") {
                 let name = extract_prefix_ident(trimmed, ".OnServerEvent");
                 let params = extract_function_params(trimmed);
-                seen_names.insert(name.clone());
                 found.push(DiscoveredRemote {
                     name,
                     adapter: AdapterKind::RawRemoteEvent,
@@ -84,7 +95,6 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
             } else if trimmed.contains(".OnServerInvoke") && trimmed.contains('=') {
                 let name = extract_prefix_ident(trimmed, ".OnServerInvoke");
                 let params = extract_function_params(trimmed);
-                seen_names.insert(name.clone());
                 found.push(DiscoveredRemote {
                     name,
                     adapter: AdapterKind::RawRemoteFunction,
@@ -96,7 +106,6 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
                 });
             } else if trimmed.contains(".Triggered:Connect") {
                 let name = extract_prefix_ident(trimmed, ".Triggered");
-                seen_names.insert(name.clone());
                 found.push(DiscoveredRemote {
                     name,
                     adapter: AdapterKind::ProximityPrompt,
@@ -108,7 +117,6 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
                 });
             } else if trimmed.contains(".MouseClick:Connect") {
                 let name = extract_prefix_ident(trimmed, ".MouseClick");
-                seen_names.insert(name.clone());
                 found.push(DiscoveredRemote {
                     name,
                     adapter: AdapterKind::ClickDetector,
@@ -121,7 +129,6 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
             } else if trimmed.contains(".DragStart:Connect") || trimmed.contains(".DragContinue:Connect") {
                 let marker = if trimmed.contains(".DragStart") { ".DragStart" } else { ".DragContinue" };
                 let name = extract_prefix_ident(trimmed, marker);
-                seen_names.insert(name.clone());
                 found.push(DiscoveredRemote {
                     name,
                     adapter: AdapterKind::DragDetector,
@@ -134,7 +141,6 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
             } else if trimmed.contains("ByteNetMax.defineQuery") || trimmed.contains("defineQuery(") {
                 let name = extract_assignment_name(trimmed).unwrap_or_else(|| "ByteNetMaxQuery".into());
                 let schema_fields = extract_bytenet_fields(&lines, idx);
-                seen_names.insert(name.clone());
                 found.push(DiscoveredRemote {
                     name,
                     adapter: AdapterKind::ByteNetMax,
@@ -147,7 +153,6 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
             } else if trimmed.contains("ByteNet.definePacket") || trimmed.contains(".listen(function") {
                 let name = extract_assignment_name(trimmed).unwrap_or_else(|| "ByteNetPacket".into());
                 let schema_fields = extract_bytenet_fields(&lines, idx);
-                seen_names.insert(name.clone());
                 found.push(DiscoveredRemote {
                     name,
                     adapter: AdapterKind::ByteNet,
@@ -165,7 +170,6 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
                     .unwrap_or("KnitMethod")
                     .trim()
                     .to_string();
-                seen_names.insert(name.clone());
                 found.push(DiscoveredRemote {
                     name,
                     adapter: AdapterKind::KnitService,
@@ -182,7 +186,6 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
                     .and_then(|s| s.split('.').next())
                     .unwrap_or("ZapEvent")
                     .to_string();
-                seen_names.insert(name.clone());
                 found.push(DiscoveredRemote {
                     name,
                     adapter: AdapterKind::Zap,
@@ -194,7 +197,6 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
                 });
             } else if trimmed.contains("Networking.createEvent") || trimmed.contains("EventMiddleware") {
                 let name = extract_assignment_name(trimmed).unwrap_or_else(|| "FlameworkEvent".into());
-                seen_names.insert(name.clone());
                 found.push(DiscoveredRemote {
                     name,
                     adapter: AdapterKind::Flamework,
@@ -205,7 +207,6 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
                     schema_fields: Vec::new(),
                 });
             } else if trimmed.contains("GetJoinData") && trimmed.contains("TeleportData") {
-                seen_names.insert("TeleportData".into());
                 found.push(DiscoveredRemote {
                     name: "TeleportData".into(),
                     adapter: AdapterKind::TeleportData,
@@ -218,8 +219,14 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
             }
         }
     }
+}
 
-    // 4. Merge any DOM-only client-triggerable surfaces not yet matched by script handlers
+/// Merge DOM-only surfaces last, excluding names handled by either previous phase.
+pub fn append_dom_remotes(graph: &ProjectGraph, found: &mut Vec<DiscoveredRemote>) {
+    if graph.remotes.is_empty() {
+        return;
+    }
+    let seen_names: HashSet<_> = found.iter().map(|r| r.name.clone()).collect();
     for node in &graph.remotes {
         if seen_names.contains(&node.name) {
             continue;
@@ -243,8 +250,6 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
             schema_fields: Vec::new(),
         });
     }
-
-    found
 }
 
 fn parse_idl_file(
@@ -252,7 +257,6 @@ fn parse_idl_file(
     path: &str,
     adapter: AdapterKind,
     found: &mut Vec<DiscoveredRemote>,
-    seen_names: &mut HashSet<String>,
 ) {
     let lines: Vec<&str> = source.lines().collect();
     let mut i = 0;
@@ -290,7 +294,6 @@ fn parse_idl_file(
                     break;
                 }
             }
-            seen_names.insert(name.clone());
             found.push(DiscoveredRemote {
                 name,
                 adapter,
