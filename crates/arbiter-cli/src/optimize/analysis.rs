@@ -14,6 +14,27 @@ use std::{
 
 type Groups = BTreeMap<&'static str, (usize, Site)>;
 
+// Delimiter groups are sibling subtrees. An operator outside a group can
+// enclose it on either side, but a recursive descent into one child cannot
+// also descend into its sibling. Keep the most expensive child, including
+// its descendants, until every operator in the parent has been charged.
+#[derive(Default)]
+struct Budget {
+    operators: usize,
+    child_operators: usize,
+    span: usize,
+    child_span: usize,
+}
+
+impl Budget {
+    fn include(&mut self, child: Self) {
+        self.child_operators = self
+            .child_operators
+            .max(child.operators + child.child_operators);
+        self.child_span = self.child_span.max(1 + child.span + child.child_span);
+    }
+}
+
 pub(super) fn inspect(source: &str) -> Result<Groups, String> {
     // full_moon has no depth limit. Screen tokens before recursive parsing,
     // counting even flat chains of operators that can form a deep tree.
@@ -22,8 +43,7 @@ pub(super) fn inspect(source: &str) -> Result<Groups, String> {
     }
     let mut lexer = Lexer::new(source, LuaVersion::new());
     let mut tokens = 0;
-    let mut operators = 0;
-    let mut span = 0;
+    let mut budget = Budget::default();
     let mut closers = Vec::new();
     let mut blocks = 0_usize;
     let mut max_depth = 0;
@@ -37,41 +57,51 @@ pub(super) fn inspect(source: &str) -> Result<Groups, String> {
             TokenType::Symbol { symbol } => {
                 use Symbol::*;
                 match symbol {
-                    // A completed argument list, table or index cannot add
-                    // depth to the next sibling. Keep the peak across groups.
-                    LeftParen => closers.push(RightParen),
-                    LeftBracket => closers.push(RightBracket),
-                    LeftBrace => closers.push(RightBrace),
+                    LeftParen | LeftBracket | LeftBrace => {
+                        let expected = match symbol {
+                            LeftParen => RightParen,
+                            LeftBracket => RightBracket,
+                            _ => RightBrace,
+                        };
+                        closers.push((expected, std::mem::take(&mut budget)));
+                    }
                     RightParen | RightBracket | RightBrace => {
-                        if closers.pop().as_ref() != Some(symbol) {
+                        let Some((_, mut parent)) = closers.pop().filter(|(s, _)| s == symbol)
+                        else {
                             return Err(format!(
                                 ":{} (unmatched Luau delimiter)",
                                 t.token().start_position().line()
                             ));
-                        }
+                        };
+                        parent.include(budget);
+                        budget = parent;
                     }
                     Do | Function | Repeat | If => {
                         blocks += 1;
-                        span += 1;
+                        budget.span += 1;
                     }
                     End | Until => {
                         blocks = blocks.saturating_sub(1);
                     }
                     // Preserve the dense-syntax check between declarations.
                     // Exclude grouped locals and Luau's if/elseif bindings.
-                    // Script-wide operator and depth counters never reset.
-                    Local if closers.is_empty() && !condition => span = 0,
+                    // Only the statement span resets here. Keep the operator
+                    // charge of the root group and the peak nesting depth.
+                    Local if closers.is_empty() && !condition => {
+                        budget.span = 0;
+                        budget.child_span = 0;
+                    }
                     Comma | Dot | Colon | Equal | Local | Semicolon | True | False | Nil => (),
-                    Then | Else | Return | For | While | In | Break => span += 1,
+                    Then | Else | Return | For | While | In | Break => budget.span += 1,
                     _ => {
-                        operators += 1;
-                        span += 1;
+                        budget.operators += 1;
+                        budget.span += 1;
                     }
                 }
             }
             TokenType::InterpolatedString { .. } => {
-                operators += 1;
-                span += 1;
+                budget.operators += 1;
+                budget.span += 1;
             }
             _ => (),
         }
@@ -79,14 +109,21 @@ pub(super) fn inspect(source: &str) -> Result<Groups, String> {
         max_depth = max_depth.max(blocks + closers.len());
         if tokens > 65_536
             || max_depth > 128
-            || operators + max_depth > 1_024
-            || span + closers.len() > 1_024
+            || budget.operators + budget.child_operators + max_depth > 1_024
+            || budget.span + budget.child_span + closers.len() > 1_024
         {
             return Err(format!(
                 ":{} (candidate exceeds parser complexity limit)",
                 t.token().start_position().line()
             ));
         }
+    }
+
+    if !closers.is_empty() {
+        return Err(format!(
+            ":{} (unmatched Luau delimiter)",
+            source.lines().count()
+        ));
     }
 
     let ast = full_moon::parse(source).map_err(|errors| {

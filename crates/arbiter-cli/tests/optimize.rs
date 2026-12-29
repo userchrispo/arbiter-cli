@@ -283,6 +283,38 @@ fn sibling_declarations_release_syntax_without_resetting_nesting_or_operator_cha
 }
 
 #[test]
+fn sibling_functions_share_a_depth_budget_but_nested_expressions_do_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("bundle.lua");
+    let child = format!("(function() return {}1 end)(),\n", "1+".repeat(200));
+    let bundle = format!("local rules = {{{}}}\n{HOT}", child.repeat(8));
+    fs::write(&file, &bundle).unwrap();
+    assert_eq!(report(root, ".")["groups"], 8);
+
+    // Both a prefix and a suffix can add to the same child's depth.
+    for expr in [
+        format!("{}({}1)", "not ".repeat(512), "not ".repeat(512)),
+        format!("({}1){}", "1+".repeat(512), "+1".repeat(512)),
+        format!("f({}1, {}1)", "1+".repeat(512), "1+".repeat(512)),
+        format!("{}f({{x = a[{}1]}})", "not ".repeat(511), "1+".repeat(511)),
+        format!(
+            "{}({}1){}",
+            "1^".repeat(350),
+            "1^".repeat(350),
+            "^1".repeat(324)
+        ),
+    ] {
+        fs::write(&file, format!("-- RunService Connect\nlocal x = {expr}")).unwrap();
+        assert!(run(root, &[".", "--format", "json"], 2).contains("complexity limit"));
+    }
+    for tail in ["local x = f(", "local x = ([)]", "local x = (1+)"] {
+        fs::write(&file, format!("{bundle}\n{tail}")).unwrap();
+        assert!(run(root, &[".", "--format", "json"], 2).contains("bundle.lua:"));
+    }
+}
+
+#[test]
 fn git_scope_only_analyzes_the_edited_script() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
