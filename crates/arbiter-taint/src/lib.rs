@@ -565,9 +565,10 @@ fn extract_enclosing_handler_client_params(lines: &[&str], target_idx: usize) ->
     extract_first_handler_client_params(&lines.join("\n"))
 }
 
-fn strip_string_literals_for_code_scan(line: &str) -> String {
+fn strip_string_literals_for_code_scan(line: &str, out: &mut String) {
     let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
+    out.clear();
+    out.reserve(line.len());
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
@@ -595,7 +596,6 @@ fn strip_string_literals_for_code_scan(line: &str) -> String {
             break;
         }
     }
-    out
 }
 
 fn contains_ident(code: &str, ident: &str) -> bool {
@@ -1000,6 +1000,10 @@ fn check_backdoors(
     ast_verified: impl Fn() -> bool,
     findings: &mut Vec<Finding>,
 ) {
+    // Reuse scratch buffers within this script, never between requests.
+    let mut code_only = String::new();
+    let mut code_compact = String::new();
+    let mut low = String::new();
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         if trimmed.starts_with("--") {
@@ -1009,10 +1013,22 @@ fn check_backdoors(
         if !trimmed.contains(['(', '[', '\\']) {
             continue;
         }
-        let code_only = strip_string_literals_for_code_scan(trimmed);
-        let code_compact: String = code_only.chars().filter(|c| !c.is_whitespace()).collect();
-        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-        let low = compact.to_ascii_lowercase();
+        // Keep both gates in sync with new signatures and add a positive test.
+        // String stripping and whitespace removal cannot introduce any of
+        // these bytes: f/F for env access, g for string/loadstring, : for
+        // LoadAsset, q for require, and a backslash for either byte escape.
+        if !trimmed
+            .bytes()
+            .any(|b| matches!(b, b'f' | b'F' | b'g' | b':' | b'q' | b'\\'))
+        {
+            continue;
+        }
+        strip_string_literals_for_code_scan(trimmed, &mut code_only);
+        code_compact.clear();
+        code_compact.extend(code_only.chars().filter(|c| !c.is_whitespace()));
+        low.clear();
+        low.extend(trimmed.chars().filter(|c| !c.is_whitespace()));
+        low.make_ascii_lowercase();
         let suspicious_getfenv = code_compact.contains("getfenv(")
             || code_compact.contains("setfenv(")
             || low.contains("[\"getfenv\"]")
@@ -1586,6 +1602,47 @@ pub fn to_sarif_json(report: &ScanReport) -> serde_json::Value {
 mod tests {
     use super::*;
     use arbiter_dom::write_demo_vulnerable_rbxl;
+
+    #[test]
+    fn loader_prefilter_keeps_every_signature_and_resets_between_lines() {
+        let script = ScriptUnit {
+            id: "test".into(),
+            name: "test".into(),
+            roblox_path: "test.luau".into(),
+            disk_path: None,
+            exec_context: ExecContext::Module,
+            source: String::new(),
+            top_service: "ServerStorage".into(),
+            disabled: false,
+            is_in_workspace: false,
+        };
+        let positives = [
+            "getfenv()",
+            "se\u{2003}tfenv ()",
+            r#"x [ "GETFENV" ]"#,
+            "x['GetFenv']",
+            "load\tstring ()",
+            r#"x = "\114\101\113""#,
+            r#"x = "\X72 \X65 \X71""#,
+            "string . char (114, 101, 113)",
+            "service: LoadAsset ()",
+            "require(\u{2002}1_23_45)",
+        ];
+        // Each short negative still has the markers needed to reach
+        // normalization. Any previous match left in scratch would be visible.
+        let mut lines = Vec::new();
+        for positive in positives {
+            lines.extend([positive, "f()", "g('猫')", r#"f("require(12345)")"#]);
+        }
+        lines.extend(["require(1234)", "require (12345)", r#"f("loadstring()")"#]);
+        let mut findings = Vec::new();
+        check_backdoors(&script, &lines, || false, &mut findings);
+        assert_eq!(findings.len(), positives.len());
+        for (i, (finding, expected)) in findings.iter().zip(positives).enumerate() {
+            assert_eq!(finding.line, 4 * i + 1);
+            assert_eq!(finding.code_excerpt, expected);
+        }
+    }
 
     #[test]
     fn detects_all_three_demo_rbxl_exploits() {
