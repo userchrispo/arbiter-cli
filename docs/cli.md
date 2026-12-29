@@ -107,6 +107,32 @@ For an MCP client that accepts an `mcpServers` object, point it at the installed
 }
 ```
 
+For a counts-only status check after saving, first confirm that `tools/list`
+advertises the boolean `summary` property on `scan_place`. Earlier servers may
+ignore unknown arguments and return a full report with private data. Send these
+tool arguments to a supported server.
+
+```json
+{"path":"src","summary":true}
+```
+
+Check for a tool error before parsing the text as JSON. Require
+`schema` to equal `arbiter.scan-summary.v1`. Read `finding_count`, `by_severity`
+and `by_rule` for active findings. Missing map keys count as zero.
+`unverified_count` counts active findings whose script did not pass syntax
+verification. `waived_count` and `waived_by_rule` are separate. The same
+`scripts_scanned`, `remotes_discovered` and `coverage_ledger` totals as in the
+full report describe scope. A resolved ledger can coexist with findings outside
+the tracked surfaces. A zero count alone cannot establish safety.
+
+The server performs a fresh full scan for this view and sends only counts and
+ledger status on success. This bypasses cached work and may use more server CPU
+than a cached full response. Paths still appear in requests and may appear in
+errors. For individual findings or SARIF, omit
+`summary`. A non-boolean value or `true` with any format except JSON is an error.
+Compare full reports locally to tell whether a finding moved or was replaced
+without changing the count.
+
 Ask the editor to run `scan_place` on a saved script, explain a rule and repeat the scan after editing. If the editor uses a cloud model, its own data-sharing settings apply to any results it sends to that model. The CLI's baseline and Markdown options run in the terminal.
 
 A running MCP server can reuse the last `scan_place` result for one Luau file

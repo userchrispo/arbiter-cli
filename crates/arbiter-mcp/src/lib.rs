@@ -11,6 +11,8 @@ use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
+mod summary;
+
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 
 pub fn run_stdio_server() -> io::Result<()> {
@@ -109,7 +111,8 @@ fn dispatch(req: &Value, cache: &mut ScanCache) -> Option<Value> {
                         "type": "object",
                         "properties": {
                             "path": { "type": "string", "description": "Path to .rbxl, .rbxlx, Rojo directory, or .luau file" },
-                            "format": { "type": "string", "enum": ["json", "sarif"] }
+                            "format": { "type": "string", "enum": ["json", "sarif"] },
+                            "summary": { "type": "boolean", "default": false, "description": "JSON only. Return counts by severity and rule, waivers and ledger totals. Omits individual findings, paths and source on success." }
                         },
                         "required": ["path"]
                     }
@@ -288,10 +291,22 @@ fn call_tool(name: &str, args: &Value, cache: &mut ScanCache) -> Value {
                 Ok(p) => p,
                 Err(e) => return tool_error(e),
             };
-            let format = args.get("format").and_then(|v| v.as_str()).unwrap_or("json");
+            let counts_only = match args.get("summary") {
+                None | Some(Value::Bool(false)) => false,
+                Some(Value::Bool(true)) => true,
+                _ => return tool_error("Expected a boolean for `summary`"),
+            };
+            let format = args.get("format").map_or(Some("json"), Value::as_str);
+            if counts_only && !format.is_some_and(|f| f.eq_ignore_ascii_case("json")) {
+                return tool_error("Summary requires JSON. Omit `format` or use `json`.");
+            }
             match ProjectGraph::load(&path) {
                 Ok(graph) => {
-                    let text = cache.render(graph, format.eq_ignore_ascii_case("sarif"));
+                    let text = if counts_only {
+                        summary::render(&scan_project(&graph))
+                    } else {
+                        cache.render(graph, format.is_some_and(|f| f.eq_ignore_ascii_case("sarif")))
+                    };
                     json!({ "content": [{ "type": "text", "text": text }] })
                 }
                 Err(e) => tool_error(e.to_string()),
