@@ -300,7 +300,8 @@ fn load_single_script(path: &Path) -> Result<ProjectGraph, DomError> {
         .unwrap_or("script.luau")
         .to_string();
     let exec_context = infer_context_from_filename(&name, path);
-    let top_service = infer_service_from_path(path, exec_context);
+    let is_in_workspace = single_script_workspace(path);
+    let top_service = infer_service_from_path(path, exec_context, is_in_workspace);
     let script = ScriptUnit {
         id: "fs-1".to_string(),
         name: name.clone(),
@@ -310,7 +311,7 @@ fn load_single_script(path: &Path) -> Result<ProjectGraph, DomError> {
         source,
         top_service: top_service.clone(),
         disabled: false,
-        is_in_workspace: top_service == "Workspace",
+        is_in_workspace,
     };
     Ok(ProjectGraph {
         target_name: name,
@@ -326,6 +327,8 @@ fn load_single_script(path: &Path) -> Result<ProjectGraph, DomError> {
 
 fn load_directory(root: &Path, include: &dyn Fn(&Path) -> bool) -> Result<ProjectGraph, DomError> {
     let has_rojo = root.join("default.project.json").exists();
+    let root_workspace = workspace_folder(root)
+        || (root == Path::new(".") && std::env::current_dir().is_ok_and(|p| workspace_folder(&p)));
     let mut scripts = Vec::new();
     let mut blink_files = Vec::new();
     let mut zap_files = Vec::new();
@@ -394,8 +397,8 @@ fn load_directory(root: &Path, include: &dyn Fn(&Path) -> bool) -> Result<Projec
             .unwrap_or("script.luau")
             .to_string();
         let exec_context = infer_context_from_filename(&name, rel);
-        let top_service = infer_service_from_path(rel, exec_context);
-        let is_in_workspace = rel_str.to_ascii_lowercase().contains("workspace");
+        let is_in_workspace = root_workspace || workspace_parent(rel);
+        let top_service = infer_service_from_path(rel, exec_context, is_in_workspace);
 
         scripts.push(ScriptUnit {
             id: format!("fs-{script_count}"),
@@ -446,11 +449,60 @@ fn infer_context_from_filename(name: &str, path: &Path) -> ExecContext {
     }
 }
 
-fn infer_service_from_path(path: &Path, ctx: ExecContext) -> String {
+fn workspace_folder(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("Workspace"))
+}
+
+fn workspace_parent(path: &Path) -> bool {
+    path.parent().is_some_and(|parent| {
+        parent
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("Workspace"))
+    })
+}
+
+// A checkout in /workspace/project is not itself a Roblox Workspace. Only
+// discount ancestors of a known project cwd. Never search arbitrary parent
+// directories or let a nested checkout mask an in-project Workspace.
+fn single_script_workspace(path: &Path) -> bool {
+    if path.is_relative() {
+        return workspace_parent(path)
+            || std::env::current_dir().is_ok_and(|cwd| workspace_folder(&cwd));
+    }
+    if !workspace_parent(path) {
+        return false;
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return true;
+    };
+    // MCP canonicalizes targets. Windows canonical paths use a verbatim prefix.
+    #[cfg(windows)]
+    let cwd = if path.starts_with(&cwd) {
+        cwd
+    } else {
+        cwd.canonicalize().unwrap_or(cwd)
+    };
+    let Ok(relative) = path.strip_prefix(&cwd) else {
+        return true;
+    };
+    if workspace_folder(&cwd)
+        || workspace_parent(relative)
+        || relative
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return true;
+    }
+    !fs::symlink_metadata(cwd.join(".git")).is_ok_and(|m| m.is_dir() || m.is_file())
+        && !fs::symlink_metadata(cwd.join("default.project.json")).is_ok_and(|m| m.is_file())
+}
+
+fn infer_service_from_path(path: &Path, ctx: ExecContext, is_in_workspace: bool) -> String {
     let full = path.to_string_lossy().to_ascii_lowercase();
     if full.contains("replicatedstorage") || full.contains("/shared/") || full.starts_with("shared/") {
         "ReplicatedStorage".to_string()
-    } else if full.contains("workspace") {
+    } else if is_in_workspace {
         "Workspace".to_string()
     } else if full.contains("serverscriptservice") || ctx == ExecContext::Server {
         "ServerScriptService".to_string()
