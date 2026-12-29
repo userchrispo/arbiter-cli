@@ -12,6 +12,30 @@ Say an assistant adds a “Ready” popup. In a quick playtest, the popup appear
 
 [See a sample report](docs/example.md) · [Try the before-and-after example](#try-it-on-one-line) · [CLI reference](docs/cli.md) · [GitHub Actions](docs/cli.md#github-actions) · [Benchmarks](benches/README.md)
 
+## Compare playtests in Studio
+
+Use [the Studio dashboard](https://github.com/userchrispo/arbiter-cli/blob/a7439c3df23cf3fa5b500943d6a000aacd241f2a/docs/profile.md) without a terminal. Put **Arbiter.lua** in Studio’s **Plugins Folder** and restart Studio. Keep it outside the game. Leave the optional Studio bridge unpaired.
+
+1. Open a saved copy of the game, click Play, open **Arbiter** and **Record playtest**. Open a shop or take a short walk. Choose **Stop and review**, then **Save as Before**.
+2. Stop Play. Make one edit. The [optional bundle](GAME-OPTIMIZATION.md#try-the-studio-optimizer) can check for a script that builds a list just to find one object. You review the proposed line and decide whether to apply it.
+3. **Record again** under the same conditions. Compare frame rate and the tallest bars for pauses. If either run lacks client render data, the large numbers compare update times instead. Check motion, controls and effects before keeping the edit.
+
+![Wide dashboard with synthetic sample data](https://raw.githubusercontent.com/userchrispo/arbiter-cli/a7439c3df23cf3fa5b500943d6a000aacd241f2a/docs/playtest-comparison.png)
+
+*Simulated layout with synthetic inputs. No game FPS improvement has been measured.* Use the [standalone recorder](https://github.com/userchrispo/arbiter-cli/blob/a7439c3df23cf3fa5b500943d6a000aacd241f2a/studio-plugin/ArbiterPlugin.server.luau) from PR #5 for recording only. Save its raw text as **Arbiter.lua**. The bundle adds the separately reviewed rule from #18.
+
+## Find the cost of an edit
+
+The [10WH performance work](10WH-LEADERBOARD.md) is split across independent pull requests. Check `arbiter --help` to see which commands are present in your build. The performance commands are read-only. They do not change animations, game logic or graphics settings.
+
+| What you have | Try | What you learn |
+| --- | --- | --- |
+| Changed Luau files | [`arbiter optimize src --diff HEAD`](https://github.com/userchrispo/arbiter-cli/pull/6) | Which calls inside frame callbacks deserve profiling |
+| Two **Script Profiler** exports | [`arbiter hotspots after.json --baseline before.json --growth`](https://github.com/userchrispo/arbiter-cli/pull/4) | Which matched functions used more sampled CPU per recorded second |
+| Two **Arbiter Heartbeat** captures | [`arbiter profile after.json --baseline before.json --max-p95-increase-ms 1`](https://github.com/userchrispo/arbiter-cli/pull/5) | Whether the observed p95 interval increased by more than 1 ms |
+
+[Follow a playtest investigation](GAME-OPTIMIZATION.md) · [Performance and tradeoffs](PERFORMANCE.md) · [Reproduce the benchmarks](BENCHMARKS.md) · [Architecture](ARCHITECTURE.md) · [Sources](RESEARCH.md) · [Roadmap](ROADMAP.md) · [Engineering journal](ENGINEERING-JOURNAL.md)
+
 ## When to use it
 
 | What just changed? | Run | What to review |
@@ -29,7 +53,7 @@ An assistant can explain why a shop gives a discount, write the UI and reason ab
 
 ## Install
 
-Install [Rust and Cargo](https://rustup.rs/) and Git. The project is tested with Rust 1.92.0. Run these commands in a terminal.
+Install [Rust and Cargo](https://rustup.rs/) and Git. The original project uses Rust 1.92.0. The combined proposals passed a build check with 1.92.0 and release tests with 1.101.0. Run these commands in a terminal.
 
 ```sh
 cargo install --locked --git https://github.com/userchrispo/arbiter-cli arbiter-cli
@@ -47,6 +71,22 @@ arbiter init-demo PetPlaza.rbxl
 arbiter scan PetPlaza.rbxl
 arbiter patch PetPlaza.rbxl
 ```
+
+### Build or troubleshoot a proposed change
+
+The install command above follows the repository default. To try a specific pull request, review it first and check out that revision. For example, in a clean clone with the GitHub repository as `origin`, build the CPU importer locally.
+
+```sh
+git fetch origin pull/4/head
+git worktree add --detach ../arbiter-cpu-review FETCH_HEAD
+cd ../arbiter-cpu-review
+cargo build --release --locked --bin arbiter
+./target/release/arbiter hotspots examples/cpu-after.json --baseline examples/cpu-before.json --growth
+```
+
+Expect `updateSigns` at `Workspace.Track:31` with a **+5 ms/s** change on this synthetic pair. On Windows use `.\target\release\arbiter.exe`. If the installed command differs, check `which arbiter` or PowerShell `Get-Command arbiter` and run the built binary directly. Install a current stable Rust toolchain if Cargo cannot read the lockfile.
+
+For an input error, check the target, configuration and capture type. The two JSON capture formats are distinct. The optional Heartbeat recorder works without pairing. Leave the legacy bridge off for profiling. It expects a separate service absent from this repository.
 
 ## Try it on one line
 
@@ -96,7 +136,7 @@ Rerun `arbiter scan src --baseline before.json --fail-on high` after reviewing t
 
 ## How fast is a small Git review?
 
-In a [reproducible benchmark](benches/README.md#git-review-with-one-edited-script) with one edited script and 64 MiB of unchanged Luau, skipping unchanged source reads reduced the median review time from **148 ms to 20 ms**. Both versions returned identical JSON. This measures a synthetic Git change. Full place scans follow a different path.
+In a historical [benchmark](benches/README.md#git-review-with-one-edited-script) with one edited script and 64 MiB of unchanged Luau, skipping unchanged source reads reduced the median review time from **148 ms to 20 ms**. Both versions returned identical JSON. Our [Linux recheck](ENGINEERING-JOURNAL.md#rechecking-history) measured 267.534 → 178.005 ms on the same synthetic Git scenario. Full place scans follow a different path.
 
 ## Limits
 
