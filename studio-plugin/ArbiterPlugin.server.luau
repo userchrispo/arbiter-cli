@@ -30,6 +30,7 @@ local scanBtn = toolbar:CreateButton(
 local optimizationRule: any = nil -- BUNDLE_RULE
 local loadModule: any = nil -- BUNDLE_LOAD
 local latestLoad: any = nil
+local stopProfile: ((string?) -> ())? = nil
 local widgetInfo = DockWidgetPluginGuiInfo.new(
 	Enum.InitialDockState.Float, false, false, 780, 500, 320, 320
 )
@@ -339,9 +340,9 @@ local function layout()
 	box(goalBtn, -103, 347, 103, 32, 1)
 	local bottom = if wide then rowY + rowH else (if empty then rowY + rowH + 155 else lowerY + rowH + 8)
 	footer.Position = UDim2.new(0, 0, 0, bottom)
-	exportBtn.Visible = profileBox.Text ~= ""
+	exportBtn.Visible = not stopProfile and profileBox.Text ~= ""
 	local y = 41
-	loadBtn.Visible = loadModule ~= nil and latestLoad ~= nil
+	loadBtn.Visible = not stopProfile and loadModule ~= nil and latestLoad ~= nil
 	box(exportBtn, 0, 4, -2, 34, 0, 0.31)
 	box(loadBtn, 2, 4, -4, 34, 0.31, 0.38)
 	box(bridgeBtn, 2, 4, -2, 34, 0.69, 0.31)
@@ -361,7 +362,7 @@ if scroll.AbsoluteSize then
 	scroll:GetPropertyChangedSignal("AbsoluteSize"):Connect(layout)
 end
 exportBtn.MouseButton1Click:Connect(function()
-	if profileBox.Text == "" then return end
+	if stopProfile or profileBox.Text == "" then return end
 	exportPanel.Visible = not exportPanel.Visible
 	exportBtn.Text = if exportPanel.Visible then "Hide data" else "Export data"
 	layout()
@@ -371,7 +372,7 @@ exportBtn.MouseButton1Click:Connect(function()
 		profileBox.SelectionStart = 1
 	end
 end)
-local MAX_FRAMES = 1200
+local MIN_FRAMES, MAX_FRAMES = 100, 1200
 local activeToken = ""
 local recordingTrace = false
 
@@ -484,7 +485,7 @@ local function readSaved(): Sample?
 	if not ok or type(sample) ~= "table" then return nil end
 	if sample.context ~= "client" and sample.context ~= "server" and sample.context ~= "run" then return nil end
 	if sample.fps ~= nil and (sample.context ~= "client" or not numberIn(sample.fps, 1 / 600, 1000000)) then return nil end
-	if not numberIn(sample.n, 100, MAX_FRAMES) or sample.n % 1 ~= 0 then return nil end
+	if not numberIn(sample.n, MIN_FRAMES, MAX_FRAMES) or sample.n % 1 ~= 0 then return nil end
 	if not numberIn(sample.worstIndex, 1, sample.n) or sample.worstIndex % 1 ~= 0 then return nil end
 	if not numberIn(sample.over, 0, sample.n) or sample.over % 1 ~= 0 then return nil end
 	if not numberIn(sample.severe, 0, sample.over) or sample.severe % 1 ~= 0 then return nil end
@@ -509,7 +510,6 @@ end
 local target60 = false
 local savedSample = readSaved()
 local currentSample: Sample? = nil
-local stopProfile: ((string?) -> ())? = nil
 
 local function duration(ms: number): string
 	if ms >= 1000 then return string.format("%.2f s", ms / 1000) end
@@ -558,7 +558,9 @@ end
 
 local function refresh(message: string?)
 	aiButton.Visible = not stopProfile
+	-- Only a complete recording replaces the last result. Hide it during a retry.
 	local before, after = savedSample, currentSample
+	if stopProfile then before, after = nil, nil end
 	local sample = after or before
 	if before == after then after = nil end
 	local both = before ~= nil and after ~= nil
@@ -660,9 +662,9 @@ local function refresh(message: string?)
 	end
 	if stopProfile then
 		verdict.Text = "Recording…"
-		profileBtn.Text = "Stop and review"
+		profileBtn.Text = "Cancel"
 		profileBtn.BackgroundColor3 = warm
-		hint.Text = "Repeat your action for at least 100 updates. Recording stops automatically at 1,200."
+		hint.Text = "Keep playing until Stop and review appears."
 	elseif message then
 		hint.Text = message
 		hint.TextColor3 = warm
@@ -671,6 +673,7 @@ local function refresh(message: string?)
 end
 
 goalBtn.MouseButton1Click:Connect(function()
+	if stopProfile then return end
 	target60 = not target60
 	refresh(nil)
 end)
@@ -773,8 +776,9 @@ profileBtn.MouseButton1Click:Connect(function()
 		if not reason and playContext() ~= context then
 			reason = "The playtest view changed. Record again."
 		end
-		if reason or count < 100 then
-			refresh(reason or "That was too short. Record at least 100 updates, then stop.")
+		if reason or count < MIN_FRAMES then
+			local message = reason or "Recording cancelled."
+			refresh(if currentSample then message .. " Last run kept." else message)
 			return
 		end
 		local last = snapshotStats()
@@ -806,10 +810,8 @@ profileBtn.MouseButton1Click:Connect(function()
 		end
 	end
 
-	profileBox.Text = ""
 	exportPanel.Visible = false
 	exportBtn.Text = "Export data"
-	currentSample, latestLoad = nil, nil
 	stopProfile = finish
 	runState = state:Connect(function()
 		finish("Playtest paused or stopped. Record again.")
@@ -833,6 +835,10 @@ profileBtn.MouseButton1Click:Connect(function()
 				-- One unavailable sample invalidates the rate for this run.
 				renderSum = nil
 			end
+		end
+		if count == MIN_FRAMES then
+			profileBtn.Text = "Stop and review"
+			hint.Text = "Finish your action, then stop. Recording ends automatically at 1,200 updates."
 		end
 		if count == MAX_FRAMES then finish(nil) end
 	end)

@@ -211,6 +211,10 @@ if loadModule then
 	for _ = 1, 101 do run.Heartbeat:fire(1/60) end
 	click("Record")
 	assert(latestLoad.checks == 3 and latestLoad.physicsMs.high == 5 and latestLoad.scene.low == 125)
+	click("Record")
+	assert(not control("Work").Visible and not control("Export").Visible)
+	run.Heartbeat:fire(1/60)
+	run.Heartbeat:fire(0/0)
 	click("Work")
 	click("ActivityBack")
 	assert(scroll.Visible and requests == 0 and writeCount == 0)
