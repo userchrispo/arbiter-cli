@@ -21,7 +21,7 @@ local MAX_TRACE_EVENTS = 250
 local toolbar = plugin:CreateToolbar("Arbiter")
 local scanBtn = toolbar:CreateButton(
 	"Arbiter",
-	"Open Arbiter local security workbench, Trace Recorder & Studio patch bridge",
+	"Open the local Heartbeat recorder, Trace Recorder and patch bridge",
 	"rbxassetid://4458901886"
 )
 
@@ -80,6 +80,138 @@ traceBtn.Font = Enum.Font.SourceSansBold
 traceBtn.TextSize = 13
 traceBtn.Text = "Record Phase-1 Playtest Trace"
 traceBtn.Parent = widget
+
+-- Local-only capture. This never calls the bridge or modifies the game.
+local MAX_FRAMES = 1200
+local profileBtn = Instance.new("TextButton")
+profileBtn.Size = UDim2.new(1, -24, 0, 34)
+profileBtn.Position = UDim2.new(0, 12, 0, 186)
+profileBtn.BackgroundColor3 = Color3.fromRGB(15, 118, 110)
+profileBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+profileBtn.Font = Enum.Font.SourceSansBold
+profileBtn.TextSize = 14
+profileBtn.Text = "Record Heartbeat (local)"
+profileBtn.Parent = widget
+
+local profileBox = Instance.new("TextBox")
+profileBox.Size = UDim2.new(1, -24, 0, 34)
+profileBox.Position = UDim2.new(0, 12, 0, 228)
+profileBox.BackgroundColor3 = Color3.fromRGB(39, 39, 42)
+profileBox.TextColor3 = Color3.fromRGB(244, 244, 245)
+profileBox.ClearTextOnFocus = false
+profileBox.TextXAlignment = Enum.TextXAlignment.Left
+profileBox.Font = Enum.Font.Code
+profileBox.TextSize = 12
+profileBox.Text = ""
+profileBox.PlaceholderText = "Playtest first. No pairing needed."
+profileBox.Parent = widget
+
+local function snapshotStats()
+	local ok, snapshot = pcall(function()
+		local stats = game:GetService("Stats")
+		local values = {
+			memory_mb = stats:GetTotalMemoryUsageMb(),
+			instances = stats.InstanceCount,
+			data_receive_kbps = stats.DataReceiveKbps,
+			data_send_kbps = stats.DataSendKbps,
+		}
+		for _, value in pairs(values) do
+			if not (value >= 0 and value < math.huge) then return nil end
+		end
+		return values
+	end)
+	return if ok then snapshot else nil
+end
+
+local function playContext(): string?
+	if not RunService:IsStudio() or not RunService:IsRunning() then return nil end
+	if RunService:IsClient() == RunService:IsServer() then return nil end
+	return if RunService:IsRunMode() then "run" elseif RunService:IsClient() then "client" else "server"
+end
+
+local stopProfile: ((string?) -> ())? = nil
+
+profileBtn.MouseButton1Click:Connect(function()
+	if stopProfile then
+		stopProfile(nil)
+		return
+	end
+	local context = playContext()
+	if not context then
+		statusLabel.Text = " Start or resume a Studio playtest first. No token needed."
+		return
+	end
+	local supported, state = pcall(function()
+		return RunService:GetPropertyChangedSignal("RunState")
+	end)
+	if not supported then
+		statusLabel.Text = " Update Studio to capture RunState changes."
+		return
+	end
+
+	local frames: { number } = table.create(MAX_FRAMES)
+	local start = snapshotStats()
+	local heartbeat: RBXScriptConnection
+	local runState: RBXScriptConnection
+	local count = -1 -- Discard the first interval, which includes setup.
+	local function finish(reason: string?)
+		if stopProfile ~= finish then return end
+		heartbeat:Disconnect()
+		runState:Disconnect()
+		stopProfile = nil
+		profileBtn.Text = "Record Heartbeat (local)"
+		if not reason and playContext() ~= context then
+			reason = " Playtest context changed. Record again."
+		end
+		if reason or count < 100 then
+			statusLabel.Text = reason or " Too short. Record at least 100 frames."
+			return
+		end
+		local ok, complete = pcall(function()
+			local json = HttpService:JSONEncode({
+				schema = "arbiter.heartbeat.v1",
+				context = context,
+				frames_us = frames,
+				start = start,
+				finish = snapshotStats(),
+			})
+			profileBox.Text = json
+			return profileBox.Text == json
+		end)
+		if ok and complete then
+			statusLabel.Text = " " .. count .. " " .. context .. " frames. Select all JSON below and copy to a file before ending Play."
+		else
+			profileBox.Text = ""
+			statusLabel.Text = " Could not export JSON. Try a shorter capture."
+		end
+	end
+
+	profileBox.Text = ""
+	profileBtn.Text = "Stop Heartbeat"
+	statusLabel.Text = " Recording " .. context .. ". Stop after 100 frames or wait for 1,200."
+	stopProfile = finish
+	runState = state:Connect(function()
+		finish(" Playtest paused or stopped. Record again.")
+	end)
+	heartbeat = RunService.Heartbeat:Connect(function(dt: number)
+		if stopProfile ~= finish then return end
+		count += 1
+		if count == 0 then return end
+		local us = math.round(dt * 1000000)
+		if not (us >= 1 and us <= 600000000) then
+			finish(" Invalid interval. Record again.")
+			return
+		end
+		frames[count] = us
+		if count == MAX_FRAMES then finish(nil) end
+	end)
+end)
+
+widget:GetPropertyChangedSignal("Enabled"):Connect(function()
+	if not widget.Enabled and stopProfile then
+		stopProfile(" Workbench closed. Capture cancelled.")
+	end
+end)
 
 local activeToken: string = tokenBox.Text
 local activeRedTeamNonce: string = tostring(plugin:GetSetting("ArbiterRedTeamNonce") or "")
@@ -446,7 +578,7 @@ scanBtn.Click:Connect(function()
 	widget.Enabled = not widget.Enabled
 	if widget.Enabled then
 		if activeToken == "" then
-			statusLabel.Text = " Paste your Arbiter session token & click Pair."
+			statusLabel.Text = " Record Heartbeat during Play. Pair only for the patch and trace bridge."
 		else
 			statusLabel.Text = " [CONNECTED] Listening on 127.0.0.1:49122..."
 			ensurePollLoop()
@@ -496,6 +628,7 @@ local logConn = LogService.MessageOut:Connect(function(message: string, _msgType
 end)
 
 plugin.Unloading:Connect(function()
+	if stopProfile then stopProfile(" Unloading") end
 	polling = false
 	recordingTrace = false
 	clearTraceConns()
