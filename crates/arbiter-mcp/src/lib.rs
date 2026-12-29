@@ -8,7 +8,7 @@ use arbiter_fuzzer::{generate_fuzz_harness_with_mode, FuzzMode};
 use arbiter_patcher::{apply_all_patches, generate_patches};
 use arbiter_taint::{all_rules, scan_project, to_sarif_json};
 use serde_json::{json, Value};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 mod summary;
@@ -22,32 +22,53 @@ pub fn run_stdio_server() -> io::Result<()> {
     };
     let stdin = io::stdin();
     let mut stdout = io::stdout();
+    serve(&mut stdin.lock(), &mut stdout, &mut cache)
+}
 
-    for line in stdin.lock().lines() {
-        let line = line?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+// Current tools accept local paths and options. File contents stay out of the envelope.
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+
+fn frame_error(code: i32, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": null, "error": {"code": code, "message": message}})
+}
+
+fn serve(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    cache: &mut ScanCache,
+) -> io::Result<()> {
+    loop {
+        // Read at most the cap plus a possible LF. Drop the buffer after each
+        // message so a large request does not set the session's working size.
+        let mut frame = Vec::new();
+        let size = input
+            .by_ref()
+            .take((MAX_REQUEST_BYTES + 1) as u64)
+            .read_until(b'\n', &mut frame)?;
+        if size == 0 {
+            return Ok(());
         }
-        let req = match serde_json::from_str::<Value>(trimmed) {
-            Ok(v) => v,
-            Err(err) => {
-                let parse_err = json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("Parse error: {}", err) }
-                });
-                writeln!(stdout, "{}", parse_err)?;
-                stdout.flush()?;
+        let response = if size > MAX_REQUEST_BYTES && !frame.ends_with(b"\n") {
+            // Never interpret a suffix of the rejected frame as another request.
+            input.skip_until(b'\n')?;
+            Some(frame_error(-32000, "MCP request exceeds 1 MiB"))
+        } else if let Ok(line) = std::str::from_utf8(&frame) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
                 continue;
             }
+            match serde_json::from_str::<Value>(trimmed) {
+                Ok(req) => dispatch(&req, cache),
+                Err(err) => Some(frame_error(-32700, &format!("Parse error: {err}"))),
+            }
+        } else {
+            Some(frame_error(-32700, "Parse error: invalid UTF-8"))
         };
-        if let Some(resp) = dispatch(&req, &mut cache) {
-            writeln!(stdout, "{}", resp)?;
-            stdout.flush()?;
+        if let Some(resp) = response {
+            writeln!(output, "{resp}")?;
+            output.flush()?;
         }
     }
-    Ok(())
 }
 
 pub fn handle_request(req: &Value) -> Option<Value> {
@@ -611,5 +632,62 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(denied["result"]["isError"], json!(true));
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use std::io::BufReader;
+
+    const PING: &[u8] = r#"{"jsonrpc":"2.0","id":"🌱","method":"ping"}"#.as_bytes();
+
+    fn replies(input: &[u8], chunk: usize) -> Vec<Value> {
+        let mut output = Vec::new();
+        serve(
+            &mut BufReader::with_capacity(chunk, input),
+            &mut output,
+            &mut ScanCache::default(),
+        )
+        .unwrap();
+        output
+            .as_slice()
+            .lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn rejects_the_whole_oversize_frame_and_resumes_at_the_next_line() {
+        let mut bytes = vec![b' '; MAX_REQUEST_BYTES - PING.len()];
+        bytes.extend_from_slice(PING);
+        bytes.push(b'\n');
+        bytes.extend(vec![b' '; MAX_REQUEST_BYTES + 1]);
+        bytes.extend_from_slice(PING);
+        bytes.extend_from_slice(b"\r\n");
+        bytes.extend_from_slice(PING);
+        bytes.push(b'\n');
+        bytes.extend(vec![b' '; MAX_REQUEST_BYTES + 1]);
+        let out = replies(&bytes, 4093);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0]["id"], "🌱");
+        assert_eq!(out[0], out[2]);
+        assert_eq!(out[1]["error"]["code"], -32000);
+        assert!(out[1]["id"].is_null());
+        assert_eq!(out[1], out[3]);
+    }
+
+    #[test]
+    fn fragmented_utf8_invalid_bytes_and_final_line_are_independent() {
+        let mut bytes = b"\r\n{\"method\":\"notifications/initialized\"}\n\xff\n".to_vec();
+        bytes.extend_from_slice(PING);
+        bytes.extend_from_slice(b"\r\n{");
+        let out = replies(&bytes, 1);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0]["error"]["code"], -32700);
+        assert!(out[0]["id"].is_null());
+        assert_eq!(out[1]["id"], "🌱");
+        assert_eq!(out[2]["error"]["code"], -32700);
+        assert_eq!(replies(PING, 1), [out[1].clone()]);
     }
 }
