@@ -23,6 +23,7 @@ pub(super) fn inspect(source: &str) -> Result<Groups, String> {
     let mut lexer = Lexer::new(source, LuaVersion::new());
     let mut tokens = 0;
     let mut complexity = 0;
+    let mut closers = Vec::new();
     let mut nesting = 0_usize;
     while let Some(token) = lexer.consume() {
         let LexerResult::Ok(t) = token else {
@@ -33,21 +34,35 @@ pub(super) fn inspect(source: &str) -> Result<Groups, String> {
             TokenType::Symbol { symbol } => {
                 use Symbol::*;
                 match symbol {
-                    LeftParen | LeftBracket | LeftBrace | Do | Function | Repeat | If => {
+                    // A completed argument list, table or index cannot add
+                    // depth to the next sibling. Keep counting all operators,
+                    // even across newlines, plus the currently open groups.
+                    LeftParen => closers.push(RightParen),
+                    LeftBracket => closers.push(RightBracket),
+                    LeftBrace => closers.push(RightBrace),
+                    RightParen | RightBracket | RightBrace => {
+                        if closers.pop().as_ref() != Some(symbol) {
+                            return Err(format!(
+                                ":{} (unmatched Luau delimiter)",
+                                t.token().start_position().line()
+                            ));
+                        }
+                    }
+                    Do | Function | Repeat | If => {
                         nesting += 1;
                         complexity += 1;
                     }
-                    RightParen | RightBracket | RightBrace | End | Until => {
+                    End | Until => {
                         nesting = nesting.saturating_sub(1);
                     }
-                    Comma | Dot | Colon | Equal | Local | Semicolon => (),
+                    Comma | Dot | Colon | Equal | Local | Semicolon | True | False | Nil => (),
                     _ => complexity += 1,
                 }
             }
             TokenType::InterpolatedString { .. } => complexity += 1,
             _ => (),
         }
-        if tokens > 65_536 || complexity > 1_024 || nesting > 128 {
+        if tokens > 65_536 || complexity + closers.len() > 1_024 || nesting + closers.len() > 128 {
             return Err(format!(
                 ":{} (candidate exceeds parser complexity limit)",
                 t.token().start_position().line()

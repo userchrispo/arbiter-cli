@@ -212,6 +212,34 @@ fn parser_bounds_handle_recursive_syntax_in_the_cli_process() {
 }
 
 #[test]
+fn flat_calls_release_their_delimiter_budget_but_chains_and_bad_input_still_fail() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("flat.luau");
+    let calls = "draw({palette[1], true, false, nil})\n".repeat(1500);
+    let interpolation = "local x = `nested {render({ inner = `value {f()[1]}` })}`";
+    let chain = "()[1]".repeat(5_000);
+    fs::write(
+        &file,
+        format!("{calls}{interpolation}\nlocal z = f{chain}\n{HOT}"),
+    )
+    .unwrap();
+    let result = report(root, ".");
+    assert_eq!(result["parsed"], 1);
+    assert_eq!(result["groups"], 8);
+
+    for body in [
+        format!("local x = {}1", "f() +\n".repeat(1025)),
+        format!("local x = {}1{}", "f({".repeat(65), "})".repeat(65)),
+        "draw(true)\n".repeat(17000),
+        "draw({])".into(),
+    ] {
+        fs::write(&file, format!("-- RunService Connect\n{body}")).unwrap();
+        assert!(run(root, &[".", "--format", "json"], 2).contains("flat.luau:"));
+    }
+}
+
+#[test]
 fn git_scope_only_analyzes_the_edited_script() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
