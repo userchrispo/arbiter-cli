@@ -18,7 +18,7 @@ This is a **simulated Studio layout with synthetic data**. The illustrated FPS c
 ![Three steps to start. Simulated layout of the bundled plugin.](playtest-start.png)
 
 1. Start **Play** in a development copy. Wait for the scene to load. Press **Record playtest**. Do something repeatable, such as opening the shop, scrolling once and closing it.
-2. Choose **Stop and review** after a few seconds. The first update is skipped. Arbiter needs 100 updates and stops automatically at 1,200. Pausing, closing the panel or stopping Play during recording cancels the measurement. You can also use a single server or Run context.
+2. Wait until **Cancel** changes to **Stop and review**. Finish your action and stop. The first update is skipped. Arbiter needs 100 updates and stops automatically at 1,200. Cancelling a retry keeps the last completed result in the current session. Pausing, closing the panel or stopping Play during recording cancels the measurement. You can also use a single server or Run context.
 3. Choose **Save as Before** while still in Play. This saves one small summary in your local Studio plugin settings. It is shared across places. No script, player name, place identifier, raw capture or endpoint snapshot is in this setting.
 4. Stop Play and make one change. Repeat the same test with the same device, view, graphics settings, warmup and duration. Select **Record again**. The panel compares the two results. It refuses a different [simulation context](https://create.roblox.com/docs/studio/testing-modes). It cannot tell if you changed places, hardware or actions.
 5. Repeat several times. Keep the change only if timing improves consistently and the animation, controls, state and effects still behave correctly. Choose **Clear Before** before switching games or saving a different reference. If a save fails, close extra Studio windows and retry. Studio settings can race across open windows.
@@ -69,12 +69,12 @@ The [optional sampler](https://github.com/userchrispo/arbiter-cli/pull/24) check
 
 ## Ask for an explanation
 
-**Ask AI** works from a recording or an edit preview. Read the question and use **Select question** to copy it into any chat. A direct connection is optional. Pairing checks the code locally. Only **Send question** or **Share question** passes the question to the helper. The dashboard omits source, script paths, game names and player names. Answers cannot apply edits.
+**Ask AI** works from a recording or an edit preview. Read the question and use **Select question** to copy it into any chat. A direct connection is optional. Pairing checks the code locally. Only **Send question** or **Share question** passes the question to the helper. The dashboard omits source, script paths, game names and player names. Questions about an untested edit leave out previous readings. Answers cannot apply edits.
 
 ![Simulated share screen after pairing a local MCP client](playtest-ai.png)
 
-- For **Claude or Google Antigravity**, follow the [MCP setup](https://github.com/userchrispo/arbiter-cli/blob/1e96dbdf34463069308eb56cd3881648957e3353/docs/studio-mcp.md). Ask your app to call `arbiter_pair_studio`. Paste its private code into **Ask AI → Connect**. Choose **Share question**, then ask the app to run `arbiter_read_question`. Read the answer in your app.
-- For **answers in Studio**, use the [desktop helper](https://github.com/userchrispo/arbiter-cli/blob/7680cf33859adc2e4d117b777d72215370ec2018/docs/ai-helper.md). Choose Claude, OpenAI or an installed Ollama model. Keep API keys in the helper. Copy only the temporary code into Studio. Select **Send question** after reviewing the preview.
+- For **Claude or Google Antigravity**, follow the [MCP setup](https://github.com/userchrispo/arbiter-cli/blob/1e96dbdf34463069308eb56cd3881648957e3353/docs/studio-mcp.md). Choose **In Claude or Antigravity** in the helper. Use **Choose settings file** if the optional setup module is installed, or **Copy MCP setup** to add the entry yourself. Restart the app. Ask your app to call `arbiter_pair_studio`. Paste its private code into **Ask AI → Connect**. Choose **Share question**, then ask the app to run `arbiter_read_question`. Read the answer in your app.
+- For **answers in Studio**, use the [desktop helper](https://github.com/userchrispo/arbiter-cli/blob/5e37e0f7c0f8cff27577b23afc17b90f1e209ff7/docs/ai-helper.md). Choose **In Roblox Studio** if prompted. Choose Claude, OpenAI or an installed Ollama model. Keep API keys in the helper. Copy only the temporary code into Studio. Select **Send question** after reviewing the preview.
 - Use a trusted device. The optional local address is `127.0.0.1:49123`. Providers may charge and retain shared text. Keep the code private. Disconnect in Studio and close the helper or ask your app to run `arbiter_disconnect`. No AI tool is needed for comparisons or edits.
 
 ## Optional CLI export
