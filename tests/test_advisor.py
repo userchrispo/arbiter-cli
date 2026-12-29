@@ -43,6 +43,16 @@ class AdviceTests(unittest.TestCase):
         finally:
             c.close()
 
+    def test_misplaced_credentials(self):
+        for provider, key in [("OpenAI", "sk-ant-example"), ("Claude", "sk-svcacct-example"),
+                              ("Claude", "sk-proj-example"), ("OpenAI", self.session.code),
+                              ("Claude", self.session.code)]:
+            with self.assertRaises(ValueError):
+                ai.Advisor(provider, "model", key)
+        for model in ["sk-ant-example", self.session.code, FAKE]:
+            with self.assertRaises(ValueError):
+                ai.Advisor("OpenAI", model, FAKE)
+
     def test_pairing_and_rejection(self):
         with patch.object(self.provider, "ask") as ask:
             self.assertEqual(self.request("/connect", {}), (200, {"provider":"OpenAI", "remaining":ai.LIMIT}))

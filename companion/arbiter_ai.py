@@ -33,7 +33,12 @@ class Advisor:
             raise ValueError("Choose OpenAI, Claude or Ollama.")
         if not re.fullmatch(r"[A-Za-z0-9][a-zA-Z0-9_./:-]{0,99}", model):
             raise ValueError("Enter a model name from your account or installation.")
+        if model.startswith(("sk-", "ARB-")) or (key and key in model):
+            raise ValueError("Enter a model name here. Keep keys and codes out of this field.")
         if provider != "Ollama":
+            if (key.startswith("ARB-") or (provider == "OpenAI" and key.startswith("sk-ant-"))
+                    or (provider == "Claude" and key.startswith(("sk-proj-", "sk-svcacct-")))):
+                raise ValueError("Check your provider. This key or code belongs elsewhere.")
             if not re.fullmatch(r"[!-~]{12,512}", key):
                 raise ValueError("Enter your API key here. Never paste it in Studio.")
         elif key or model.lower().endswith(("-cloud", ":cloud")):
