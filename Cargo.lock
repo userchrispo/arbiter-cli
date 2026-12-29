@@ -86,6 +86,7 @@ dependencies = [
  "arbiter-taint",
  "blake3",
  "clap",
+ "full_moon",
  "serde",
  "serde_json",
  "tempfile",

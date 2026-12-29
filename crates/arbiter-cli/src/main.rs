@@ -2,6 +2,7 @@ mod profile;
 mod baseline;
 mod diff;
 mod guides;
+mod optimize;
 mod review;
 mod scan;
 mod hotspots;
@@ -166,6 +167,8 @@ enum Commands {
         #[arg(default_value = "PetPlaza_Demo.rbxl")]
         out: PathBuf,
     },
+    /// Rank potential per-frame costs in Luau without running or editing the game
+    Optimize(optimize::Optimize),
 }
 
 fn print_json(value: &impl serde::Serialize, compact: bool) -> io::Result<()> {
@@ -546,5 +549,6 @@ fn main() -> ExitCode {
             println!("Created sample place at {}. Use it for a local scan only.", out.display());
             ExitCode::SUCCESS
         }
+        Commands::Optimize(options) => options.run().unwrap_or_else(input_error),
     }
 }

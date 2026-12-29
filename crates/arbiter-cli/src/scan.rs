@@ -154,7 +154,7 @@ pub fn empty_message(is_diff: bool, disabled_only: bool) -> &'static str {
     }
 }
 
-fn load(path: &Path, base: Option<&str>) -> Result<(ProjectGraph, Scope), String> {
+pub(super) fn load(path: &Path, base: Option<&str>) -> Result<(ProjectGraph, Scope), String> {
     if path.is_file()
         && path.file_name().is_some_and(|name| {
             name.to_string_lossy()
