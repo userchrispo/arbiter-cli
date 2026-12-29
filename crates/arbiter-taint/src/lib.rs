@@ -918,6 +918,22 @@ fn check_utf8_datastore(
     }
 }
 
+// The script-wide hint also sees UI names and copy. Discount only the exact
+// words "disclaimer" and "disclaimers", never another hint in the same script.
+// Keep compound reward names such as reclaim, ClaimReward and daily_claim.
+fn has_claim_hint(lower: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    lower.match_indices("claim").any(|(start, hint)| {
+        let Some(left) = lower[..start].strip_suffix("dis") else {
+            return true;
+        };
+        let Some(right) = lower[start + hint.len()..].strip_prefix("er") else {
+            return true;
+        };
+        left.ends_with(word) || right.strip_prefix('s').unwrap_or(right).starts_with(word)
+    })
+}
+
 fn check_race_condition(
     script: &ScriptUnit,
     lines: &[&str],
@@ -926,7 +942,7 @@ fn check_race_condition(
 ) {
     let src = &script.source;
     let low = src.to_ascii_lowercase();
-    let is_trade_or_claim = low.contains("trade") || low.contains("claim") || low.contains("redeem");
+    let is_trade_or_claim = low.contains("trade") || low.contains("redeem") || has_claim_hint(&low);
     let yield_line = lines
         .iter()
         .position(|l| l.contains("task.wait(") || l.contains(":UpdateAsync(") || l.contains(":SetAsync("));
