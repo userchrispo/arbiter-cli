@@ -220,3 +220,29 @@ if loadModule then
 	assert(scroll.Visible and requests == 0 and writeCount == 0)
 	print("Game activity samples and navigation passed.")
 end
+
+-- A proposed change has no measured impact. Do not attach unrelated runs.
+if not run.running then
+	click("Back")
+	run.running = true
+	click("Record")
+	for _ = 1, 101 do run.Heartbeat:fire(1/60) end
+	click("Record")
+end
+click("Save")
+click("Record")
+for _ = 1, 101 do run.Heartbeat:fire(1/30) end
+click("Record")
+local question = control("Question", "TextBox")
+click("AskAI")
+assert(question.Text:find("Before", 1, true) and question.Text:find("After", 1, true))
+click("Return")
+run.running = false
+source = original
+click("Optimize")
+click("Selected")
+click("AskChange")
+assert(question.Text:find("Possible change", 1, true))
+assert(not question.Text:find("Before", 1, true) and not question.Text:find("After", 1, true))
+assert(not question.Text:find("100 updates", 1, true) and requests == 0)
+print("Unrelated playtests excluded from suggested change questions.")

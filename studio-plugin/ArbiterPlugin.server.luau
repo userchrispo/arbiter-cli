@@ -970,11 +970,14 @@ local function attachAdvice()
 	local function open(parent: ScrollingFrame, topic: string?)
 		if stopProfile or not widget.Enabled or page.Visible then return end
 		local text = "Roblox playtest."
-		if savedSample then text ..= describe("Before", savedSample) end
-		if currentSample and currentSample ~= savedSample then
-			text ..= describe(savedSample and "After" or "This run", currentSample)
+		if topic then
+			text ..= " Possible change to test. " .. topic
+		else
+			if savedSample then text ..= describe("Before", savedSample) end
+			if currentSample and currentSample ~= savedSample then
+				text ..= describe(savedSample and "After" or "This run", currentSample)
+			end
 		end
-		if topic then text ..= " Possible change to test. " .. topic end
 		text ..= " Explain what this means and one way to test for smoother play without changing how the game looks or behaves."
 		original, question.Text = text, text
 		origin = parent
