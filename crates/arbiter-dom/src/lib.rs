@@ -13,6 +13,8 @@ pub enum DomError {
     Walk(#[from] walkdir::Error),
     #[error("incomplete scan of {0}: exceeded {1}")]
     Limit(PathBuf, &'static str),
+    #[error("invalid configuration {0:?}: {1}")]
+    Config(PathBuf, String),
     #[error("cannot read {0}: {1}")]
     Read(PathBuf, #[source] std::io::Error),
     #[error("path does not exist: {0}")]
@@ -83,47 +85,8 @@ pub struct ProjectGraph {
     pub config: ArbiterConfig,
 }
 
-pub fn load_arbiter_config(path: &Path) -> ArbiterConfig {
-    let dir = if path.is_dir() {
-        path
-    } else {
-        path.parent().unwrap_or(Path::new("."))
-    };
-    let cfg_path = dir.join("arbiter.toml");
-    let Ok(raw) = fs::read_to_string(&cfg_path) else {
-        return ArbiterConfig::default();
-    };
-    parse_simple_toml(&raw)
-}
-
-fn parse_simple_toml(raw: &str) -> ArbiterConfig {
-    let mut cfg = ArbiterConfig::default();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('#') || trimmed.is_empty() {
-            continue;
-        }
-        if let Some((key, val)) = trimmed.split_once('=') {
-            let key = key.trim();
-            let items: Vec<String> = val
-                .trim()
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .split(',')
-                .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            match key {
-                "sanitizers" | "custom_sanitizers" => cfg.sanitizers.extend(items),
-                "conservation" | "conservation_invariants" => {
-                    cfg.conservation_invariants.extend(items)
-                }
-                _ => {}
-            }
-        }
-    }
-    cfg
-}
+mod config;
+pub use config::{load_arbiter_config, try_load_arbiter_config};
 
 impl ProjectGraph {
     pub fn load(path: &Path) -> Result<Self, DomError> {
@@ -171,7 +134,7 @@ fn load_binary_dom(path: &Path) -> Result<ProjectGraph, DomError> {
         "rbx_binary 3.0.1".to_string(),
         &dom,
     );
-    graph.config = load_arbiter_config(path);
+    graph.config = try_load_arbiter_config(path)?;
     Ok(graph)
 }
 
@@ -187,7 +150,7 @@ fn load_xml_dom(path: &Path) -> Result<ProjectGraph, DomError> {
         "rbx_xml 3.0.1".to_string(),
         &dom,
     );
-    graph.config = load_arbiter_config(path);
+    graph.config = try_load_arbiter_config(path)?;
     Ok(graph)
 }
 
@@ -339,7 +302,7 @@ fn load_single_script(path: &Path) -> Result<ProjectGraph, DomError> {
         blink_files: Vec::new(),
         zap_files: Vec::new(),
         server_authority: false,
-        config: load_arbiter_config(path),
+        config: try_load_arbiter_config(path)?,
     })
 }
 
@@ -445,7 +408,7 @@ fn load_directory(root: &Path, include: &dyn Fn(&Path) -> bool) -> Result<Projec
         blink_files,
         zap_files,
         server_authority: false,
-        config: load_arbiter_config(root),
+        config: try_load_arbiter_config(root)?,
     })
 }
 
