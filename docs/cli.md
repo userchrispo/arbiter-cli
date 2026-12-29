@@ -109,11 +109,25 @@ For an MCP client that accepts an `mcpServers` object, point it at the installed
 
 Ask the editor to run `scan_place` on a saved script, explain a rule and repeat the scan after editing. If the editor uses a cloud model, its own data-sharing settings apply to any results it sends to that model. The CLI's baseline and Markdown options run in the terminal.
 
-A running MCP server can reuse the last `scan_place` result for one Luau file
-with default configuration. It revalidates the path and loads the input on
-every request. It compares the complete graph and format before reuse.
-The session retains at most one document (up to 1 MiB of source) and response
-(up to 256 KiB of text) in memory. Closing the process clears it.
+A running MCP server revalidates the path and reloads the input on every
+request. Try `scan_place` on your source directory, save a script, then call
+`scan_place` and `check_ledger` again on that directory in the same session.
+
+- For a single Luau file with default configuration, `scan_place` can reuse the
+  last response when the full graph and format match. The limits are 1 MiB of
+  source and 256 KiB of response text.
+- For a directory, the two tools share [per-script results](../benches/mcp-edits.md).
+  The server compares BLAKE3 fingerprints of the loaded source and script metadata.
+  Changing the parsed configuration invalidates the entire directory cache.
+  Schema discovery, waiver expiry, report ordering and the ledger run again.
+  The server retains up to 25,000 slots and 256 KiB of encoded findings and
+  handlers in total, with a 16 KiB limit per script. Paths, excerpts and
+  parameters can be sensitive. The directory cache skips scripts flagged
+  by ARB-010. Other entries may still contain private information.
+- Switching between file and directory scans replaces the previous cache.
+  Place and model files always get full analysis. Closing the server drops
+  both caches. Set `ARBITER_MCP_NO_CACHE=1` before starting `arbiter mcp` to
+  disable both. Remove the variable and restart to enable caching again.
 
 ## Auditing exceptions
 
@@ -129,7 +143,7 @@ Use the exact rule ID. A trailing comment applies only to its own line.
 The optional final `expires=YYYY-MM-DD` is inclusive through that UTC date.
 An invalid or expired date keeps the finding visible. Omitting the field
 makes the waiver permanent. Use `--show-waived` for human output or inspect
-`waived_findings` in JSON. The MCP cache skips documents containing directives.
+`waived_findings` in JSON. Single-file MCP response caching skips documents containing directives. Directory scans apply directives to raw findings on each request.
 
 ## Applying fixes
 

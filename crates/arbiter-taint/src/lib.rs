@@ -1,5 +1,7 @@
 use bitflags::bitflags;
-use arbiter_adapters::{discover_remotes, DiscoveredRemote};
+use arbiter_adapters::{
+    append_dom_remotes, discover_schema_remotes, discover_script_remotes, DiscoveredRemote,
+};
 use arbiter_dom::{ExecContext, ProjectGraph, ScriptUnit};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -280,7 +282,10 @@ pub fn all_rules() -> Vec<RuleMetadata> {
     ]
 }
 
+mod directory;
 mod waivers;
+
+pub use directory::DirectoryCache;
 
 pub fn scan_project(graph: &ProjectGraph) -> ScanReport {
     scan_project_with_diff(graph, None, None)
@@ -305,18 +310,35 @@ pub fn scan_project_with_diff(
         selected.remotes.retain(|r| paths.contains(std::path::Path::new(&r.roblox_path)));
         return scan_project_with_diff(&selected, diff_base, None);
     }
-    let remotes = discover_remotes(graph);
+    scan(graph, diff_base, &mut [])
+}
+
+fn scan(
+    graph: &ProjectGraph,
+    diff_base: Option<String>,
+    cache: &mut [Option<directory::Entry>],
+) -> ScanReport {
+    let mut remotes = discover_schema_remotes(graph);
+    let mut budget = directory::MAX_BYTES;
     let today = time::OffsetDateTime::now_utc().date();
     let mut findings = Vec::new();
     let mut waived_findings = Vec::new();
     let mut raw = Vec::new();
-    for script in &graph.scripts {
-        if script.disabled {
-            continue;
+    for (index, script) in graph.scripts.iter().enumerate() {
+        let analyze = |remotes: &mut Vec<DiscoveredRemote>, raw: &mut Vec<Finding>| {
+            discover_script_remotes(std::slice::from_ref(script), remotes);
+            if !script.disabled {
+                analyze_script(script, graph, raw);
+            }
+        };
+        if let Some(slot) = cache.get_mut(index) {
+            directory::reuse(slot, &mut budget, script, &mut remotes, &mut raw, analyze);
+        } else {
+            analyze(&mut remotes, &mut raw);
         }
-        analyze_script(script, graph, &mut raw);
         waivers::apply(&script.source, today, &mut raw, &mut findings, &mut waived_findings);
     }
+    append_dom_remotes(graph, &mut remotes);
 
     findings.sort_by(|a, b| {
         a.severity
