@@ -1,3 +1,4 @@
+mod profile;
 mod baseline;
 mod diff;
 mod guides;
@@ -58,6 +59,8 @@ enum CliRedTeamMode {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Check Studio Heartbeat intervals and compare playtests against a budget
+    Profile(profile::Profile),
     /// Review a script, source directory, place or model without running the game
     Scan(scan::Scan),
     /// Save a snapshot of current findings to compare after an edit
@@ -185,6 +188,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Profile(options) => options.run().unwrap_or_else(input_error),
         Commands::Scan(options) => options.run().unwrap_or_else(input_error),
         Commands::Baseline { path, out } => {
             scan::baseline(&path, out.as_deref()).unwrap_or_else(input_error)
