@@ -188,7 +188,7 @@ local function idle()
 end
 local function start()
 	toggle()
-	assert(run.Heartbeat.callback and state.callback and profileBox.Text == "")
+	assert(run.Heartbeat.callback and state.callback and not exportBtn.Visible)
 	assert(not exportPanel.Visible)
 	run.Heartbeat:fire(0.4) -- setup interval, must be discarded
 end
@@ -257,12 +257,13 @@ for _, mode in ipairs({"server", "run"}) do
 	assert(string.find(profileBox.Text, '"context":"' .. mode .. '"', 1, true))
 	assert(not string.find(profileBox.Text, '"start"', 1, true))
 end
+local lastRun = profileBox.Text
 start()
 for _=1,100 do run.Heartbeat:fire(0.016) end
 run.context = "client"
 toggle()
 idle()
-assert(profileBox.Text == "")
+assert(exportBtn.Visible and profileBox.Text == lastRun)
 services.Stats = metrics
 metrics.DataSendKbps = 0/0
 start()
@@ -364,9 +365,30 @@ assert(writeCount == 2 and setting.p95 == before.p95)
 metrics.FrameTime = 0.016
 record(0.016)
 assert(delta.Text == "+12.5 FPS" and beforeNumber.Text == "50.0 FPS" and nowNumber.Text == "62.5 FPS")
+-- A retry must not destroy the last complete comparison or its export.
+local completeExport = profileBox.Text
+for _, interrupt in ipairs({"cancel", "pause", "invalid"}) do
+	start()
+	assert(not results.Visible and not delta.Visible and not aiButton.Visible)
+	for _ = 1, 99 do run.Heartbeat:fire(0.023) end
+	assert(profileBtn.Text == "Cancel")
+	if interrupt == "cancel" then
+		toggle()
+	elseif interrupt == "invalid" then
+		run.Heartbeat:fire(0/0)
+	else
+		run.Heartbeat:fire(0.023)
+		assert(profileBtn.Text == "Stop and review")
+		state:fire()
+	end
+	idle()
+	assert(delta.Visible and delta.Text == "+12.5 FPS")
+	assert(exportBtn.Visible and profileBox.Text == completeExport)
+	assert(hint.Text:find("Last run kept", 1, true))
+end
 metrics.FrameTime = 0.025
 record(0.016)
-assert(delta.Text == "-10.0 FPS")
+assert(delta.Text == "-10.0 FPS" and profileBox.Text ~= completeExport)
 metrics.FrameTime = 0
 record(0.016)
 assert(not currentSample.fps and not delta.Text:find("FPS", 1, true))
