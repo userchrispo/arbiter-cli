@@ -3,6 +3,7 @@ mod diff;
 mod guides;
 mod review;
 mod scan;
+mod hotspots;
 
 use arbiter_dom::{write_demo_vulnerable_rbxl, ProjectGraph};
 use arbiter_fuzzer::redteam::{
@@ -148,6 +149,8 @@ enum Commands {
         #[arg(long)]
         fail_on_verified: bool,
     },
+    /// Rank sampled CPU costs from a Roblox Script Profiler v2 JSON export
+    Hotspots(hotspots::Hotspots),
     /// Run the JSON-RPC 2.0 MCP server over stdio
     Mcp,
     /// List available checks. Use `arbiter explain <ID>` for help with one rule
@@ -504,6 +507,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
 
+        Commands::Hotspots(options) => options.run().unwrap_or_else(input_error),
         Commands::Mcp => {
             if let Err(e) = arbiter_mcp::run_stdio_server() {
                 eprintln!("mcp error: {}", e);

@@ -1,0 +1,15 @@
+{
+  "Version": 2,
+  "SessionStartTime": 0,
+  "SessionEndTime": 20000,
+  "Categories": [{"Name": "Heartbeat", "NodeId": 1}],
+  "Nodes": [
+    {"TotalDuration": 340000, "FunctionIds": [1, 2], "NodeIds": [2, 3]},
+    {"TotalDuration": 160000},
+    {"TotalDuration": 180000}
+  ],
+  "Functions": [
+    {"Source": "Workspace.Track", "Line": 31, "Name": "updateSigns", "TotalDuration": 160000},
+    {"Source": "Workspace.Track", "Line": 6, "Name": "advance", "TotalDuration": 180000}
+  ]
+}
