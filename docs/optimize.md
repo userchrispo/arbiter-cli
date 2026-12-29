@@ -37,7 +37,7 @@ The command shows at most five script and rule pairs by default. `--limit` accep
 | PERF-007 | task.spawn or task.defer inside a loop body | 2 |
 | PERF-008 | GetAsync on a recognized store | 4 |
 
-Priority is a review heuristic. Add one each for a loop body, a render phase and a recognized receiver. Subtract two inside an `if` branch, where an existing guard may limit the work. The highest priority site represents its group. Equal priority groups sort by path, line and column. Counts indicate source occurrences, never executions.
+Priority is a review heuristic. Add one each for a loop body, a render phase and a recognized receiver. Subtract two inside an `if` branch or the guarded side of a short-circuit expression. Literal true, false and nil conditions exclude some unreachable branches, including false while bodies. The highest priority site represents its group. Equal priority groups sort by path, line and column. Counts indicate source occurrences, never executions.
 
 High confidence applies to the static call shape. Medium confidence indicates that a method name may belong to a custom object. JSON marks guarded or medium-confidence calls as `potential`, and other matches as `high_confidence_static`. Confirm even high-confidence matches in Studio. An existing rate limit, early return, conditional expression or short object lifetime can make the operation harmless. A cached read may involve no network request.
 
@@ -61,7 +61,7 @@ python3 benches/optimize.py target/release/arbiter --before /path/to/arbiter-mai
 
 The workload contains 2,000 scripts. Twenty contain all eight flagged operations in a Heartbeat callback, twenty use unrelated signals, twenty place the same calls outside frame callbacks and the remaining 1,940 are small data modules. The harness checks counts, stable output, ranking and optionally equality of security scan JSON. Tests separately cover each rule, false positives, malformed input, parser guard boundaries, Git selection and saved XML scripts.
 
-On a shared Linux x86-64 cloud machine with Rust 1.101.0, each sample started a new release process against the same warm filesystem. The harness discarded one warmup per command. For 31 runs, `optimize` checked 2,000 scripts, parsed 60 candidates and found the expected 160 groups, showing five in 4,327 JSON bytes. Median wall time was 22.95 ms (population SD 4.22 ms, p95 29.68 ms), median CPU 20.74 ms and median peak RSS 4,556 KiB. Both the reference at `5b60499` and this build returned equal security scan JSON and zero security findings. The reference lacked performance analysis. These timings measure CLI analysis on synthetic sources. They establish neither a speedup over the security scan nor a Roblox runtime benefit.
+On a shared Linux x86-64 cloud machine with Rust 1.101.0, each sample started a new release process against the same warm filesystem. The harness discarded one warmup per command. For 31 runs, `optimize` checked 2,000 scripts, parsed 60 candidates and found the expected 160 groups, showing five in 4,327 JSON bytes. Median wall time was 27.33 ms (population SD 23.37 ms, p95 76.69 ms), median CPU 24.86 ms and median peak RSS 4,464 KiB. Both the reference at `5b60499` and this build returned equal security scan JSON and zero security findings. The reference lacked performance analysis. These timings measure CLI analysis on synthetic sources. They establish neither a speedup over the security scan nor a Roblox runtime benefit.
 
 ## Roblox references
 

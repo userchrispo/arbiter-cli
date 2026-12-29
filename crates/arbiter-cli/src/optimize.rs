@@ -185,7 +185,8 @@ impl Report<'_> {
 
 impl Optimize {
     pub fn run(self) -> Result<ExitCode, String> {
-        let (graph, scope) = scan::load(&self.path, self.diff.as_deref())?;
+        let (graph, scope) =
+            scan::load(&self.path, self.diff.as_deref()).map_err(|error| line(&error))?;
         // full_moon parses recursively. Use a fixed stack for the whole review
         // in addition to the per-candidate guard in analysis::inspect.
         let report = std::thread::scope(|s| {

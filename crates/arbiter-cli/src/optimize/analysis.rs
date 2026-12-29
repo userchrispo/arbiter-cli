@@ -197,6 +197,7 @@ struct Walk {
     functions: Vec<Option<(&'static str, usize)>>,
     loop_bodies: HashSet<*const Block>,
     branches: HashMap<*const Block, bool>,
+    guarded: HashMap<*const Expression, bool>,
     conditional: usize,
     unreachable: usize,
     loops: usize,
@@ -344,7 +345,62 @@ impl Walk {
     }
 }
 
+// Avoid claiming a direct frame path for the unselected side of a literal
+// conditional. For unknown conditions retain the lead with reduced priority.
+fn truth(expr: &Expression) -> Option<bool> {
+    match expr {
+        Expression::Symbol(t) if t.is_symbol(Symbol::False) || t.is_symbol(Symbol::Nil) => {
+            Some(false)
+        }
+        Expression::Symbol(t) if t.is_symbol(Symbol::True) => Some(true),
+        Expression::Parentheses { expression, .. } => truth(expression),
+        _ => None,
+    }
+}
+
 impl Visitor for Walk {
+    fn visit_expression(&mut self, expr: &Expression) {
+        if let Some(&never) = self.guarded.get(&from_ref(expr)) {
+            self.conditional += 1;
+            self.unreachable += usize::from(never);
+        }
+        match expr {
+            Expression::BinaryOperator { lhs, binop, rhs } => {
+                let skip_on = match binop {
+                    BinOp::And(_) => false,
+                    BinOp::Or(_) => true,
+                    _ => return,
+                };
+                self.guarded
+                    .insert(from_ref(rhs.as_ref()), truth(lhs) == Some(skip_on));
+            }
+            Expression::IfExpression(i) => {
+                let condition = truth(i.condition());
+                self.guarded
+                    .insert(from_ref(i.if_expression()), condition == Some(false));
+                let mut taken = condition == Some(true);
+                for branch in i.else_if_expressions().into_iter().flatten() {
+                    self.guarded.insert(from_ref(branch.condition()), taken);
+                    let condition = truth(branch.condition());
+                    self.guarded.insert(
+                        from_ref(branch.expression()),
+                        taken || condition == Some(false),
+                    );
+                    taken |= condition == Some(true);
+                }
+                self.guarded.insert(from_ref(i.else_expression()), taken);
+            }
+            _ => (),
+        }
+    }
+
+    fn visit_expression_end(&mut self, expr: &Expression) {
+        if let Some(never) = self.guarded.remove(&from_ref(expr)) {
+            self.conditional -= 1;
+            self.unreachable -= usize::from(never);
+        }
+    }
+
     fn visit_local_assignment_end(&mut self, a: &LocalAssignment) {
         if self.blocks != 1 || a.names().len() != 1 || a.expressions().len() != 1 {
             return;
@@ -385,21 +441,30 @@ impl Visitor for Walk {
     fn visit_stmt(&mut self, stmt: &Stmt) {
         let block = match stmt {
             Stmt::If(i) => {
-                let impossible = |condition: &Expression| matches!(condition, Expression::Symbol(t) if t.is_symbol(Symbol::False) || t.is_symbol(Symbol::Nil));
+                let condition = truth(i.condition());
                 self.branches
-                    .insert(from_ref(i.block()), impossible(i.condition()));
+                    .insert(from_ref(i.block()), condition == Some(false));
+                let mut taken = condition == Some(true);
                 for branch in i.else_if().into_iter().flatten() {
+                    self.guarded.insert(from_ref(branch.condition()), taken);
+                    let condition = truth(branch.condition());
                     self.branches
-                        .insert(from_ref(branch.block()), impossible(branch.condition()));
+                        .insert(from_ref(branch.block()), taken || condition == Some(false));
+                    taken |= condition == Some(true);
                 }
                 if let Some(b) = i.else_block() {
-                    self.branches.insert(from_ref(b), false);
+                    self.branches.insert(from_ref(b), taken);
                 }
                 return;
             }
             Stmt::NumericFor(f) => f.block(),
             Stmt::GenericFor(f) => f.block(),
-            Stmt::While(f) => f.block(),
+            Stmt::While(f) => {
+                if truth(f.condition()) == Some(false) {
+                    self.branches.insert(from_ref(f.block()), true);
+                }
+                f.block()
+            }
             Stmt::Repeat(f) => f.block(),
             Stmt::FunctionCall(c) => {
                 // A standalone call discards its handle. An assignment may

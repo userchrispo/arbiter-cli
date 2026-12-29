@@ -273,3 +273,27 @@ fn saved_model_reports_instance_paths_and_skips_disabled_scripts() {
     assert_eq!(data["disabled"], 1);
     assert_eq!(data["findings"][0]["path"], "Active");
 }
+
+#[test]
+fn excludes_literal_dead_paths_and_marks_conditional_expressions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("branches.luau"), r#"
+game.RunService.Heartbeat:Connect(function()
+    while (false) do workspace:GetDescendants() end
+    local a = false and workspace:GetDescendants()
+    local b = true or workspace:GetDescendants()
+    local c = if nil then workspace:GetDescendants() elseif true then 1 else workspace:GetDescendants()
+    if true then print(1) elseif workspace:GetDescendants() then print(2) else workspace:GetDescendants() end
+    local d = dirty and workspace:GetDescendants()
+    local e = if ready then Instance.new("Part") else nil
+end)"#).unwrap();
+    let data = report(root, ".");
+    assert_eq!(data["groups"], 2);
+    for row in data["findings"].as_array().unwrap() {
+        assert_eq!(row["sites"], 1);
+        assert_eq!(row["conditional"], true);
+        assert_eq!(row["kind"], "potential");
+    }
+    assert!(!run(root, &["missing\u{1b}[31m.luau"], 2).contains('\u{1b}'));
+}
