@@ -22,9 +22,12 @@ pub(super) fn inspect(source: &str) -> Result<Groups, String> {
     }
     let mut lexer = Lexer::new(source, LuaVersion::new());
     let mut tokens = 0;
-    let mut complexity = 0;
+    let mut operators = 0;
+    let mut span = 0;
     let mut closers = Vec::new();
-    let mut nesting = 0_usize;
+    let mut blocks = 0_usize;
+    let mut max_depth = 0;
+    let mut condition = false;
     while let Some(token) = lexer.consume() {
         let LexerResult::Ok(t) = token else {
             return Err(" (invalid Luau token)".into());
@@ -35,8 +38,7 @@ pub(super) fn inspect(source: &str) -> Result<Groups, String> {
                 use Symbol::*;
                 match symbol {
                     // A completed argument list, table or index cannot add
-                    // depth to the next sibling. Keep counting all operators,
-                    // even across newlines, plus the currently open groups.
+                    // depth to the next sibling. Keep the peak across groups.
                     LeftParen => closers.push(RightParen),
                     LeftBracket => closers.push(RightBracket),
                     LeftBrace => closers.push(RightBrace),
@@ -49,20 +51,37 @@ pub(super) fn inspect(source: &str) -> Result<Groups, String> {
                         }
                     }
                     Do | Function | Repeat | If => {
-                        nesting += 1;
-                        complexity += 1;
+                        blocks += 1;
+                        span += 1;
                     }
                     End | Until => {
-                        nesting = nesting.saturating_sub(1);
+                        blocks = blocks.saturating_sub(1);
                     }
+                    // Preserve the dense-syntax check between declarations.
+                    // Exclude grouped locals and Luau's if/elseif bindings.
+                    // Script-wide operator and depth counters never reset.
+                    Local if closers.is_empty() && !condition => span = 0,
                     Comma | Dot | Colon | Equal | Local | Semicolon | True | False | Nil => (),
-                    _ => complexity += 1,
+                    Then | Else | Return | For | While | In | Break => span += 1,
+                    _ => {
+                        operators += 1;
+                        span += 1;
+                    }
                 }
             }
-            TokenType::InterpolatedString { .. } => complexity += 1,
+            TokenType::InterpolatedString { .. } => {
+                operators += 1;
+                span += 1;
+            }
             _ => (),
         }
-        if tokens > 65_536 || complexity + closers.len() > 1_024 || nesting + closers.len() > 128 {
+        condition = t.is_symbol(Symbol::If) || t.is_symbol(Symbol::ElseIf);
+        max_depth = max_depth.max(blocks + closers.len());
+        if tokens > 65_536
+            || max_depth > 128
+            || operators + max_depth > 1_024
+            || span + closers.len() > 1_024
+        {
             return Err(format!(
                 ":{} (candidate exceeds parser complexity limit)",
                 t.token().start_position().line()

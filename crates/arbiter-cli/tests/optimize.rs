@@ -240,6 +240,49 @@ fn flat_calls_release_their_delimiter_budget_but_chains_and_bad_input_still_fail
 }
 
 #[test]
+fn sibling_declarations_release_syntax_without_resetting_nesting_or_operator_chains() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("helpers.luau");
+    let helpers =
+        "local function helper(x) if x then return x else return nil end end\n".repeat(300);
+    fs::write(&file, format!("{helpers}{HOT}")).unwrap();
+    assert_eq!(report(root, ".")["groups"], 8);
+    for body in [
+        format!(
+            "{}return true {}",
+            "local function f() ".repeat(129),
+            "end ".repeat(129)
+        ),
+        format!(
+            "local v = {}1 local w = {}1",
+            "1+".repeat(512),
+            "1+".repeat(513)
+        ),
+        format!(
+            "{}local v = {}1 {}",
+            "do local x = 1 ".repeat(128),
+            "not ".repeat(897),
+            "end ".repeat(128)
+        ),
+        format!(
+            "local x = {}{}1",
+            "if v then 0 else ".repeat(128),
+            "1+".repeat(641)
+        ),
+        format!(
+            "local x = if v then 0 {}else 0",
+            "elseif local v = f then 0 ".repeat(511)
+        ),
+    ] {
+        fs::write(&file, format!("-- RunService Connect\n{body}")).unwrap();
+        assert!(run(root, &[".", "--format", "json"], 2).contains("complexity limit"));
+    }
+    fs::write(&file, format!("{helpers}{HOT}if true then")).unwrap();
+    assert!(run(root, &[".", "--format", "json"], 2).contains("invalid or unsupported"));
+}
+
+#[test]
 fn git_scope_only_analyzes_the_edited_script() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
