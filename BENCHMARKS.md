@@ -216,3 +216,71 @@ python3 -B benches/bench_advisor.py
 Expected SHA-256 for LF sources is `5409560a33f0b06012d09f1ab6711bc16161fe685fe5a3d84b46c67e3d3e20b0`. Use a graphical session or prefix the unittest line with `xvfb-run -a` to cover the window. Check for skipped tests. The Python setup tests use temporary client settings. The package replay drives Luau callbacks, records the exact bodies and sends them over real loopback to a mock provider helper and a real stdio connector. It verifies the displayed questions and excludes hidden data. It cannot certify native Studio networking or AI app support.
 
 Use one idle CPU for timing if available. Prefix each measured invocation with `taskset -c 2` on hosts where CPU 2 is available. The list, label and hierarchy workloads use 31 alternating pairs. Inspect the control cases and correctness checks before interpreting [timings](PERFORMANCE.md#five-optional-studio-edits).
+
+## Repeat reviews and assistant setup
+
+Use `671e7d34e367ef83d9d2381c1b7a29cd01faee08` for the reference in this section. These examples use Linux, Bash, a clean clone, a Git identity for local test merges, Rust, Python 3.10+ and an available logical CPU. Use a different CPU number if needed. The pinned branches are independent. To test one alone, merge just that revision and run only its checks. To test the combination, work in a disposable local worktree.
+
+```bash
+set -eu
+base=671e7d34e367ef83d9d2381c1b7a29cd01faee08
+git worktree add --detach ../arbiter-control "$base"
+git worktree add --detach ../arbiter-check "$base"
+(cd ../arbiter-control && cargo build --release --bin arbiter --locked --target-dir target)
+cd ../arbiter-check
+while read -r number revision
+do
+    git fetch origin "refs/pull/${number}/head"
+    git merge-base --is-ancestor "$revision" FETCH_HEAD
+    git merge --no-ff --no-edit "$revision" </dev/null
+done <<'REVISIONS'
+29 1bdf96b0dd1fab2a66c3db18d4cf7a5b898cb8ab
+30 e363c249ce10611e5b9fa0be236324755988fd02
+31 2076ebcf8a0f35919fdb391cba3e07c71429bcbd
+32 885c444eb4d3da63421980ed59be46563e0057a5
+REVISIONS
+cargo test --workspace --release --locked --target-dir target
+cargo build --release --locked --bin arbiter --target-dir target
+old=../arbiter-control/target/release/arbiter
+new=target/release/arbiter
+taskset -c 2 python3 benches/repeated_playtests.py "$old" "$new"
+taskset -c 2 python3 benches/brief.py "$new" --before "$old"
+python3 -B -m unittest discover -s tests -p test_studio_build.py
+```
+
+Keep build output separate for every worktree. Reusing a single target directory across checkouts with the same package name and version ran stale integration tests during verification. Use a clean folder if the named tests or options differ from the sources. Stop other builds before collecting timings.
+
+The repeated harness alternates 31 rounds of three pair comparisons with one group report. It checks aggregate equality and 18 previous command outputs. The brief harness rotates formats across 21 launches for each synthetic Git edit. Compare output bytes separately from the time to scan. File names may be present in all formats.
+
+### Check the installer locally
+
+From the same checkout, run `target/release/arbiter skill show`. The following measures the CLI only. The first pair warms the filesystem. Each new install uses a fresh temporary directory, then checks the same directory again. No account or app is needed.
+
+```sh
+python3 - <<'PY'
+from pathlib import Path
+from statistics import median, pstdev
+from subprocess import run
+from tempfile import TemporaryDirectory
+from time import perf_counter_ns
+
+cli = Path('target/release/arbiter').resolve()
+samples = [[], []]
+for n in range(32):
+    with TemporaryDirectory(prefix='Arbiter test 日本語') as directory:
+        for i, prefix in enumerate([b'Installed', b'Already']):
+            start = perf_counter_ns()
+            result = run([cli, 'skill', 'install', 'codex'], cwd=directory, capture_output=True, check=True)
+            ms = (perf_counter_ns() - start) / 1e6
+            assert result.stdout.startswith(prefix)
+            if n:
+                samples[i].append(ms)
+        for name in ['SKILL.md', 'agents/openai.yaml']:
+            installed = Path(directory) / '.agents/skills/arbiter' / name
+            assert installed.read_bytes() == (Path('skills/arbiter') / name).read_bytes()
+for label, values in zip(['fresh', 'matching'], samples):
+    print(label, 'median ms', median(values), 'population SD', pstdev(values))
+PY
+```
+
+For host discovery, use a disposable trusted project. Check the host’s skill list before installing, after installing and after removing only the installed `arbiter` folder. In Codex, reopen a nested folder inside the Git project as a second check. Record the app version. A successful listing tests discovery only.

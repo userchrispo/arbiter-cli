@@ -1,14 +1,14 @@
 # Investigate a slow playtest without changing gameplay
 
-**Start in Studio.** [Install Arbiter locally](https://github.com/userchrispo/arbiter-cli/blob/e29b3d1c016b7aff5d79b1e4787e20b362abd48b/docs/profile.md). No Rust toolchain, pairing or HTTP permission is needed. Record the same short action twice with one edit in between. Select **Save as Before** before leaving the first playtest. A result of **Mixed results** means some indicators moved in opposite directions. Check the tallest bars and replay the action. The 95% mark can improve even if the single worst pause gets longer. Clear the saved summary before changing places.
+**Start in Studio.** [Install Arbiter locally](docs/profile.md). No Rust toolchain, pairing or HTTP permission is needed. Record the same short action twice with one edit in between. Select **Save as Before** before leaving the first playtest. A result of **Mixed results** means some indicators moved in opposite directions. Check the tallest bars and replay the action. The 95% mark can improve even if the single worst pause gets longer. Clear the saved summary before changing places.
 
-The CLI adds three independent entry points. Choose the one that matches the evidence you have. Each command is proposed in a separate pull request. Check `arbiter --help` before use.
+The CLI adds three independent entry points. Choose the one that matches the evidence you have. Check `arbiter --help` before use.
 
 | Starting point | Command | Output |
 | --- | --- | --- |
-| A source edit | [`arbiter optimize src --diff HEAD`](https://github.com/userchrispo/arbiter-cli/pull/6) | Ranked locations where work may run frequently |
-| A reproducible hitch | [`arbiter profile after.json --baseline before.json`](https://github.com/userchrispo/arbiter-cli/pull/5) | Interval distribution, budget violations and the largest hitch |
-| A CPU profile | [`arbiter hotspots after-cpu.json --baseline before-cpu.json --growth`](https://github.com/userchrispo/arbiter-cli/pull/4) | Observed increases per recorded second at matched function locations |
+| A source edit | [`arbiter optimize src --diff HEAD`](docs/optimize.md) | Ranked locations where work may run frequently |
+| A reproducible hitch | [`arbiter profile after.json --baseline before.json`](docs/profile.md) | Interval distribution, budget violations and the largest hitch |
+| A CPU profile | [`arbiter hotspots after-cpu.json --baseline before-cpu.json --growth`](docs/hotspots.md) | Observed increases per recorded second at matched function locations |
 
 None of these commands apply edits. Start with a development copy. Keep the camera path, input sequence, animation speed, graphical quality, test duration, player count, hardware and warmup fixed. Change one variable at a time. Test both client and server when the symptom involves replication.
 
@@ -16,15 +16,15 @@ None of these commands apply edits. Start with a development copy. Keep the came
 
 The dashboard opens as a floating window. Use **Record playtest** in Play mode, then **Stop and review**. Save a reference with **Save as Before**. In a client view, higher FPS usually means smoother motion. If Studio does not supply valid frame data for both runs, compare how quickly 95 in 100 game updates arrived. Smaller times are better. The goal switch moves the dashed line. It cannot change performance.
 
-The [bundled dashboard](https://github.com/userchrispo/arbiter-cli/blob/e29b3d1c016b7aff5d79b1e4787e20b362abd48b/docs/profile.md) checks enabled client scripts. Use the supplied single file or [build your own](BENCHMARKS.md#build-and-check-the-five-rule-kit). Stop Play and keep a saved copy. Choose **Optimize** and **Check scripts**, or select one script in Explorer and choose **Selected script**. The check makes no changes. Use **Next** to review up to 20 matches.
+The full dashboard checks enabled client scripts. The [Studio setup guide](README.md#start-in-studio) explains how to get the full build. The standalone recorder leaves out the edit tools. Stop Play and keep a saved copy. Choose **Optimize** and **Check scripts**, or select one script in Explorer and choose **Selected script**. The check makes no changes. Use **Next** to review up to 20 matches.
 
 | Where to look | Work that can be avoided | What to verify |
 | --- | --- | --- |
-| [Long text labels](https://github.com/userchrispo/arbiter-cli/blob/31a247b72f53a71349f23cd312f0a2eee63e2960/docs/textwork.md) | Adding each line copies all earlier lines. Join the finished rows once. | Compare exact text, trailing spaces and line order. Skip short labels. |
-| [Newest items first](https://github.com/userchrispo/arbiter-cli/blob/87ffdcf9c634661bb9e8df9cdb84ae78cba28897/docs/tablework.md) | Inserting at the front shifts earlier items each time. Build a private list and reverse it once. | Compare each card, item identity, order and click target. |
-| [Empty groups](https://github.com/userchrispo/arbiter-cli/blob/a2db67d51e13c3c465f5f5f931f09f1df97f9aa4/docs/worldwork.md) | Counting every object to learn whether any exist. Stop at the first match. | Check empty, populated, nested, restricted and streamed groups. |
-| [Repeated names and IDs](https://github.com/userchrispo/arbiter-cli/blob/74af394c849fd7508ac9eb075143575076702fea/docs/unique.md) | Searching a growing list for each item. Remember eligible values while building the list. | Check first appearances, duplicates, object identity and extra memory. Skip short lists. |
-| [Object membership](https://github.com/userchrispo/arbiter-cli/pull/18) | Building a list to find one object. Check its parent or ancestors directly. | Move, remove and reparent the object. |
+| [Long text labels](docs/textwork.md) | Adding each line copies all earlier lines. Join the finished rows once. | Compare exact text, trailing spaces and line order. Skip short labels. |
+| [Newest items first](docs/tablework.md) | Inserting at the front shifts earlier items each time. Build a private list and reverse it once. | Compare each card, item identity, order and click target. |
+| [Empty groups](docs/worldwork.md) | Counting every object to learn whether any exist. Stop at the first match. | Check empty, populated, nested, restricted and streamed groups. |
+| [Repeated names and IDs](docs/unique.md) | Searching a growing list for each item. Remember eligible values while building the list. | Check first appearances, duplicates, object identity and extra memory. Skip short lists. |
+| [Object membership](docs/hierarchy-membership.md) | Building a list to find one object. Check its parent or ancestors directly. | Move, remove and reparent the object. |
 
 Each link describes a specific pattern and the cases it declines. These are static opportunities. A match alone gives low confidence about the impact on a frame. Start with a cost you can see in Script Profiler. [Timed synthetic examples](PERFORMANCE.md#five-optional-studio-edits) show how list size can change the outcome. Never edit scripts that depend on special environments or source line numbers.
 
@@ -40,7 +40,7 @@ end
 
 **Why this can matter.** Each check creates a list of all descendants, then searches it. A direct ancestry check needs no temporary list. The replacement guards non-instances, excludes Workspace itself and tests `item:IsDescendantOf(workspace)`. For a direct child the corresponding check compares Parent. This is a high-confidence observation about the work in the source. The runtime benefit depends on frequency, hierarchy size and the game's actual bottleneck.
 
-**Review the proposed condition.** Check that the script already works, uses standard globals and has normal visibility of these objects. Skip uncertain cases. Index consumers, ambiguous bindings and unsupported syntax are excluded. The recognizer cannot validate the whole game. No match means no supported edit here. [Read the recognition limits](https://github.com/userchrispo/arbiter-cli/blob/9838e0d4f498a72d9db2767f0f51e283ac0fae02/docs/hierarchy-membership.md).
+**Review the proposed condition.** Check that the script already works, uses standard globals and has normal visibility of these objects. Skip uncertain cases. Index consumers, ambiguous bindings and unsupported syntax are excluded. The recognizer cannot validate the whole game. No match means no supported edit here. [Read the recognition limits](docs/hierarchy-membership.md).
 
 **Apply this edit** requires a fresh matching source and an available undo recording. Check Studio Script Analysis and test the same route, including objects that were removed, streamed out, nested or reparented. Compare repeated captures and Script Profiler costs. For a regression choose **Restore previous code** while the last backup is available in this plugin session, use Studio Undo or restore the saved copy. Removing the plugin does not undo an applied edit.
 
@@ -57,7 +57,7 @@ end)
 ```
 
 1. Run `arbiter optimize Markers.client.luau`. PERF-004 identifies the hierarchy traversal. Inspect the receiver, filters, call sites and any early return. A match cannot establish its share of CPU time.
-2. Take a local **before** capture of a real, repeatable camera path in Studio. In a build with the profile PR, follow [the plugin setup](https://github.com/userchrispo/arbiter-cli/blob/e29b3d1c016b7aff5d79b1e4787e20b362abd48b/docs/profile.md). Leave the bridge unpaired. Use **Record playtest** and **Stop and review** in a running playtest. Choose **Show JSON** and copy the JSON before ending Play. Record several runs.
+2. Take a local **before** capture of a real, repeatable camera path in Studio. Follow [the plugin setup](docs/profile.md). Leave the bridge unpaired. Use **Record playtest** and **Stop and review** in a running playtest. Choose **Export data** and copy the JSON before ending Play. Record several runs.
 3. In a separate matched run, use Developer Console → ScriptProfiler → Client → Start, replay the path and stop. Export JSON. Run `arbiter hotspots before-cpu.json`. Inspect the high-cost functions and their callers. Confirm rendering or physics work in [MicroProfiler](https://create.roblox.com/docs/performance-optimization/microprofiler). Profilers themselves can change the workload.
 4. If a full enumeration is the measured bottleneck, first investigate a narrower root. A maintained index requires correct initial population, event ordering, reparenting, streaming and cleanup. The [isolated counter experiment](https://github.com/userchrispo/arbiter-cli/pull/10) helps test the tradeoff for **diagnostic counts only**. It cannot supply an ordered list or guarantee immediate consistency.
 5. Review any proposed game edit manually. Compare exact marker visibility, ordering, positions, input timing and animation during motion, teleports, streaming and respawns. Repeat the same recordings. Alternate before and after. Reject the edit if behavior, visual quality or tail latency regresses.
@@ -69,6 +69,17 @@ arbiter hotspots after-cpu.json --baseline before-cpu.json --growth
 ```
 
 The example gate exits 1 when the recorded p95 increases by more than 1 ms. Select a tolerance from repeated unchanged playtests on your devices. A single budget failure is an observation. Repeat the run before calling it a regression. New functions, ambiguous locations and moved lines may be absent from the growth view. Inspect the default list too.
+
+## Check whether the improvement lasts
+
+Use **Export data** for each recording. **Save as Before** keeps only one summary. Record the same action three times per version, including any slow attempts. In a build with `arbiter profile --repeat`, try the [six-file comparison](https://github.com/userchrispo/arbiter-cli/blob/2076ebcf8a0f35919fdb391cba3e07c71429bcbd/docs/repeated-playtests.md). Otherwise inspect each recording separately.
+
+| What you see | How to follow up |
+| --- | --- |
+| The first run looks quicker but the middle run is slower | Repeat unchanged runs to see how much the measurements normally vary. |
+| Most updates arrive sooner but the longest pause gets worse | Find the slow run and replay the action around the reported time in MicroProfiler. |
+| Client FPS goes up but the shop displays different prices | Restore the previous code. An incorrect result rules out the edit. |
+| Script CPU falls but FPS stays flat | Check the frame cap, drawing and physics in the same scene. Avoid further script changes until you know where the time goes. |
 
 ## What the measurements can tell you
 

@@ -141,3 +141,25 @@ The repeat had shared-host noise. The card batches ranged from 11.836 to 120.067
 - The optional activity sampler added 0.04037 ms (0.02321) per 1,200 mock updates. Repeats added 0.04223 and 0.02791 ms. This measures 40 table-backed checks with setup and teardown. It cannot bound engine latency or establish a graphics bottleneck.
 - Separate 100-request tests used real loopback and simulated clients. A synthetic provider reply took 0.4150 ms median (SD 0.5140, p95 0.7375). Sharing and reading through a stdio subprocess took 0.562 ms (1.528, p95 1.330). Repeats took 0.3568 and 0.4584 ms. No live inference, internet delay or Studio UI is included.
 - The static review now charges operators on the most expensive nested group path. The previous guard rejected a 110,518-byte release candidate. It passed in 31.575 ms on the updated branch (SD 4.503 over 31 launches). The final 110,886-byte kit also passed. This extends coverage. Limits can still decline otherwise valid inputs.
+
+## Repeated playtests and assistant reviews
+
+The follow-up used main at `671e7d3` on the shared Linux x86-64 host. Timings below give medians with population standard deviations. The [benchmark instructions](BENCHMARKS.md#repeat-reviews-and-assistant-setup) link the individual revisions.
+
+| Task | Before | After | Interpretation |
+| --- | --- | --- | --- |
+| Summarize six 1,200-update captures, final review build, 31 alternating rounds | 4.848 ms (2.451) | 2.246 ms (1.680) | One process handles all six files. Three earlier CLI pairs needed a Python aggregation step. |
+| Child CPU for the same comparison | 4.228 ms (2.122) | 1.974 ms (1.553) | Excludes Python CPU. All aggregate fields matched. Output fell from 3,074 to 1,047 bytes by omitting individual records. |
+| One Git edit with 65 findings, 21 rounds | 34,422 B compact JSON, 1,336 B Markdown | 442 B brief | All groups and counts kept. One representative location per group. No source lines or waiver text. |
+| Full plugin build, 21 pairs | 52.063 ms (13.433) | 51.099 ms (16.858) | The same 110,886 bytes with one flag. No reliable speed difference. |
+| Project skill installation, 31 fresh projects | No installer | 1.696 ms (0.599) | Matching rerun 1.547 ms (0.816). Two static files. No host startup or model time included. |
+
+The [earlier repeat trial](https://github.com/userchrispo/arbiter-cli/blob/2076ebcf8a0f35919fdb391cba3e07c71429bcbd/docs/repeated-playtests.md) measured 4.315 → 1.793 ms before a help text correction. The host variance makes exact ratios sensitive to scheduling. Both builds compared the same inputs. A single synthetic pair suggested shorter waits, while the middle p95 across three runs increased by 0.9 ms and one delay reached 95 ms. A median can also hide a single stall. Keep the individual recordings.
+
+The [brief format trial](https://github.com/userchrispo/arbiter-cli/blob/1bdf96b0dd1fab2a66c3db18d4cf7a5b898cb8ab/docs/brief.md) measured 8.43 (2.26), 8.63 (11.47) and 9.59 (2.11) ms for compact JSON, Markdown and brief respectively on the 65-match fixture. At 4,001 matches in just two groups the outputs were 2,095,920, 1,346 and 452 bytes. New groups and longer labels increase the summary. The complete scan still runs. These are stdout bytes. No token, billing, RAM or network saving was measured.
+
+### Combined recheck
+
+A separate Linux run combined the four previews before the final skill wording edit. After competing builds stopped, 31 alternating rounds gave **6.491 → 2.545 ms** wall time (SD 1.859 → 1.561) and **5.092 → 1.938 ms** child CPU (SD 1.480 → 1.124). The output sizes and aggregate fields agreed. The 4,001-match test returned the same three byte counts. Its timings were 40.083, 37.977 and 39.801 ms with SD 35.553, 108.805 and 12.960. That spread prevents a useful ranking by scan speed.
+
+The mock recorder exported 1,200 intervals in 7,468 bytes. Across 21 samples its paired callback overhead was 211 ns (SD 97), and the CLI compared the captures in 1.952 ms (SD 0.337) with median peak RSS 3,044 KiB (SD 71). Standalone Luau cannot measure Roblox rendering, event dispatch, Studio permissions or native profiler overhead.
