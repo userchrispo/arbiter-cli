@@ -1,12 +1,12 @@
 # Arbiter data flow
 
-This map describes the pinned main at `5b60499` and the separate [10WH proposals](10WH-LEADERBOARD.md). Check the command's PR or `arbiter --help` for availability in a given build.
+This map covers [main at 671e7d3](https://github.com/userchrispo/arbiter-cli/commit/671e7d34e367ef83d9d2381c1b7a29cd01faee08). The [leaderboard](10WH-LEADERBOARD.md) identifies later changes. Check `arbiter --help` and the relevant subcommand for features in your build.
 
 ```text
 local files or place → arbiter-dom → ProjectGraph
                                        │
                           ┌────────────┴────────────┐
-                   arbiter-adapters           optimize (proposed)
+                   arbiter-adapters           optimize
                    + arbiter-taint            selected Luau ASTs
                           │                         │
                    ScanReport                 ranked static leads
@@ -34,13 +34,13 @@ The last two lanes read separate captures. They share no clock, and their metric
 
 `arbiter-cli` owns new-process execution. Its baseline is a sorted multiset of fingerprints. A duplicate consumes one saved occurrence. Human and Markdown reports summarize findings. JSON can contain source lines. Compact JSON removes formatting. SARIF builds a JSON value in memory.
 
-`arbiter-mcp` is a sequential newline-framed JSON-RPC process. A client can have outstanding requests. The process revalidates paths and loads fresh inputs. Set `ARBITER_MCP_ROOT` to a trusted development directory and grant only the tool access your client needs. The existing single-document response cache skips waiver-bearing files. The proposed directory cache reuses per-script work and rebuilds the global report. Treat responses and in-process excerpts as private. There is no persistent index or file watcher. The separate summary option in #14 runs a fresh scan, sending only count maps and ledger totals on success. #15 caps each request at 1 MiB before the line feed. This covers the input envelope only. Report size and project memory are separate concerns.
+`arbiter-mcp` is a sequential newline-framed JSON-RPC process. A client can have outstanding requests. The process revalidates paths and loads fresh inputs. Set `ARBITER_MCP_ROOT` to a trusted development directory and grant only the tool access your client needs. The existing single-document response cache skips waiver-bearing files. The directory cache reuses per-script work and rebuilds the global report. Treat responses and in-process excerpts as private. There is no persistent index or file watcher. The separate summary option in #14 runs a fresh scan, sending only count maps and ledger totals on success. #15 caps each request at 1 MiB before the line feed. This covers the input envelope only. Report size and project memory are separate concerns.
 
 `arbiter-patcher` generates per-finding or merged proposals. Applying a merged proposal stages adjacent files and rechecks bytes before individual renames. No cross-file transaction or automatic rollback exists. Review changes on a clean branch and keep a backup. Syntax checks do not guarantee equivalent behavior. The performance workflow never invokes patch application. The legacy `arbiter-fuzzer` artifact generator is outside the performance pipeline.
 
 ## Runtime boundaries
 
-The existing plugin's paired trace and editor controls refer to a loopback service on port 49122. This repository does not supply that service. MCP stdio is a different protocol. Leave pairing and legacy automation disabled for profiling. The proposed Heartbeat recorder has a finite lifetime, reads optional Stats snapshots at the endpoints and separately samples client FrameTime, and exports via a text box. It summarizes up to 1,200 intervals after stopping. A comparison needs only one explicitly saved local summary with 24 chart maxima. Clearing it writes a false marker to distinguish deletion from an unavailable setting. A saved bridge token requires manual pairing in each new session. Active tracing or pairing blocks recording. The separate CPU importer accepts Roblox export files directly. Neither requires instrumentation inside a published place.
+The existing plugin's paired trace and editor controls refer to a loopback service on port 49122. This repository does not supply that service. MCP stdio is a different protocol. Leave pairing and legacy automation disabled for profiling. The Heartbeat recorder has a finite lifetime, reads optional Stats snapshots at the endpoints and separately samples client FrameTime, and exports via a text box. It summarizes up to 1,200 intervals after stopping. A comparison needs only one explicitly saved local summary with 24 chart maxima. Clearing it writes a false marker to distinguish deletion from an unavailable setting. A saved bridge token requires manual pairing in each new session. Active tracing or pairing blocks recording. The separate CPU importer accepts Roblox export files directly. Neither requires instrumentation inside a published place.
 
 The rendering estimate uses the reciprocal of mean sampled frame duration. Any missing, failed or invalid read disables the FPS estimate for that recording. The reader validates the optional client-only sum against the interval count. A Heartbeat can miss a rendered frame or sample one twice. Plot bars remain maxima of simulation intervals. The chart and render estimate answer different questions.
 
@@ -61,3 +61,10 @@ The user previews either a timing summary or a proposed edit explanation. The da
 - With a provider, the local helper holds the API key for the session. It contacts a fixed HTTPS endpoint or local Ollama. Ten attempts and a one-hour expiry bound a session. Studio shows a plain text reply. Closing a session cannot recall a submitted request.
 - With a chat app, the read-only MCP connector accepts stdio requests. A pairing tool opens the loopback listener for up to an hour. One explicitly shared question replaces the previous one and expires in ten minutes. Answers stay in the client. Other enabled tools have their own permissions.
 - The optional setup picker reads one selected settings file up to 1 MiB. It refuses conflicting entries and rechecks the snapshot before replacement. A backup and new file can contain unrelated credentials. Use a private folder and close concurrent editors. A final check cannot rule out every race. Repeating the same setup leaves the file unchanged.
+
+## Assistant review and repeated playtests
+
+- [Project skill](https://github.com/userchrispo/arbiter-cli/pull/32). Two embedded files give the host review instructions and display metadata. The installer stages the files under the selected app directory before publishing the folder. It never opens a listener. The host controls tool permissions and the model connection. Read-only instructions cannot enforce filesystem access.
+- [Brief scan](https://github.com/userchrispo/arbiter-cli/pull/29). The CLI projects the existing selected findings into counts and one example per rule, severity and confidence group. Only allowlisted fields are serialized. A path can still disclose a name. Thresholds run across all selected findings, including unlisted locations.
+- [Repeated playtests](https://github.com/userchrispo/arbiter-cli/pull/31). The CLI summarizes one file at a time. Each recording gets one vote in the median, even if its duration differs. Complete render samples are required for each group reporting FPS. Device, camera and action matching remain the developer’s responsibility.
+- [Studio build](https://github.com/userchrispo/arbiter-cli/pull/30). The full builder supplies the same five ordered rules and activity sampler to the existing bundler. The output is one local plugin. The skill and assistant integrations are independent of the recorder.

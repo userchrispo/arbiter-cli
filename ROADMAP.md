@@ -1,6 +1,12 @@
 # What to verify next
 
-The immediate release decision is whether the independent [10WH changes](10WH-LEADERBOARD.md) preserve the reports and help a real editing session. Each can be reviewed or reverted separately. None needs access to a production game.
+The first [10WH changes](10WH-LEADERBOARD.md) landed in main through `671e7d3`. The next release decision depends on native Studio tests with real games. Use development copies and test accounts.
+
+## Before publishing the skill and playtest comparison
+
+1. Test discovery and removal in current Cursor, Antigravity and Claude Code on Windows and macOS. Confirm that Claude Desktop users follow the connector instructions. Check project trust settings and Git line endings. Codex discovery passed on Linux.
+2. Replay a small private project with a developer who has never used Arbiter. Check whether they can distinguish a possible source issue, a measured pause and a confirmed improvement. Test absent commands, no checked scripts and ambiguous CPU locations.
+3. Compare at least three matched runs per build on a desktop and a constrained device. Preserve raw exports locally. Include unchanged controls. Validate the longest pause separately from typical FPS. Inspect differences in visuals, state, input and animation before accepting an edit.
 
 ## Before recommending Studio budgets
 
@@ -19,7 +25,7 @@ The immediate release decision is whether the independent [10WH changes](10WH-LE
 ## Before the next release
 
 - Repeat the [combined checkout](BENCHMARKS.md) at the then-current main. Check policy migration, path-sensitive baseline changes, the MCP request cap and session pairing. Never reclassify changed diagnostic output as a performance win.
-- Decide whether the summary projection can use the same raw directory analysis as a full request when both branches land. Benchmark first request, saved edits, cache pressure and emitted bytes. Ensure privacy and UTC-dependent results still match.
+- Decide whether the summary projection can use the same raw directory analysis as a full request now that both paths are available. Benchmark first request, saved edits, cache pressure and emitted bytes. Ensure privacy and UTC-dependent results still match.
 - ARB-003 still uses script-wide keywords and yield sites. It cannot establish a specific interleaving or a numeric concurrency multiplier. Review the existing message and calibrate scope before making handler-level assertions. Downstream tools can depend on the existing text.
 
 ## Next engineering experiments
