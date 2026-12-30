@@ -11,9 +11,13 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 fn scan(dir: &Path, args: &[&str], code: i32) -> Value {
+    scan_as(dir, "json", args, code)
+}
+
+fn scan_as(dir: &Path, format: &str, args: &[&str], code: i32) -> Value {
     let out = Command::new(env!("CARGO_BIN_EXE_arbiter"))
         .current_dir(dir)
-        .args(["scan", "--format", "json"])
+        .args(["scan", "--format", format])
         .args(args)
         .output()
         .unwrap();
@@ -167,4 +171,136 @@ fn trailing_waiver_does_not_suppress_next_line_or_similar_filename() {
     assert_eq!(report["coverage_ledger"]["total_surfaces"], 2);
     assert_eq!(report["coverage_ledger"]["vulnerable"], 1);
     assert_eq!(report["coverage_ledger"]["waived"], 0);
+}
+
+#[test]
+fn brief_groups_selected_findings_and_never_emits_source_or_waiver_reasons() {
+    let tmp = tempfile::tempdir().unwrap();
+    let name = "Notice.server.luau";
+    fs::write(
+        tmp.path().join(name),
+        "Notice:InvokeClient(player, \"PrivateMessage\")\n\
+         local private_variable = require(12345)\nrequire(67890)\n\
+         -- arbiter-ignore ARB-005: private_exception\nrequire(11111)",
+    )
+    .unwrap();
+    let report = scan_as(
+        tmp.path(),
+        "brief",
+        &[
+            name,
+            "--show-code",
+            "--show-waived",
+            "--fail-on",
+            "critical",
+        ],
+        1,
+    );
+    assert_eq!(
+        report,
+        serde_json::json!({
+            "schema": "arbiter.scan.brief.v1", "scope": "full",
+            "checked": 1, "disabled": 0, "waived": 1, "total": 3, "omitted": 1,
+            "baseline": null, "fail_on": "critical", "blocked": 2,
+            "groups": [
+                {"rule_id":"ARB-005","severity":"Critical","confidence":"HighStatic",
+                 "count":2,"path":name,"line":2,"path_truncated":false},
+                {"rule_id":"ARB-007","severity":"High","confidence":"HighStatic",
+                 "count":1,"path":name,"line":1,"path_truncated":false}
+            ]
+        })
+    );
+}
+
+#[test]
+fn brief_distinguishes_empty_diff_from_full_configuration_review() {
+    let tmp = project();
+    let root = tmp.path();
+    let args = ["src", "--diff", "HEAD", "--fail-on", "medium"];
+    let empty = scan_as(root, "brief", &args, 0);
+    assert_eq!(empty["scope"], "changed_files");
+    assert_eq!(empty["checked"], 0);
+    scan_as(
+        root,
+        "brief",
+        &["src", "--diff", "HEAD", "--require-scripts"],
+        2,
+    );
+    fs::write(
+        root.join("src/check.server.luau"),
+        "Event.OnServerEvent:Connect(function(player)\n\
+         if player.Character.Humanoid.WalkSpeed > 16 then warn('fast') end\nend)",
+    )
+    .unwrap();
+    let edited = scan_as(root, "brief", &args, 0);
+    assert_eq!(edited["checked"], 1);
+    assert_eq!(edited["groups"][0]["confidence"], "Advisory");
+    assert_eq!(edited["blocked"], 0);
+    fs::write(root.join("src/arbiter.toml"), "# changed").unwrap();
+    let full = scan_as(root, "brief", &args, 1);
+    assert_eq!(full["scope"], "config_changed");
+    assert_eq!(full["checked"], 3);
+    assert_eq!(full["total"], 2);
+    assert_eq!(full["blocked"], 1);
+}
+
+#[test]
+fn brief_limits_unicode_paths_and_counts_only_new_baseline_matches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let model = root.join("model.rbxmx");
+    let save = |copies| {
+        let name = "雪".repeat(100);
+        let source = "require(12345)\n".repeat(copies);
+        fs::write(
+            &model,
+            format!(
+                r#"<roblox version="4">
+                    <Item class="Script" referent="1"><Properties>
+                      <string name="Name">{name}&#x202E;File</string>
+                      <ProtectedString name="Source">{source}</ProtectedString>
+                    </Properties></Item>
+                    <Item class="Script" referent="2"><Properties>
+                      <bool name="Disabled">true</bool>
+                      <ProtectedString name="Source">require(22222)</ProtectedString>
+                    </Properties></Item>
+                </roblox>"#
+            ),
+        )
+        .unwrap();
+    };
+    save(1);
+    assert!(Command::new(env!("CARGO_BIN_EXE_arbiter"))
+        .current_dir(root)
+        .args(["baseline", "model.rbxmx", "-o", "before.json"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let args = [
+        "model.rbxmx",
+        "--baseline",
+        "before.json",
+        "--fail-on-critical",
+    ];
+    let same = scan_as(root, "brief", &args, 0);
+    assert_eq!(same["checked"], 1);
+    assert_eq!(same["disabled"], 1);
+    assert_eq!(same["total"], 0);
+    assert_eq!(same["groups"], serde_json::json!([]));
+    save(101);
+    let changed = scan_as(root, "brief", &args, 1);
+    assert_eq!(
+        changed["baseline"],
+        serde_json::json!({"unchanged":1,"no_longer_seen":0})
+    );
+    assert_eq!(changed["total"], 100);
+    assert_eq!(changed["blocked"], 100);
+    assert_eq!(changed["omitted"], 99);
+    let group = &changed["groups"][0];
+    assert_eq!(group["line"], 2);
+    assert_eq!(group["path_truncated"], true);
+    let path = group["path"].as_str().unwrap();
+    assert!(path.len() <= 240 && path.ends_with(r"\u{202e}File"));
+    assert!(!path.contains(&root.to_string_lossy().to_string()));
 }
