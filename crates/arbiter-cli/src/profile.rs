@@ -24,8 +24,9 @@ enum Format {
   arbiter profile after.json --budget-ms 33.34 --fail-on-budget --format json
   arbiter profile a1.json --repeat a2.json --baseline b1.json --baseline-repeat b2.json
 
-Repeat mode compares per-run medians and ranges. Use 2 to 30 recordings per
-group, with the same number on both sides. Run CI limits on individual pairs.
+Repeat mode compares median p95 times and ranges across runs. Use 2 to 30
+recordings per group, with the same number on both sides. Run CI limits on
+individual pairs.
 
 Use the Arbiter plugin's local capture during a Studio playtest. Intervals measure
 simulation cadence. Use MicroProfiler to investigate the cause of a slow frame.
