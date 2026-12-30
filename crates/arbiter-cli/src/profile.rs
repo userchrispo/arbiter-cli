@@ -1,4 +1,6 @@
 //! Offline reader for Studio plugin captures. Never execute or edit game code.
+mod repeated;
+
 use crate::review::line;
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -20,6 +22,11 @@ enum Format {
 #[command(after_help = "Example:
   arbiter profile after.json --baseline before.json --max-p95-increase-ms 2
   arbiter profile after.json --budget-ms 33.34 --fail-on-budget --format json
+  arbiter profile a1.json --repeat a2.json --baseline b1.json --baseline-repeat b2.json
+
+Repeat mode compares median p95 times and ranges across runs. Use 2 to 30
+recordings per group, with the same number on both sides. Run CI limits on
+individual pairs.
 
 Use the Arbiter plugin's local capture during a Studio playtest. Intervals measure
 simulation cadence. Use MicroProfiler to investigate the cause of a slow frame.
@@ -30,6 +37,12 @@ pub struct Profile {
     /// Compare a second capture from the same scenario and Studio context
     #[arg(long, value_name = "FILE")]
     baseline: Option<PathBuf>,
+    /// Add another current recording of the same action (repeatable)
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["fail_on_budget", "max_p95_increase_ms"])]
+    repeat: Vec<PathBuf>,
+    /// Add another recording from before the change (repeatable)
+    #[arg(long, value_name = "FILE", requires_all = ["baseline", "repeat"])]
+    baseline_repeat: Vec<PathBuf>,
     /// Heartbeat interval budget in milliseconds
     #[arg(long, default_value = "16.67")]
     budget_ms: f64,
@@ -260,6 +273,9 @@ impl Profile {
             .is_some_and(|v| !(0.0..=600_000.0).contains(&v))
         {
             return Err("--max-p95-increase-ms must be between 0 and 600000".into());
+        }
+        if !self.repeat.is_empty() {
+            return repeated::run(&self);
         }
         let current = summarize(&self.path, self.budget_ms)?;
         let baseline = self
