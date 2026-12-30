@@ -1,3 +1,4 @@
+mod skill;
 mod profile;
 mod baseline;
 mod diff;
@@ -60,6 +61,9 @@ enum CliRedTeamMode {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Preview or install the Arbiter agent skill in the current project
+    #[command(subcommand)]
+    Skill(skill::Skill),
     /// Check Studio Heartbeat intervals and compare playtests against a budget
     Profile(profile::Profile),
     /// Review a script, source directory, place or model without running the game
@@ -191,6 +195,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Skill(command) => command.run().unwrap_or_else(input_error),
         Commands::Profile(options) => options.run().unwrap_or_else(input_error),
         Commands::Scan(options) => options.run().unwrap_or_else(input_error),
         Commands::Baseline { path, out } => {

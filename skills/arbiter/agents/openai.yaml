@@ -1,0 +1,4 @@
+interface:
+  display_name: "Arbiter for Roblox"
+  short_description: "Review Luau and compare Roblox playtests"
+  default_prompt: "Use $arbiter to check my Roblox changes and recommend one repeatable playtest."
