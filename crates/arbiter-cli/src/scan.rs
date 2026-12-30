@@ -1,3 +1,5 @@
+mod brief;
+
 use crate::baseline::{Baseline, Comparison};
 use crate::diff::{self, Scope};
 use crate::{print_json, review};
@@ -42,19 +44,20 @@ enum OutputFormat {
     Json,
     Sarif,
     Markdown,
+    Brief,
 }
 
 #[derive(Args)]
 #[command(after_help = "Examples:
   arbiter scan MyGame.rbxl
-  arbiter scan src --diff HEAD
+  arbiter scan src --diff HEAD --format brief
   arbiter scan src --baseline before.json --fail-on high --format markdown
 
 Exit codes: 0 completed, 1 severity threshold reached, 2 input or output error.")]
 pub struct Scan {
     /// Luau file, source directory, or saved .rbxl, .rbxlx, .rbxm or .rbxmx file
     path: PathBuf,
-    /// Choose terminal output, full JSON, SARIF or a Markdown summary without source lines
+    /// Use brief for grouped JSON without source lines, or markdown for a guided review
     #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
     format: OutputFormat,
     /// Remove JSON/SARIF whitespace for smaller files and pipes
@@ -228,6 +231,7 @@ impl Scan {
             OutputFormat::Sarif => review.sarif(self.compact),
             OutputFormat::Human => review::human(&review),
             OutputFormat::Markdown => review::markdown(&review),
+            OutputFormat::Brief => brief::write(&review),
         }
         .map_err(|e| format!("cannot write scan report: {e}"))?;
         Ok(if review.blocked() {
