@@ -30,7 +30,7 @@ Use the matching example below. Substitute the user's paths. Use `--diff HEAD` o
 | Which functions grew more expensive? | `arbiter hotspots after-cpu.json --baseline before-cpu.json --growth --limit 3 --format json` |
 
 - For scans, prefer `--format brief` when help lists it. Both brief and Markdown omit source lines but include names. Avoid full scan JSON and source excerpts. For a trusted existing scan baseline use `--baseline before.json` instead of a diff. A diff checks whole changed files, so a warning may predate the edit. Report when an arbiter.toml change expanded the review to the full target.
-- Read the report even on exit 0. Zero enabled scripts or an empty diff means no coverage in that scope. Mention omitted groups, skipped inputs or ambiguous matches. Exit 1 can mean a requested threshold failed. Exit 2 means the check failed. Never silently widen a failed or empty check.
+- Read the report even on exit 0. Zero enabled scripts or an empty diff means no coverage in that scope. Brief shows one example per group. Its `omitted` count covers additional matches in those groups. Report those separately from any groups left out by `optimize`, skipped inputs or ambiguous matches. Exit 1 can mean a requested threshold failed. Exit 2 means the check failed. Never silently widen a failed or empty check.
 - For several matched recordings, if profile help lists `--repeat`, append one `--repeat after2.json` and one `--baseline-repeat before2.json` per additional pair. Keep the same scene, action, device, quality, warmup and player count. Report medians and ranges. Describe overlap and outliers.
 
 ## Explain the result
