@@ -8,7 +8,18 @@ This is a **simulated Studio layout with synthetic data**. The illustrated FPS c
 
 ## Install locally
 
-1. Use the bundled **Arbiter.lua** for recording and optional edit review. For the standalone recorder, save [the plugin source](../studio-plugin/ArbiterPlugin.server.luau) as **Arbiter.lua**. The standalone file hides **Optimize**. Use the raw file, with no extra `.txt` extension. Review it before installing. In Studio open **Plugins → Plugins Folder**. Keep that folder open, save your work and close Studio.
+Choose the version you want. Both run locally. Neither needs Rust, an AI account or an API key.
+
+* **Record and compare only.** Open [the recorder](../studio-plugin/ArbiterPlugin.server.luau), choose **Raw** and save it as **Arbiter.lua**. This version hides **Optimize** and **Game activity**.
+* **Record, compare and review edits.** Use the full **Arbiter.lua** if you already have it. To build it yourself, open a terminal in the trusted repository folder and run the command below with Python 3.9 or newer. On Windows replace `python3` with `py -3`.
+
+```sh
+python3 studio-plugin/build.py --full --output ../Arbiter.lua
+```
+
+The file appears one folder above the repository. The command refuses to overwrite a file. If a previous copy exists, move it somewhere safe or choose another output name ending in `.lua`. Keep the output outside the game and any Rojo source folder.
+
+1. Review the file and check that its name ends in `.lua` with no extra `.txt`. In Studio open **Plugins → Plugins Folder**. Keep that folder open, save your work and close Studio.
 2. Put the single **Arbiter.lua** file directly in that folder. Move an old copy outside the folder before replacing it. Keep the file out of the game, Explorer and any Rojo source directory.
 3. Reopen Studio and choose **Arbiter** on the Plugins toolbar. If the button is missing, check the file extension and local plugin settings. Use an up-to-date Studio build. Roblox documents the [single-script .lua format](https://github.com/Roblox/creator-docs/blob/main/content/en-us/reference/engine/classes/PluginDebugService.yaml#L175-L177) and [an alternative local install](https://create.roblox.com/docs/studio/plugins#save-plugin-script). Use a disposable blank place for that alternative.
 4. Leave **Studio bridge** unpaired. The separate bridge requires a local app and can edit game scripts. It is unnecessary for comparing playtests.
@@ -39,7 +50,7 @@ This is a **simulated Studio layout with synthetic data**. The illustrated FPS c
 
 In the example, every new line copies the old text. Building a list of lines and joining them once can help a long menu open faster. A short label can take longer with the extra list. Check the longest menu for missing rows, spacing and order. Other supported edits build reversed lists without shifting every earlier item, avoid repeated searches for duplicate values, and stop at the first object when checking whether a folder is empty.
 
-Sometimes a script builds an entire list of objects to ask whether one belongs to Workspace. Asking that object directly can save work, especially if the check runs repeatedly. See the [rule and its limits](https://github.com/userchrispo/arbiter-cli/blob/9838e0d4f498a72d9db2767f0f51e283ac0fae02/docs/hierarchy-membership.md). This rule cannot establish how often the code runs. Confirm the cost in Script Profiler.
+Sometimes a script builds an entire list of objects to ask whether one belongs to Workspace. Asking that object directly can save work, especially if the check runs repeatedly. See the [rule and its limits](hierarchy-membership.md). This rule cannot establish how often the code runs. Confirm the cost in Script Profiler.
 
 1. Review the script name, line and full proposed change. Start with a working script using ordinary Roblox functions and unrestricted access to the object. If you are unsure, choose **Back** and ask the script owner. The recognizer cannot compile the entire game in Studio.
 2. **Apply this edit** changes only the displayed block. The plugin rechecks the object, path, mode and exact editor contents before writing. If Studio refuses a permission or the source changed, check the current script and preview it again. Check Studio Script Analysis before playing.
@@ -48,13 +59,20 @@ Sometimes a script builds an entire list of objects to ask whether one belongs t
 
 ### Rebuild the single file
 
-Use Python 3.9+ with a checkout containing #5, #18 and #20–24. The Bash example embeds the reviewed modules with Studio plugin permissions. Use trusted local files only. Leave out unwanted rules or omit the optional activity module. The tests below expect the full set in this order. Existing output files are protected.
+The [full build](#install-locally) includes five review rules in the order shown below and the Game activity sampler. To customize it, list one to eight trusted local rule files in review order and optionally add `--load`. These modules run with plugin permissions. Use only files you have reviewed. Custom selections cannot be mixed with `--full`.
 
-```bash
-rules=(studio-plugin/{HierarchyMembership,TextWork,TableWork,WorldWork,UniqueWork}.luau --load studio-plugin/PlaytestLoad.luau)
-python3 studio-plugin/build.py "${rules[@]}" --output ../Arbiter.lua
+For example, this build reviews only repeated text copying and omits the sampler.
+
+```sh
+python3 studio-plugin/build.py studio-plugin/TextWork.luau --output ../ArbiterText.lua
+```
+
+To verify the full kit, run these checks from the repository root after building it. The Python tests compare the generated file byte for byte with an explicit build. The last two commands need the [Luau CLI](https://github.com/luau-lang/luau) and exercise the plugin with a simulated Studio host.
+
+```sh
+python3 -B -m unittest discover -s tests -p test_studio_build.py
 luau-compile -O2 --null ../Arbiter.lua
-python3 benches/review.py "${rules[@]}" --luau /path/to/luau
+python3 benches/review.py studio-plugin/HierarchyMembership.luau studio-plugin/TextWork.luau studio-plugin/TableWork.luau studio-plugin/WorldWork.luau studio-plugin/UniqueWork.luau --load studio-plugin/PlaytestLoad.luau --luau luau
 ```
 
 The full check asks Studio for BaseScript descendants once. Studio materializes that list. Arbiter then considers up to 512 entries and reads up to 4 MiB of accepted source (128 KiB per script). It yields between groups of scripts. It skips disabled or sandboxed targets, inaccessible source, unsupported code, and paths or lines that cannot fit in review. Select one script to bypass an early stop. No background scan runs.
@@ -65,7 +83,7 @@ If a recording includes these readings, choose **Game activity**. How long did p
 
 ![Simulated activity ranges in the current playtest](playtest-activity.png)
 
-The [optional sampler](https://github.com/userchrispo/arbiter-cli/pull/24) checks five client properties every 30 accepted updates. It keeps ranges for up to 40 checks and hides unavailable fields. It can miss a brief pause. Neither the saved Before nor the JSON export includes these ranges.
+The [optional sampler](playtest-load.md) checks five client properties every 30 accepted updates. It keeps ranges for up to 40 checks and hides unavailable fields. It can miss a brief pause. Neither the saved Before nor the JSON export includes these ranges.
 
 ## Ask for an explanation
 
@@ -73,8 +91,8 @@ The [optional sampler](https://github.com/userchrispo/arbiter-cli/pull/24) check
 
 ![Simulated share screen after pairing a local MCP client](playtest-ai.png)
 
-- For **Claude or Google Antigravity**, follow the [MCP setup](https://github.com/userchrispo/arbiter-cli/blob/1e96dbdf34463069308eb56cd3881648957e3353/docs/studio-mcp.md). Choose **In Claude or Antigravity** in the helper. Use **Choose settings file** if the optional setup module is installed, or **Copy MCP setup** to add the entry yourself. Restart the app. Ask your app to call `arbiter_pair_studio`. Paste its private code into **Ask AI → Connect**. Choose **Share question**, then ask the app to run `arbiter_read_question`. Read the answer in your app.
-- For **answers in Studio**, use the [desktop helper](https://github.com/userchrispo/arbiter-cli/blob/5e37e0f7c0f8cff27577b23afc17b90f1e209ff7/docs/ai-helper.md). Choose **In Roblox Studio** if prompted. Choose Claude, OpenAI or an installed Ollama model. Keep API keys in the helper. Copy only the temporary code into Studio. Select **Send question** after reviewing the preview.
+- For **Claude or Google Antigravity**, follow the [MCP setup](studio-mcp.md). Choose **In Claude or Antigravity** in the helper. Use **Choose settings file** if the optional setup module is installed, or **Copy MCP setup** to add the entry yourself. Restart the app. Ask your app to call `arbiter_pair_studio`. Paste its private code into **Ask AI → Connect**. Choose **Share question**, then ask the app to run `arbiter_read_question`. Read the answer in your app.
+- For **answers in Studio**, use the [desktop helper](ai-helper.md). Choose **In Roblox Studio** if prompted. Choose Claude, OpenAI or an installed Ollama model. Keep API keys in the helper. Copy only the temporary code into Studio. Select **Send question** after reviewing the preview.
 - Use a trusted device. The optional local address is `127.0.0.1:49123`. Providers may charge and retain shared text. Keep the code private. Disconnect in Studio and close the helper or ask your app to run `arbiter_disconnect`. No AI tool is needed for comparisons or edits.
 
 ## Optional CLI export
