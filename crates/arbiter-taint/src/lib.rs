@@ -428,6 +428,20 @@ pub fn all_rules() -> Vec<RuleMetadata> {
             severity: Severity::High,
             summary: "A client value sets the URL of HttpService:GetAsync, PostAsync or RequestAsync, so a client can send the game's servers' requests to any host or spend the shared HTTP budget.",
         },
+        RuleMetadata {
+            id: "ARB-031",
+            name: "Purchase check not repeated in the receipt",
+            category: "Monetization",
+            severity: Severity::Medium,
+            summary: "A same-script check (blockReason, canBuy) gates PromptProductPurchase but ProcessReceipt grants without running it, so a second prompt or changed state lets a player buy past a one-time or per-period limit.",
+        },
+        RuleMetadata {
+            id: "ARB-032",
+            name: "Timed step ended on the client's word",
+            category: "Economy",
+            severity: Severity::Medium,
+            summary: "A handler for a client message such as CinematicDone or RaceFinished moves the player on without checking how much time has passed, in a script that times the step elsewhere, so a client can send it at once and skip the wait.",
+        },
     ]
 }
 
@@ -735,7 +749,10 @@ fn demote_unlisted_actions(
             };
             let module_of = |_: &str| module.as_deref().and_then(|m| module_source(graph, m));
             if let Some(entries) = gates::resolve_list(&script.source, list, &module_of) {
-                allowed.insert(d.remote.clone(), (list.clone(), entries.into_iter().collect()));
+                allowed.insert(
+                    d.remote.clone(),
+                    (list.clone(), entries.into_iter().collect()),
+                );
             }
         }
     }
@@ -1760,7 +1777,10 @@ fn analyze_script(
                         StructRule::InstanceDistance => "ARB-004/instance",
                         StructRule::DataStorePcall => "ARB-015",
                         StructRule::ClientOutcome => "ARB-019",
-                        StructRule::PromptPurchaseGrant | StructRule::GamePassGrant => continue,
+                        StructRule::TimedStep => "ARB-032",
+                        StructRule::PromptPurchaseGrant
+                        | StructRule::GamePassGrant
+                        | StructRule::ReceiptRecheck => continue,
                     };
                     let mut finding = structural_rule_finding(
                         key,
@@ -1817,6 +1837,17 @@ fn analyze_script(
                 &lines,
                 f.line,
                 None,
+                true,
+            ));
+        }
+        // ARB-031: checks run before the prompt but not in the receipt.
+        for f in structural.iter().flat_map(|s| &s.receipt_rechecks) {
+            findings.push(structural_rule_finding(
+                "ARB-031",
+                &clean_script,
+                &lines,
+                f.line,
+                f.method.as_deref(),
                 true,
             ));
         }
@@ -3035,6 +3066,22 @@ fn structural_rule_finding(
             "Call MarketplaceService:UserOwnsGamePassAsync(player.UserId, passId) in a pcall in the handler and grant only when it returns true, and make the grant idempotent (set a flag) so a repeated event changes nothing.",
             vec!["UNVERIFIED_GAMEPASS".into()],
         ),
+        "ARB-031" => (
+            "Purchase check not repeated in the receipt".into(),
+            "Monetization",
+            Severity::Medium,
+            format!("{method} runs before PromptProductPurchase, but ProcessReceipt grants without running it again. A player can open a second prompt, or buy after the state {method} checked has changed, and the receipt grants past the limit."),
+            "Run the same check in the receipt callback before granting. The player has already paid, so when it fails grant a fallback (currency of equal value, or a refund item) and return PurchaseGranted, rather than dropping the purchase.",
+            vec!["UNCHECKED_RECEIPT".into()],
+        ),
+        "ARB-032" => (
+            "Timed step ended on the client's word".into(),
+            "Economy",
+            Severity::Medium,
+            format!("{method} ends a step that this script otherwise times (os.clock, task.delay), but its handler never checks how long the step took. A client can send {method} at once and skip the wait, finishing the step, and whatever it rewards, faster than intended."),
+            "Record on the server when the step started (os.clock()) and ignore, or hold until the minimum time, a completion that arrives too early. Treat the client's message as a hint, not as proof that the time has passed.",
+            vec!["CLIENT_TIMED_STEP".into()],
+        ),
         "ARB-015" => (
             format!("Unguarded DataStore:{method} without pcall"),
             "DataStore",
@@ -4141,7 +4188,11 @@ end)
         // Buy is on the list: full severity. Sell is not: the dispatcher drops it.
         assert_eq!(arb001, vec![(3, Severity::Critical), (6, Severity::Info)]);
         let sell = report.findings.iter().find(|f| f.line == 6).unwrap();
-        assert!(sell.message.starts_with("Unreachable today"), "{}", sell.message);
+        assert!(
+            sell.message.starts_with("Unreachable today"),
+            "{}",
+            sell.message
+        );
         let rows = ledger_rows(&report);
         assert!(rows.contains(&("Intent:Buy".into(), SurfaceStatus::Vulnerable)));
         assert!(!rows.contains(&("Intent:Sell".into(), SurfaceStatus::Vulnerable)));

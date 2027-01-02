@@ -34,9 +34,10 @@ fn membership(e: &Expression, client: &[String], table: &str) -> Option<String> 
     match strip(e) {
         Expression::FunctionCall(call) => {
             let suffixes: Vec<&Suffix> = call.suffixes().collect();
-            let (Some(Suffix::Call(Call::AnonymousCall(a))), head) =
-                (suffixes.last(), &suffixes[..suffixes.len().saturating_sub(1)])
-            else {
+            let (Some(Suffix::Call(Call::AnonymousCall(a))), head) = (
+                suffixes.last(),
+                &suffixes[..suffixes.len().saturating_sub(1)],
+            ) else {
                 return None;
             };
             if callee_text(call.prefix(), head).as_deref() != Some("table.find") {
@@ -148,9 +149,10 @@ fn string_list(e: &Expression) -> Option<Vec<String>> {
         }
         Expression::FunctionCall(call) => {
             let suffixes: Vec<&Suffix> = call.suffixes().collect();
-            let (Some(Suffix::Call(Call::AnonymousCall(a))), head) =
-                (suffixes.last(), &suffixes[..suffixes.len().saturating_sub(1)])
-            else {
+            let (Some(Suffix::Call(Call::AnonymousCall(a))), head) = (
+                suffixes.last(),
+                &suffixes[..suffixes.len().saturating_sub(1)],
+            ) else {
                 return None;
             };
             if callee_text(call.prefix(), head).as_deref() != Some("table.freeze") {
@@ -299,7 +301,11 @@ mod tests {
     fn resolves_local_and_module_lists() {
         let none = |_: &str| None;
         assert_eq!(
-            resolve_list("local ALLOWED = table.freeze({ 'Buy', 'Sell' })\n", "ALLOWED", &none),
+            resolve_list(
+                "local ALLOWED = table.freeze({ 'Buy', 'Sell' })\n",
+                "ALLOWED",
+                &none
+            ),
             Some(vec!["Buy".into(), "Sell".into()])
         );
         assert_eq!(

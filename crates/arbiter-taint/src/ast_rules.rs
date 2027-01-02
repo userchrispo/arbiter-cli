@@ -70,6 +70,12 @@ pub(crate) enum StructRule {
     /// ARB-022, game pass variant: a grant inside `PromptGamePassPurchaseFinished` with
     /// no `UserOwnsGamePassAsync` check.
     GamePassGrant,
+    /// ARB-031: a check that gates `PromptProductPurchase` and that the receipt never
+    /// repeats; `method` names the check.
+    ReceiptRecheck,
+    /// ARB-032: a "done" / "finished" message that ends a timed step with no check of
+    /// the time that has passed; `method` is the message's name.
+    TimedStep,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +112,8 @@ pub(crate) struct StructAnalysis {
     pub purchase: Vec<StructFinding>,
     /// Lines of receipt returns that grant after a failed or unchecked save.
     pub granted_unsaved: Vec<usize>,
+    /// ARB-031 findings, on the receipt callback's registration line.
+    pub receipt_rechecks: Vec<StructFinding>,
 }
 
 /// Parses `src` (the script at `script_path`) and evaluates the structural rules.
@@ -133,8 +141,12 @@ fn analyze_ast(
     registrars: &[Registrar],
 ) -> StructAnalysis {
     let view = index_view_with(ast, script_path, registrars);
+    let code = crate::strip_comments_preserving_lines(src);
     let mut facts = ScriptFacts {
         uses_datastore_service: src.contains("DataStoreService"),
+        timed: ["os.clock()", "tick()", "GetServerTimeNow()", "task.delay("]
+            .iter()
+            .any(|t| code.contains(t)),
         ..ScriptFacts::default()
     };
     facts.block(ast.nodes());
@@ -161,6 +173,9 @@ fn analyze_ast(
             findings.extend(distance(&w.events, anchor_text, anchor));
         }
         findings.extend(datastore_writes(&w.events, &facts));
+        if facts.timed {
+            findings.extend(timed_step(&w.events, anchor_text, &view));
+        }
         match crate::ast_outcome::client_outcome(&view, h) {
             Ok(Some((line, target))) => findings.push(StructFinding {
                 rule: StructRule::ClientOutcome,
@@ -226,6 +241,7 @@ fn analyze_ast(
     }
     granted_unsaved.sort_unstable();
     granted_unsaved.dedup();
+    let receipt_rechecks = receipt_rechecks(&view, &facts);
 
     StructAnalysis {
         handlers_complete,
@@ -233,7 +249,183 @@ fn analyze_ast(
         receipt,
         purchase,
         granted_unsaved,
+        receipt_rechecks,
     }
+}
+
+/// Words of a message that reports the end of a step: `CinematicDone`,
+/// `RaceFinished`, `MinigameComplete`, `SkipIntro`.
+const STEP_END_WORDS: [&str; 8] = [
+    "done",
+    "finish",
+    "finished",
+    "complete",
+    "completed",
+    "end",
+    "ended",
+    "skip",
+];
+
+/// The name in `anchor_text` (an identifier or string literal) that says the client
+/// finished a step.
+fn step_end_name(anchor_text: &str) -> Option<String> {
+    anchor_text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|t| !t.is_empty() && !t.starts_with(|c: char| c.is_ascii_digit()))
+        .find(|t| {
+            let w = words(t);
+            w.len() >= 2 && w.iter().any(|w| STEP_END_WORDS.contains(&w.as_str()))
+        })
+        .map(str::to_string)
+}
+
+/// ARB-032. A handler for a message such as `CinematicDone` that moves the player on
+/// (calls into the game's own functions or changes shared state) but never reads a
+/// clock, in a script that times things elsewhere (`os.clock()`, `task.delay`). The
+/// server then ends the step whenever the client says so: a client can send the
+/// message at once and skip the wait the step was meant to take.
+fn timed_step(events: &[Event], anchor_text: &str, view: &IndexView<'_>) -> Option<StructFinding> {
+    let name = step_end_name(anchor_text)?;
+    let on_path = || events.iter().filter(|e| !e.deferred);
+    let reads_clock = on_path().any(|e| match &e.kind {
+        Kind::Call { name, .. } => matches!(
+            last_segment(name),
+            "clock" | "tick" | "time" | "GetServerTimeNow" | "now"
+        ),
+        Kind::Index(k) => k == "DistributedGameTime",
+        Kind::Condition(roots) => roots.iter().any(|r| {
+            let low = r.to_ascii_lowercase();
+            // `os.clock() - t < MIN`, `tick() >= readyAt`: the roots of a clock read.
+            matches!(r.as_str(), "os" | "tick" | "time" | "DateTime")
+                || low.contains("elapsed")
+                || low.contains("deadline")
+        }),
+        _ => false,
+    });
+    if reads_clock {
+        return None;
+    }
+    let acts = on_path().find(|e| match &e.kind {
+        Kind::Call {
+            name,
+            method: false,
+            ..
+        } => view.functions.contains_key(name.as_str()),
+        Kind::Assign { .. } | Kind::CurrencyUpdate => true,
+        _ => false,
+    })?;
+    Some(StructFinding {
+        rule: StructRule::TimedStep,
+        line: acts.line,
+        method: Some(name),
+        target: None,
+    })
+}
+
+/// Words that name a purchase check: `blockReason`, `canBuy`, `isEligible`,
+/// `checkLimit`, `ownsItem`.
+fn is_check_name(name: &str) -> bool {
+    words(last_segment(name)).iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "block"
+                | "blocked"
+                | "reason"
+                | "can"
+                | "allow"
+                | "allowed"
+                | "eligible"
+                | "eligibility"
+                | "limit"
+                | "limits"
+                | "check"
+                | "verify"
+                | "valid"
+                | "validate"
+                | "owns"
+                | "owned"
+                | "restricted"
+        )
+    })
+}
+
+/// ARB-031. A developer product can be bought again while its prompt is open, from a
+/// second prompt, or after the state the prompt checked has changed; Roblox then calls
+/// `ProcessReceipt` for each purchase. So a same-script check (`blockReason`,
+/// `canBuy`) that a handler runs before `PromptProductPurchase` must run again in the
+/// receipt callback, or one-time and limited products can be bought past their limit.
+fn receipt_rechecks(view: &IndexView<'_>, facts: &ScriptFacts<'_>) -> Vec<StructFinding> {
+    let Some(&(receipt_line, _)) = facts.receipts.first() else {
+        return Vec::new();
+    };
+    let mut in_receipt: HashSet<String> = HashSet::new();
+    for (_, cb) in &facts.receipts {
+        let body = match cb {
+            Callback::Body(b) => Some(*b),
+            Callback::Named(n) => view.functions.get(n).copied(),
+            Callback::Unknown => None,
+        };
+        // An unresolved callback may run any check.
+        let Some(body) = body else {
+            return Vec::new();
+        };
+        let mut w = Walker::new(view);
+        w.body(body);
+        if w.exhausted() {
+            return Vec::new();
+        }
+        for e in &w.events {
+            if let Kind::Call {
+                name,
+                method: false,
+                ..
+            } = &e.kind
+            {
+                in_receipt.insert(last_segment(name).to_string());
+            }
+        }
+    }
+    let mut missing: Vec<String> = Vec::new();
+    for h in &view.handlers {
+        let Some(body) = h.body else { continue };
+        let mut w = Walker::new(view);
+        w.body(body);
+        if w.exhausted() {
+            continue;
+        }
+        let Some(prompt) = w.events.iter().position(|e| {
+            matches!(&e.kind, Kind::Call { name, method: true, .. } if name == "PromptProductPurchase")
+        }) else {
+            continue;
+        };
+        for e in &w.events[..prompt] {
+            let Kind::Call {
+                name,
+                method: false,
+                ..
+            } = &e.kind
+            else {
+                continue;
+            };
+            let short = last_segment(name);
+            if view.functions.contains_key(name.as_str())
+                && is_check_name(name)
+                && !in_receipt.contains(short)
+                && !missing.iter().any(|m| m == short)
+            {
+                missing.push(short.to_string());
+            }
+        }
+    }
+    missing
+        .into_iter()
+        .map(|check| StructFinding {
+            rule: StructRule::ReceiptRecheck,
+            line: receipt_line,
+            method: Some(check),
+            target: None,
+        })
+        .collect()
 }
 
 /// Finds receipt returns that tell Roblox the purchase is done when the save behind it
@@ -665,6 +857,8 @@ struct ScriptFacts<'a> {
     /// Names bound to MemoryStore structures, which share method names with DataStores.
     memorystores: HashSet<String>,
     uses_datastore_service: bool,
+    /// The script reads a clock or schedules a timeout somewhere (ARB-032).
+    timed: bool,
     /// `ProcessReceipt` assignments and declarations and `BindReceiptHandler` calls.
     receipts: Vec<(usize, Callback<'a>)>,
     /// `MarketplaceService.Prompt...PurchaseFinished:Connect(handler)` registrations.
@@ -1349,6 +1543,94 @@ mod tests {
             .filter(|f| f.rule == rule)
             .map(|f| f.line)
             .collect()
+    }
+
+    fn rechecks(src: &str) -> Vec<(usize, String)> {
+        run(src)
+            .receipt_rechecks
+            .iter()
+            .map(|f| (f.line, f.method.clone().unwrap_or_default()))
+            .collect()
+    }
+
+    const SHOP: &str = "local MarketplaceService = game:GetService(\"MarketplaceService\")\n\
+local bought = {}\n\
+local function canBuy(player, id)\n\
+    return not bought[player.UserId .. id]\n\
+end\n\
+local function grant(player, id)\n\
+    bought[player.UserId .. id] = true\n\
+end\n\
+Prompt.OnServerEvent:Connect(function(player, id)\n\
+    if not canBuy(player, id) then return end\n\
+    MarketplaceService:PromptProductPurchase(player, id)\n\
+end)\n";
+
+    #[test]
+    fn receipt_must_repeat_the_check_that_gates_the_prompt() {
+        let unchecked = format!(
+            "{SHOP}MarketplaceService.ProcessReceipt = function(info)\n\
+    local player = game.Players:GetPlayerByUserId(info.PlayerId)\n\
+    grant(player, info.ProductId)\n\
+    return Enum.ProductPurchaseDecision.PurchaseGranted\n\
+end\n"
+        );
+        assert_eq!(rechecks(&unchecked), vec![(13, "canBuy".to_string())]);
+
+        // The receipt runs the same check (here through a helper): nothing to report.
+        let checked = format!(
+            "{SHOP}local function handle(player, id)\n\
+    if canBuy(player, id) then grant(player, id) end\n\
+end\n\
+MarketplaceService.ProcessReceipt = function(info)\n\
+    handle(game.Players:GetPlayerByUserId(info.PlayerId), info.ProductId)\n\
+    return Enum.ProductPurchaseDecision.PurchaseGranted\n\
+end\n"
+        );
+        assert!(rechecks(&checked).is_empty());
+
+        // Game passes can only be bought once, and helpers that are not checks
+        // (logging, lookups) are not expected in the receipt.
+        let pass = "local MarketplaceService = game:GetService(\"MarketplaceService\")\n\
+local function canBuy() return true end\n\
+local function logPrompt() end\n\
+Prompt.OnServerEvent:Connect(function(player, id)\n\
+    logPrompt(player)\n\
+    if canBuy(player, id) then MarketplaceService:PromptGamePassPurchase(player, id) end\n\
+end)\n\
+MarketplaceService.ProcessReceipt = function(info)\n\
+    return Enum.ProductPurchaseDecision.PurchaseGranted\n\
+end\n";
+        assert!(rechecks(pass).is_empty());
+    }
+
+    #[test]
+    fn a_done_message_must_check_the_time_in_a_timed_script() {
+        let skippable = "local started = {}\n\
+Start.OnServerEvent:Connect(function(player)\n\
+    started[player] = os.clock()\n\
+end)\n\
+local function finish(player) end\n\
+CinematicDone.OnServerEvent:Connect(function(player)\n\
+    finish(player)\n\
+end)\n";
+        assert_eq!(hits(skippable, StructRule::TimedStep), vec![7]);
+
+        let checked = skippable.replace(
+            "finish(player)\nend)",
+            "if os.clock() - started[player] < 5 then return end\nfinish(player)\nend)",
+        );
+        assert!(hits(&checked, StructRule::TimedStep).is_empty());
+
+        // A script that times nothing has no step to skip, and a handler that only
+        // returns does nothing a client could speed up.
+        let untimed = skippable.replace("os.clock()", "true");
+        assert!(hits(&untimed, StructRule::TimedStep).is_empty());
+        let noop = "local t = os.clock()\nLevelDone.OnServerEvent:Connect(function(player)\n    return\nend)\n";
+        assert!(hits(noop, StructRule::TimedStep).is_empty());
+        // A one-word name such as Done or End is too vague to call a step.
+        let vague = skippable.replace("CinematicDone", "Done");
+        assert!(hits(&vague, StructRule::TimedStep).is_empty());
     }
 
     #[test]

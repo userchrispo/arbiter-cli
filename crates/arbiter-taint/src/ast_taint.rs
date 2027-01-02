@@ -830,7 +830,9 @@ impl<'a> ScriptIndex<'a> {
             };
             let gate = crate::gates::allow_gate(body.block(), &client, &table).map(|list| {
                 let root = list.split('.').next().unwrap_or(&list);
-                let module = (root != list).then(|| self.imports.get(root).cloned()).flatten();
+                let module = (root != list)
+                    .then(|| self.imports.get(root).cloned())
+                    .flatten();
                 (list, module)
             });
             let remote = site

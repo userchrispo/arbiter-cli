@@ -192,6 +192,18 @@ pub fn guide(id: &str) -> Option<Guide> {
             "Let the client send a key and look the URL up in a server table, or build it from a fixed host.",
             "Send an unexpected URL from a test client and check that the server refuses it without making a request.",
         ),
+        "ARB-031" => (
+            "Check the limit again when the receipt arrives",
+            "A player can open a second prompt, or buy after the thing the prompt checked has changed, so a check made only before the prompt does not hold.",
+            "Run the same check in ProcessReceipt before granting. The player has already paid, so when it fails grant something of equal value and still return PurchaseGranted.",
+            "Open the prompt twice for a one-time product, buy both, and check that the second receipt does not grant the item again.",
+        ),
+        "ARB-032" => (
+            "Time the step on the server",
+            "If the client says when a timed step is over, it can say so at once and skip the wait.",
+            "Record when the step started with os.clock() and ignore a completion that arrives before the minimum time.",
+            "Send the completion right after the step starts from a test client and check that nothing moves on early.",
+        ),
         _ => return None,
     };
     Some(Guide {
