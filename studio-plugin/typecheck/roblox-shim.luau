@@ -116,7 +116,6 @@ type DataModel = {
 		& ((self: DataModel, name: "ProximityPromptService") -> ProximityPromptService)
 		& ((self: DataModel, name: "RunService") -> RunService)
 		& ((self: DataModel, name: "ScriptEditorService") -> ScriptEditorService)
-		& ((self: DataModel, name: "Stats") -> Stats)
 		& ((self: DataModel, name: string) -> Instance),
 	[string]: any,
 };
