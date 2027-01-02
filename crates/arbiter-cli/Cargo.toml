@@ -15,7 +15,9 @@ arbiter-mcp = { path = "../arbiter-mcp" }
 arbiter-patcher = { path = "../arbiter-patcher" }
 arbiter-runtime = { path = "../arbiter-runtime" }
 arbiter-taint = { path = "../arbiter-taint" }
+blake3 = "1.8"
 clap.workspace = true
+full_moon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

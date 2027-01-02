@@ -1,3 +1,13 @@
+mod baseline;
+mod confirm;
+mod diff;
+mod guides;
+mod hotspots;
+mod optimize;
+mod profile;
+mod review;
+mod scan;
+
 use arbiter_dom::{cache, write_demo_vulnerable_rbxl, Cache, ProjectGraph};
 use arbiter_fuzzer::redteam::{
     apply_verification_results, export_ci_regressions, generate_redteam_report_with_options,
@@ -9,56 +19,29 @@ use arbiter_patcher::{
     apply_all_patches, generate_merged_patches, generate_patches, generate_review_patches,
     PatchProposal,
 };
-use arbiter_taint::{
-    all_rules, scan_project, scan_project_with_diff, to_sarif_json, today_utc_iso, Confidence,
-    ScanReport, Severity,
-};
+use arbiter_taint::{all_rules, scan_project, today_utc_iso, ScanReport};
 use clap::{Parser, Subcommand, ValueEnum};
-
-mod confirm;
 use serde_json::json;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 #[derive(Parser)]
 #[command(
     name = "arbiter",
     version,
-    about = "Pre-release Roblox exploit scanner, active fuzzer harness generator, lossless Luau patcher, and MCP server."
+    about = "Review Roblox code locally before you publish. Check Luau scripts and saved places, then verify changes in Studio.",
+    after_help = "Getting started:
+  arbiter scan MyGame.rbxl             Review a saved Studio place
+  arbiter scan src --diff HEAD         Check local edits in Git
+  arbiter explain ARB-007              Understand a warning and how to verify a fix
+  arbiter baseline src -o before.json  Save a reference before editing
+  arbiter scan src --baseline before.json --fail-on high"
 )]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
-}
-
-/// Lowest severity that `--fail-on` fails the run for.
-#[derive(Copy, Clone, ValueEnum)]
-enum Threshold {
-    Critical,
-    High,
-    Medium,
-}
-
-impl Threshold {
-    fn includes(self, severity: Severity) -> bool {
-        match self {
-            Self::Critical => severity == Severity::Critical,
-            Self::High => matches!(severity, Severity::Critical | Severity::High),
-            Self::Medium => matches!(
-                severity,
-                Severity::Critical | Severity::High | Severity::Medium
-            ),
-        }
-    }
-}
-
-#[derive(Copy, Clone, ValueEnum)]
-enum OutputFormat {
-    Human,
-    Json,
-    Sarif,
 }
 
 #[derive(Copy, Clone, ValueEnum)]
@@ -80,65 +63,51 @@ enum CliRedTeamMode {
     Collusion,
 }
 
-// Parsed once per run, so a large variant costs nothing; boxing its fields would only
-// hide them from clap. (PathBuf is bigger on Windows, where clippy flags this.)
-#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Commands {
-    /// Scan a .rbxl, .rbxlx, Rojo directory, or .luau script for exploits and backdoors
-    Scan {
-        /// Path to .rbxl/.rbxlx place file, Rojo folder, or .luau script
+    /// Check Studio Heartbeat intervals and compare playtests against a budget
+    Profile(profile::Profile),
+    /// Review a script, source directory, place or model without running the game
+    Scan(scan::Scan),
+    /// Save a snapshot of current findings to compare after an edit
+    Baseline {
+        /// Use the same target for the later scan
         path: PathBuf,
-        /// Output format: human-readable text, a JSON report, or SARIF 2.1.0
-        #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
-        format: OutputFormat,
-        /// Remove JSON/SARIF whitespace for smaller files and pipes
-        #[arg(long)]
-        compact: bool,
-        /// Only report findings in files changed since <base-ref> (git diff blast radius)
-        #[arg(long)]
-        diff: Option<String>,
-        /// Exit 1 for non-advisory findings at or above this severity
-        #[arg(long, value_enum, conflicts_with = "fail_on_critical")]
-        fail_on: Option<Threshold>,
-        /// List each waived finding with its reason and expiry in human output
-        #[arg(long)]
-        show_waived: bool,
-        /// Exit with code 1 when any High-Static or Confirmed Critical finding is detected
-        /// (same as `--fail-on critical`)
-        #[arg(long)]
-        fail_on_critical: bool,
+        /// Create a new JSON file. Without this flag, write JSON to stdout
+        #[arg(short, long, value_name = "FILE")]
+        out: Option<PathBuf>,
     },
-    /// Emit the parser-enforced Coverage Ledger for all discovered client-triggerable surfaces
+    /// Explain a rule and how to check your change in Studio
+    Explain {
+        /// Rule ID from a scan, for example ARB-007
+        id: String,
+    },
+    /// List recognized interactions and whether their scripts have findings
     Ledger {
-        /// Path to .rbxl/.rbxlx place file, Rojo folder, or .luau script
         path: PathBuf,
-        /// Print the ledger as JSON
         #[arg(long)]
         json: bool,
-        /// Exit with code 1 if any attack surface remains Vulnerable or a finding in
-        /// handler-hosting code cannot be attributed to a surface
+        /// Exit 1 if a listed interaction has an unwaived finding in its handler, a
+        /// dispatcher could not be followed, or a finding in handler code belongs to no
+        /// interaction
         #[arg(long)]
         strict: bool,
-        /// Exit with code 1 if any remote, prompt or IDL event has no discovered server
-        /// handler (status NoHandlerFound), i.e. nothing about it was verified
+        /// Exit 1 if any remote, prompt or IDL event has no discovered server handler
+        /// (status NoHandlerFound), i.e. nothing about it was verified
         #[arg(long)]
         require_handlers: bool,
     },
-    /// Preview or apply lossless full_moon-verified Luau patches
+    /// Preview suggested changes to Luau code. Add --apply to write source files
     Patch {
-        /// Path to .rbxl/.rbxlx place file, Rojo folder, or .luau script
         path: PathBuf,
-        /// Write verified patches directly to disk (Rojo / .luau files)
+        /// Write proposed edits to local .lua and .luau files
         #[arg(long)]
         apply: bool,
-        /// Print the patch proposals as JSON
         #[arg(long)]
         json: bool,
     },
     /// Generate a batched Roblox Studio / Open Cloud Luau fuzzer harness
     Fuzz {
-        /// Path to .rbxl/.rbxlx place file, Rojo folder, or .luau script
         path: PathBuf,
         /// Execution runtime: studio (LocalScript Playtest) or open-cloud (server-side)
         #[arg(long, value_enum, default_value_t = CliFuzzMode::Studio)]
@@ -149,15 +118,12 @@ enum Commands {
     },
     /// Run a single-pass combined scan + patch preview + fuzzer synthesis (JSON output)
     Analyze {
-        /// Path to .rbxl/.rbxlx place file, Rojo folder, or .luau script
         path: PathBuf,
-        /// Execution runtime for the generated fuzzer harness
         #[arg(long, value_enum, default_value_t = CliFuzzMode::Studio)]
         mode: CliFuzzMode,
     },
     /// Run Phase-2 deterministic Red-Team attack synthesis from a Studio trace & Coverage Ledger
     Redteam {
-        /// Path to .rbxl/.rbxlx place file, Rojo folder, or .luau script
         path: PathBuf,
         /// Optional Phase-1 Studio Playtest trace.json recorded by ArbiterPlugin
         #[arg(long)]
@@ -174,7 +140,6 @@ enum Commands {
         /// Number of simulated Studio clients (1 for Play Solo, 2 for Local Server collusion)
         #[arg(long, default_value_t = 1)]
         clients: u8,
-        /// Field report format
         #[arg(long, value_enum, default_value_t = RedTeamFormat::Markdown)]
         format: RedTeamFormat,
         /// Optional output path for the Red-Team Field Report (Markdown or JSON)
@@ -226,20 +191,22 @@ enum Commands {
         #[arg(long)]
         fail_on_confirmed: bool,
     },
-    /// Run the JSON-RPC 2.0 MCP server over stdio for Cursor, Claude Code, and Devin
+    /// Rank sampled CPU costs from a Roblox Script Profiler v2 JSON export
+    Hotspots(hotspots::Hotspots),
+    /// Run the JSON-RPC 2.0 MCP server over stdio
     Mcp,
-    /// List all built-in Arbiter exploit detection rules
+    /// List available checks. Use `arbiter explain <ID>` for help with one rule
     Rules {
-        /// Print the rule catalog as JSON
         #[arg(long)]
         json: bool,
     },
-    /// Generate a demo binary .rbxl place file with realistic Roblox vulnerabilities for testing
+    /// Create a sample .rbxl for trying a scan locally
     InitDemo {
-        /// Where to write the demo place file
         #[arg(default_value = "PetPlaza_Demo.rbxl")]
         out: PathBuf,
     },
+    /// Rank potential per-frame costs in Luau without running or editing the game
+    Optimize(optimize::Optimize),
 }
 
 /// Loads a project graph, reporting failures on stderr. Scripts extracted from place
@@ -258,7 +225,7 @@ fn load_graph(path: &Path) -> Option<ProjectGraph> {
 /// `analyze` on unchanged sources share one analysis. The key covers the whole graph
 /// (every script's source, path and context, remotes, IDL files, `arbiter.toml`), the
 /// date (waivers expire) and the Arbiter build.
-fn scan_cached(graph: &ProjectGraph) -> ScanReport {
+pub(crate) fn scan_cached(graph: &ProjectGraph) -> ScanReport {
     let cache = Cache::from_env();
     let key = cache.as_ref().and_then(|_| {
         let graph_json = serde_json::to_vec(graph).ok()?;
@@ -281,155 +248,6 @@ fn scan_cached(graph: &ProjectGraph) -> ScanReport {
     report
 }
 
-/// Files changed since `base_ref` (committed, staged, unstaged and untracked) under the
-/// directory that contains `path`, as absolute paths.
-fn git_changed_files(path: &Path, base_ref: &str) -> Result<Vec<String>, String> {
-    if base_ref.starts_with('-') {
-        return Err("base ref must not start with '-'".into());
-    }
-    let dir = if path.is_dir() {
-        path.to_path_buf()
-    } else {
-        path.parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."))
-    };
-    let run = |args: &[&str]| -> Result<Vec<String>, String> {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(&dir)
-            .output()
-            .map_err(|e| format!("could not run git: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "`git {}` failed: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        // NUL-separated (`-z`), so names with spaces, quotes or newlines arrive as-is.
-        Ok(String::from_utf8_lossy(&out.stdout)
-            .split_terminator('\0')
-            .filter(|s| !s.is_empty())
-            .map(|rel| dir.join(rel).to_string_lossy().into_owned())
-            .collect())
-    };
-    // Check the repository and the ref first, so a typo doesn't surface as raw git
-    // output.
-    let git = |args: &[&str]| {
-        Command::new("git")
-            .args(args)
-            .current_dir(&dir)
-            .output()
-            .map_err(|e| format!("could not run git ({e}); is git installed and on PATH?"))
-    };
-    if !git(&["rev-parse", "--is-inside-work-tree"])?
-        .status
-        .success()
-    {
-        return Err(format!(
-            "{} is not inside a git repository, so there is nothing to compare with",
-            dir.display()
-        ));
-    }
-    let commit = format!("{base_ref}^{{commit}}");
-    if !git(&["rev-parse", "--verify", "--quiet", &commit])?
-        .status
-        .success()
-    {
-        return Err(format!(
-            "`{base_ref}` is not a branch, tag or commit in this repository. Try `main`, `origin/main` or a commit hash; in a shallow clone, fetch the branch first."
-        ));
-    }
-    let mut files = run(&[
-        "diff",
-        "--name-only",
-        "--relative",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-renames",
-        "-z",
-        &commit,
-        "--",
-        ".",
-    ])?;
-    files.extend(run(&[
-        "ls-files",
-        "--others",
-        "--exclude-standard",
-        "-z",
-        "--",
-        ".",
-    ])?);
-    Ok(files)
-}
-
-/// Resolves `--diff` into the changed-file filter passed to the scanner.
-///
-/// Place files (`.rbxl`/`.rbxlx`/...) are a single unit on disk: when the file changed,
-/// every finding in it is in scope (`None`); otherwise none are (`Some(vec![])`).
-fn diff_scope(path: &Path, base_ref: &str) -> Result<Option<Vec<String>>, String> {
-    let changed = git_changed_files(path, base_ref)?;
-    // Configuration changes how every script is judged, so the whole target is in scope.
-    let config_dir = if path.is_dir() {
-        path
-    } else {
-        path.parent().unwrap_or(Path::new("."))
-    };
-    let config = std::fs::canonicalize(config_dir.join("arbiter.toml")).ok();
-    if config.is_some_and(|cfg| {
-        changed
-            .iter()
-            .any(|c| std::fs::canonicalize(c).is_ok_and(|c| c == cfg))
-    }) {
-        eprintln!("--diff {base_ref}: arbiter.toml changed, scanning the entire target");
-        return Ok(None);
-    }
-    let is_source_file = path.is_dir()
-        || matches!(
-            path.extension()
-                .and_then(|e| e.to_str())
-                .map(str::to_ascii_lowercase)
-                .as_deref(),
-            Some("lua" | "luau")
-        );
-    eprintln!(
-        "--diff {base_ref}: {} changed file(s) in scope",
-        changed.len()
-    );
-    if is_source_file {
-        return Ok(Some(changed));
-    }
-    let target = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
-    let place_changed = changed
-        .iter()
-        .any(|c| std::fs::canonicalize(c).is_ok_and(|c| c == target));
-    Ok(if place_changed {
-        None
-    } else {
-        Some(Vec::new())
-    })
-}
-
-/// Scripts whose file is among `changed` (absolute paths from `git_changed_files`).
-fn scripts_in_scope(graph: &arbiter_dom::ProjectGraph, changed: &[String]) -> usize {
-    let changed: Vec<PathBuf> = changed
-        .iter()
-        .map(|c| std::fs::canonicalize(c).unwrap_or_else(|_| PathBuf::from(c)))
-        .collect();
-    graph
-        .scripts
-        .iter()
-        .filter(|s| {
-            s.disk_path.as_ref().is_some_and(|p| {
-                let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-                changed.contains(&p)
-            })
-        })
-        .count()
-}
-
 /// Why a patch for a place file was not written, by the format it was loaded from.
 fn place_patch_hint(source_format: &str) -> &'static str {
     if source_format.starts_with("rbx_xml") {
@@ -441,7 +259,7 @@ fn place_patch_hint(source_format: &str) -> &'static str {
     }
 }
 
-fn print_json(value: &impl serde::Serialize, compact: bool) -> io::Result<()> {
+pub(crate) fn print_json(value: &impl serde::Serialize, compact: bool) -> io::Result<()> {
     let mut out = io::BufWriter::with_capacity(64 * 1024, io::stdout().lock());
     if compact {
         serde_json::to_writer(&mut out, value)?;
@@ -452,141 +270,23 @@ fn print_json(value: &impl serde::Serialize, compact: bool) -> io::Result<()> {
     out.flush()
 }
 
+fn input_error(message: String) -> ExitCode {
+    eprintln!("error: {message}");
+    ExitCode::from(2)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Scan {
-            path,
-            format,
-            compact,
-            diff,
-            fail_on,
-            fail_on_critical,
-            show_waived,
-        } => {
-            let Some(graph) = load_graph(&path) else {
-                return ExitCode::from(2);
-            };
-            let changed_files = match diff.as_deref() {
-                Some(base_ref) => match diff_scope(&path, base_ref) {
-                    Ok(scope) => scope,
-                    Err(e) => {
-                        eprintln!("error: --diff {base_ref}: {e}");
-                        return ExitCode::from(2);
-                    }
-                },
-                None => None,
-            };
-
-            let report = if diff.is_none() {
-                scan_cached(&graph)
-            } else {
-                scan_project_with_diff(&graph, diff, changed_files.as_deref())
-            };
-            match format {
-                OutputFormat::Json => {
-                    print_json(&report, compact).expect("writing JSON to stdout");
-                }
-                OutputFormat::Sarif => {
-                    print_json(&to_sarif_json(&report), compact).expect("writing JSON to stdout");
-                }
-                OutputFormat::Human => {
-                    let scripts = match (&report.diff_base, &changed_files) {
-                        (Some(base), Some(changed)) => format!(
-                            "{} scripts loaded, {} changed since {base}",
-                            report.scripts_scanned,
-                            scripts_in_scope(&graph, changed)
-                        ),
-                        (Some(base), None) => {
-                            format!(
-                                "{} scripts, place changed since {base}",
-                                report.scripts_scanned
-                            )
-                        }
-                        _ => format!("{} scripts", report.scripts_scanned),
-                    };
-                    println!(
-                        "Arbiter scanned {} [{}] ({}, {} surfaces, ServerAuthority={}, waived={})",
-                        report.target_name,
-                        report.source_format,
-                        scripts,
-                        report.coverage_ledger.total_surfaces,
-                        report.server_authority,
-                        report.waived_findings.len()
-                    );
-                    if show_waived {
-                        for w in &report.waived_findings {
-                            println!(
-                                "Waived {} {}:{} (expires {}): {}",
-                                w.rule_id,
-                                w.roblox_path,
-                                w.line,
-                                w.expires.as_deref().unwrap_or("never"),
-                                w.reason
-                            );
-                        }
-                    }
-                    let nothing_changed = matches!(
-                        (&report.diff_base, &changed_files),
-                        (Some(_), Some(changed)) if scripts_in_scope(&graph, changed) == 0
-                    );
-                    if nothing_changed {
-                        println!(
-                            "No scripts changed since {}, so there is nothing to report.",
-                            report.diff_base.as_deref().unwrap_or_default()
-                        );
-                    } else if report.findings.is_empty() {
-                        println!("No vulnerabilities detected.");
-                    } else {
-                        for f in &report.findings {
-                            println!(
-                                "\n[{} | {}] {}  {}:{}",
-                                f.severity.as_str().to_uppercase(),
-                                f.confidence.as_str(),
-                                f.rule_id,
-                                f.roblox_path,
-                                f.line
-                            );
-                            println!("  {}", f.title);
-                            // The message also says why an inline waiver did not apply.
-                            println!("  why:  {}", f.message);
-                            println!("  code: {}", f.code_excerpt);
-                            println!("  fix:  {}", f.remediation);
-                        }
-                        println!(
-                            "\nTotal: {} finding(s) | Coverage Ledger: {}/{} safe, {} vulnerable, {} waived, {} without handler{}. Run `arbiter patch {}` to preview fixes.",
-                            report.findings.len(),
-                            report.coverage_ledger.verified_safe,
-                            report.coverage_ledger.total_surfaces,
-                            report.coverage_ledger.vulnerable,
-                            report.coverage_ledger.waived,
-                            report.coverage_ledger.no_handler,
-                            if report.coverage_ledger.dispatcher_unresolved > 0 {
-                                format!(
-                                    ", {} unfollowed dispatcher(s)",
-                                    report.coverage_ledger.dispatcher_unresolved
-                                )
-                            } else {
-                                String::new()
-                            },
-                            path.display()
-                        );
-                    }
-                }
-            }
-
-            let threshold = fail_on.or(fail_on_critical.then_some(Threshold::Critical));
-            if threshold.is_some_and(|level| {
-                report
-                    .findings
-                    .iter()
-                    .any(|f| level.includes(f.severity) && f.confidence != Confidence::Advisory)
-            }) {
-                return ExitCode::from(1);
-            }
-            ExitCode::SUCCESS
+        Commands::Profile(options) => options.run().unwrap_or_else(input_error),
+        Commands::Scan(options) => options.run().unwrap_or_else(input_error),
+        Commands::Baseline { path, out } => {
+            scan::baseline(&path, out.as_deref()).unwrap_or_else(input_error)
         }
+        Commands::Explain { id } => guides::explain(&id)
+            .map(|()| ExitCode::SUCCESS)
+            .unwrap_or_else(input_error),
 
         Commands::Ledger {
             path,
@@ -948,6 +648,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
 
+        Commands::Hotspots(options) => options.run().unwrap_or_else(input_error),
         Commands::Mcp => {
             if let Err(e) = arbiter_mcp::run_stdio_server() {
                 eprintln!("mcp error: {}", e);
@@ -963,11 +664,11 @@ fn main() -> ExitCode {
             } else {
                 for r in rules {
                     println!(
-                        "{:<7} {:<8} {:<13} {}",
+                        "{:<7} {:<8} {:<15} {}",
                         r.id,
                         r.severity.as_str(),
                         r.category,
-                        r.name
+                        guides::guide(r.id).map_or(r.name, |g| g.title)
                     );
                 }
             }
@@ -1011,8 +712,12 @@ fn main() -> ExitCode {
                 eprintln!("error: {}", e);
                 return ExitCode::from(2);
             }
-            println!("Created demo vulnerable place file: {}", out.display());
+            println!(
+                "Created sample place at {}. Use it for a local scan only.",
+                out.display()
+            );
             ExitCode::SUCCESS
         }
+        Commands::Optimize(options) => options.run().unwrap_or_else(input_error),
     }
 }

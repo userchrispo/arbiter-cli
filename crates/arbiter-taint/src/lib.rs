@@ -6,8 +6,11 @@ use ast_rules::{Receipt, StructRule};
 use ast_taint::{AstRule, HandlerSpan};
 mod ast_outcome;
 mod ast_rules;
+mod directory;
 mod parse_guard;
 mod waivers;
+
+pub use directory::DirectoryCache;
 
 use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
@@ -2192,6 +2195,22 @@ fn check_utf8_datastore(
     }
 }
 
+// The script-wide hint also sees UI names and copy. Discount only the exact
+// words "disclaimer" and "disclaimers", never another hint in the same script.
+// Keep compound reward names such as reclaim, ClaimReward and daily_claim.
+pub(crate) fn has_claim_hint(lower: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    lower.match_indices("claim").any(|(start, hint)| {
+        let Some(left) = lower[..start].strip_suffix("dis") else {
+            return true;
+        };
+        let Some(right) = lower[start + hint.len()..].strip_prefix("er") else {
+            return true;
+        };
+        left.ends_with(word) || right.strip_prefix('s').unwrap_or(right).starts_with(word)
+    })
+}
+
 fn check_race_condition(
     script: &ScriptUnit,
     lines: &[&str],
@@ -2203,8 +2222,7 @@ fn check_race_condition(
         return;
     }
     let low = src.to_ascii_lowercase();
-    let is_trade_or_claim =
-        low.contains("trade") || low.contains("claim") || low.contains("redeem");
+    let is_trade_or_claim = low.contains("trade") || low.contains("redeem") || has_claim_hint(&low);
     let yield_line = lines.iter().position(|l| {
         l.contains("task.wait(") || l.contains(":UpdateAsync(") || l.contains(":SetAsync(")
     });
@@ -2310,9 +2328,12 @@ fn check_backdoors(
             // a call; free-model backdoors alias it to dodge `getfenv(` searches.
             getfenv: contains_ident(&code_only, "getfenv")
                 || contains_ident(&code_only, "setfenv")
+                || code_compact.contains("getfenv(")
+                || code_compact.contains("setfenv(")
                 || low.contains("[\"getfenv\"]")
                 || low.contains("['getfenv']"),
-            loadstring: contains_ident(&code_only, "loadstring"),
+            loadstring: contains_ident(&code_only, "loadstring")
+                || code_compact.contains("loadstring("),
             // Byte escapes of "req", and reversed names (`("gnirtsdaol"):reverse()`).
             byte_escape: trimmed.contains("\\114\\101\\113")
                 || low.contains("\\x72\\x65\\x71")

@@ -68,3 +68,46 @@ and produced byte-identical default scan JSON on all four inputs.
 
 The executable now occupies 7,223,784 bytes. All timed measurements compare
 against the original baseline, so they include the earlier optimizations.
+
+## Git review with one edited script
+
+`scan --diff` still walks the source tree and enforces the same limits. The directory loader now skips opening unchanged source files. This helps when the total source size is large compared with the edit.
+
+Using two release builds on Linux x86-64 with Rust 1.92.0, run the following from the checkout root. The first executable should be built from `977047a`.
+
+```sh
+python3 benches/diff_io.py /tmp/arbiter-reference target/release/arbiter --runs 21
+python3 benches/compare.py /tmp/arbiter-reference target/release/arbiter --runs 31 --check
+```
+
+The first command creates a temporary Git checkout with one edited script and 512 unchanged synthetic scripts of 128 KiB each (64 MiB total unchanged). It checks identical scan JSON, warms up once and alternates the order of the binaries.
+
+| Median wall time | Reference | With filtered directory reads |
+| --- | ---: | ---: |
+| One edited script, build `313d46a` | 202.500 ms | 23.683 ms |
+| Same workload, installed build `6e63fb1` | 148.373 ms | 19.996 ms |
+
+Each row used 21 measured runs per binary. The installed build was about 7.4× faster than its reference on this synthetic case. Timing varies with the host and disk cache. Small games, edits that touch most files and binary place files may see little benefit.
+
+The second command checked unchanged full-scan JSON byte for byte. The 31-run comparisons for both builds passed the CPU, memory and warm MCP thresholds. The table below uses the installed build (`6e63fb1`). An earlier 11-run check on an intermediate build exceeded the CPU threshold for the demo place. Its median returned within the threshold on the larger run. These results do not establish a general full-scan speedup.
+
+| Full scan, 31 measurements per binary | Reference median wall time | Updated median wall time |
+| --- | ---: | ---: |
+| Studio plugin | 8.668 ms | 9.401 ms |
+| Demo place | 16.346 ms | 17.797 ms |
+| Catalog | 7.139 ms | 7.898 ms |
+| Dense findings | 56.961 ms | 51.717 ms |
+
+## Process startup, imports and pipelined editor sessions
+
+Run from the repository root on Linux with Python 3.9+, a C compiler and readable procfs. Use release binaries. Passing the same binary twice is an A/A check that estimates host noise. Compare builds with the same CLI version, since this script checks `--version` output too.
+
+```sh
+python3 benches/workflows.py ./reference ./target/release/arbiter --runs 21 --requests 4096 --depth 8 > measurements.jsonl
+```
+
+Each JSON line names a case and binary (0 reference, 1 candidate). The first five pairs measure new processes and compare stdout byte for byte, checking the script count in compact JSON. Inputs are the version command, real plugin source, the generated binary demo, synthetic XML with one script and 2,000 pairs of folders and parts, and a Rojo-shaped tree of 2,000 modules. Adjust both large fixtures with `--count`. The Rojo manifest marks the directory. Arbiter does not resolve its mapping.
+
+`first_wall_ms` is the first process for that input, with the OS page cache uncontrolled. Later runs alternate order. Wall and CPU in milliseconds and peak RSS in KiB use the C launcher. Summaries give median, population standard deviation and nearest-rank p95 and p99. Small samples give poor estimates of rare tails.
+
+The final pair runs one stdio process per build, checks recovery from a malformed line, primes a small saved script, then submits batches of outstanding requests to that same server. This exercises pipelining and pipe backpressure. Dispatch remains sequential. Batch wall time includes client scheduling, JSON-RPC decoding and ID checks. Throughput divides total requests by summed batch times. Session CPU comes from the main thread's Linux scheduler clock. High-water RSS covers the process lifetime. Logical bytes (`rchar`, `wchar`) include pipes and warm filesystem reads. Storage bytes (`read_bytes`, `write_bytes`) can be zero. All replies must match the warmup payload, and complete response streams must hash identically across binaries. The 120-second watchdog bounds each process or session. This test measures unchanged requests. Measure actual edits separately.

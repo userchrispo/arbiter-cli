@@ -432,7 +432,16 @@ const YIELD_METHODS: [&str; 5] = [
 ];
 
 fn race(events: &[Event], anchor_text: &str) -> Option<StructFinding> {
-    if !action_text(events, anchor_text).any(|t| mentions_any(t, &RACE_ACTIONS)) {
+    // "claim" but not "disclaimer": a disclaimer label says nothing about rewards.
+    let race_action = |t: &str| {
+        let low = t.to_ascii_lowercase();
+        RACE_ACTIONS
+            .iter()
+            .filter(|a| **a != "claim")
+            .any(|a| low.contains(a))
+            || crate::has_claim_hint(&low)
+    };
+    if !action_text(events, anchor_text).any(race_action) {
         return None;
     }
     let mut checked: HashSet<&str> = HashSet::new();

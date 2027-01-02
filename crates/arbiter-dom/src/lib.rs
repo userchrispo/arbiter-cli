@@ -3,6 +3,7 @@ use rbx_dom_weak::{InstanceBuilder, WeakDom};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use walkdir::WalkDir;
@@ -18,6 +19,8 @@ pub enum DomError {
     Walk(#[from] walkdir::Error),
     #[error("incomplete scan of {0}: exceeded {1}")]
     Limit(PathBuf, &'static str),
+    #[error("invalid configuration {0:?}: {1}")]
+    Config(PathBuf, String),
     #[error("cannot read {0}: {1}")]
     Read(PathBuf, #[source] std::io::Error),
     #[error("path does not exist: {0}")]
@@ -108,89 +111,44 @@ pub struct ProjectGraph {
     pub config: ArbiterConfig,
 }
 
-pub fn load_arbiter_config(path: &Path) -> ArbiterConfig {
-    let dir = if path.is_dir() {
-        path
-    } else {
-        path.parent().unwrap_or(Path::new("."))
-    };
-    let cfg_path = dir.join("arbiter.toml");
-    let Ok(raw) = fs::read_to_string(&cfg_path) else {
-        return ArbiterConfig::default();
-    };
-    parse_simple_toml(&raw)
-}
-
-/// Removes a `#` comment that is not inside a quoted string.
-fn strip_toml_comment(line: &str) -> &str {
-    let mut quote: Option<char> = None;
-    for (i, c) in line.char_indices() {
-        match (quote, c) {
-            (None, '"' | '\'') => quote = Some(c),
-            (Some(q), c) if c == q => quote = None,
-            (None, '#') => return &line[..i],
-            _ => {}
-        }
-    }
-    line
-}
-
-/// Parses a positive integer TOML value (`1_000` digit separators allowed).
-fn parse_positive_int(raw: &str) -> Option<u64> {
-    let cleaned: String = raw.trim().chars().filter(|c| *c != '_').collect();
-    cleaned.parse::<u64>().ok().filter(|n| *n > 0)
-}
-
-/// Minimal parser for the string-array and integer keys Arbiter reads from `arbiter.toml`.
-/// Supports single- and multi-line arrays, bare strings and `#` comments; other
-/// keys and `[section]` headers are ignored.
-fn parse_simple_toml(raw: &str) -> ArbiterConfig {
-    let mut cfg = ArbiterConfig::default();
-    let mut lines = raw.lines().map(strip_toml_comment);
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim();
-        let Some((key, val)) = trimmed.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        let mut value = val.trim().to_string();
-        // Multi-line array: keep reading until the closing bracket.
-        if value.starts_with('[') {
-            while !value.trim_end().ends_with(']') {
-                match lines.next() {
-                    Some(next) => {
-                        value.push(' ');
-                        value.push_str(next.trim());
-                    }
-                    None => break,
-                }
-            }
-        }
-        let inner = value
-            .trim()
-            .strip_prefix('[')
-            .map(|v| v.trim_end().strip_suffix(']').unwrap_or(v))
-            .unwrap_or(&value);
-        let items: Vec<String> = inner
-            .split(',')
-            .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        match key {
-            "sanitizers" | "custom_sanitizers" => cfg.sanitizers.extend(items),
-            "conservation" | "conservation_invariants" => cfg.conservation_invariants.extend(items),
-            "max_quantity" => cfg.max_quantity = parse_positive_int(inner),
-            "max_string_length" => cfg.max_string_length = parse_positive_int(inner),
-            _ => {}
-        }
-    }
-    cfg
-}
+mod config;
+pub use config::{load_arbiter_config, try_load_arbiter_config};
 
 impl ProjectGraph {
     /// Loads a place file, Rojo project, folder or single script without a cache.
     pub fn load(path: &Path) -> Result<Self, DomError> {
         Self::load_cached(path, None)
+    }
+
+    /// Loads `path` and keeps only the sources `include` selects, by path relative to
+    /// the target directory (for a single file, its file name). Places are decoded as a
+    /// unit, so metadata and parse errors are kept even when the place is excluded.
+    /// A plain folder never opens excluded files; a Rojo project is mapped whole and
+    /// then narrowed, so instance paths match a full load exactly.
+    pub fn load_filtered(path: &Path, include: impl Fn(&Path) -> bool) -> Result<Self, DomError> {
+        if !path.exists() {
+            return Err(DomError::NotFound(path.to_path_buf()));
+        }
+        // A plain folder skips reading unchanged sources altogether.
+        if path.is_dir() && rojo_manifest(path).is_none() {
+            return walk_directory(path, true, &include);
+        }
+        let mut graph = Self::load(path)?;
+        if !path.is_dir() {
+            if !include(path.file_name().map(Path::new).unwrap_or(path)) {
+                graph.scripts.clear();
+                graph.remotes.clear();
+            }
+            return Ok(graph);
+        }
+        // A Rojo project maps files to instances as a whole, then keeps the selection.
+        let keep = |p: &Path| include(p.strip_prefix(path).unwrap_or(p));
+        graph
+            .scripts
+            .retain(|s| s.disk_path.as_deref().is_some_and(&keep));
+        graph.blink_files.retain(|f| keep(&f.path));
+        graph.zap_files.retain(|f| keep(&f.path));
+        Ok(graph)
     }
 
     /// Like [`ProjectGraph::load`], reusing the scripts and remotes extracted from a
@@ -228,6 +186,24 @@ impl ProjectGraph {
     }
 }
 
+// A complete binary place ends with an END chunk, never a physical EOF
+// during decoding. rbx_binary 3.0.1 uses take(n).read_to_end() for chunk
+// bodies and assumes it received n bytes. Turn an interrupted save into a
+// read error before a short chunk reaches the decoder.
+struct BinaryInput<R>(R);
+
+impl<R: Read> Read for BinaryInput<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.0.read(buf) {
+            Ok(0) if !buf.is_empty() => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "incomplete binary place or model. Wait for the save to finish and retry",
+            )),
+            result => result,
+        }
+    }
+}
+
 fn load_place(path: &Path, cache: Option<&Cache>) -> Result<ProjectGraph, DomError> {
     let (dom, binary) = load_model_dom(path, cache)?;
     let default_name = if binary { "place.rbxl" } else { "place.rbxlx" };
@@ -244,7 +220,7 @@ fn load_place(path: &Path, cache: Option<&Cache>) -> Result<ProjectGraph, DomErr
         &dom,
         &HashMap::new(),
     );
-    graph.config = load_arbiter_config(path);
+    graph.config = try_load_arbiter_config(path)?;
     Ok(graph)
 }
 
@@ -349,7 +325,7 @@ pub(crate) fn load_model_dom(
         Some(tops) => tops,
         None => {
             let full = if binary {
-                rbx_binary::from_reader(bytes.as_slice())
+                rbx_binary::from_reader(BinaryInput(bytes.as_slice()))
                     .map_err(|e| DomError::Binary(e.to_string()))?
             } else {
                 rbx_xml::from_reader_default(bytes.as_slice())
@@ -382,7 +358,8 @@ pub(crate) fn load_model_dom(
 pub(crate) fn load_full_model_dom(path: &Path) -> Result<WeakDom, DomError> {
     let bytes = fs::read(path)?;
     if bytes.starts_with(b"<roblox!") {
-        rbx_binary::from_reader(bytes.as_slice()).map_err(|e| DomError::Binary(e.to_string()))
+        rbx_binary::from_reader(BinaryInput(bytes.as_slice()))
+            .map_err(|e| DomError::Binary(e.to_string()))
     } else {
         rbx_xml::from_reader_default(bytes.as_slice()).map_err(|e| DomError::Xml(e.to_string()))
     }
@@ -596,7 +573,8 @@ fn load_single_script(path: &Path) -> Result<ProjectGraph, DomError> {
     // `~/workspace/` or `/srv/server/` say nothing about where the script runs in Roblox.
     let rel = project_relative(path);
     let exec_context = infer_context_from_filename(&name, &rel);
-    let top_service = infer_service_from_path(&rel, exec_context);
+    let is_in_workspace = single_script_workspace(path);
+    let top_service = infer_service_from_path(&rel, exec_context, is_in_workspace);
     let script = ScriptUnit {
         id: "fs-1".to_string(),
         name: name.clone(),
@@ -606,7 +584,7 @@ fn load_single_script(path: &Path) -> Result<ProjectGraph, DomError> {
         source,
         top_service: top_service.clone(),
         disabled: false,
-        is_in_workspace: top_service == "Workspace",
+        is_in_workspace,
     };
     Ok(ProjectGraph {
         target_name: name,
@@ -616,16 +594,27 @@ fn load_single_script(path: &Path) -> Result<ProjectGraph, DomError> {
         blink_files: Vec::new(),
         zap_files: Vec::new(),
         server_authority: false,
-        config: load_arbiter_config(path),
+        config: try_load_arbiter_config(path)?,
     })
 }
 
+/// `default.project.json` in `root` with a `tree`, i.e. one Rojo can build. A file
+/// without one (a placeholder or a marker) leaves the folder a plain source folder.
+fn rojo_manifest(root: &Path) -> Option<PathBuf> {
+    let file = root.join("default.project.json");
+    let raw = fs::read(&file).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    value
+        .get("tree")
+        .is_some_and(|t| t.is_object())
+        .then_some(file)
+}
+
 fn load_directory(root: &Path, cache: Option<&Cache>) -> Result<ProjectGraph, DomError> {
-    let project_file = root.join("default.project.json");
-    if project_file.is_file() {
+    if let Some(project_file) = rojo_manifest(root) {
         return load_rojo_project(root, &project_file, cache);
     }
-    walk_directory(root, true)
+    walk_directory(root, true, &|_| true)
 }
 
 /// Loads the scripts a Rojo project maps, at the instance paths Rojo gives them, plus
@@ -639,7 +628,7 @@ fn load_rojo_project(
     for warning in &build.warnings {
         eprintln!("[arbiter-dom] warning: {warning}");
     }
-    let idl = walk_directory(root, false)?;
+    let idl = walk_directory(root, false, &|_| true)?;
     let file_name = project_file
         .file_name()
         .and_then(|s| s.to_str())
@@ -658,13 +647,22 @@ fn load_rojo_project(
 
 /// Walks `root` for Luau sources (when `scripts`) and Blink/Zap IDL files, inferring
 /// where each script runs from its file name and folders.
-fn walk_directory(root: &Path, collect_scripts: bool) -> Result<ProjectGraph, DomError> {
+/// `include` selects sources by path relative to `root`. Excluded files still count
+/// toward the limits and script ids, but are never opened.
+fn walk_directory(
+    root: &Path,
+    collect_scripts: bool,
+    include: &dyn Fn(&Path) -> bool,
+) -> Result<ProjectGraph, DomError> {
+    let root_workspace = workspace_folder(root)
+        || (root == Path::new(".") && std::env::current_dir().is_ok_and(|p| workspace_folder(&p)));
     let mut scripts = Vec::new();
     let mut blink_files = Vec::new();
     let mut zap_files = Vec::new();
 
     let mut walked_entries = 0usize;
-    let mut parsed_sources = 0usize;
+    let mut source_count = 0usize;
+    let mut script_count = 0usize;
     for entry in WalkDir::new(root)
         .max_depth(33)
         .sort_by_file_name()
@@ -711,9 +709,19 @@ fn walk_directory(root: &Path, collect_scripts: bool) -> Result<ProjectGraph, Do
         if !is_idl && !(collect_scripts && matches!(ext.as_str(), "luau" | "lua")) {
             continue;
         }
-        parsed_sources += 1;
-        if parsed_sources > 25_000 {
+        source_count += 1;
+        if source_count > 25_000 {
             return Err(DomError::Limit(root.to_owned(), "25,000 source files"));
+        }
+        // Count before filtering to retain full-tree limits and script IDs
+        // without opening or allocating the contents of unchanged files.
+        let schema = ext == "blink" || ext == "zap";
+        if !schema {
+            script_count += 1;
+        }
+        let rel = path.strip_prefix(root).unwrap_or(path);
+        if !include(rel) {
+            continue;
         }
         let source = read_source_lossy(path)?;
         if is_idl {
@@ -728,7 +736,6 @@ fn walk_directory(root: &Path, collect_scripts: bool) -> Result<ProjectGraph, Do
             });
             continue;
         }
-        let rel = path.strip_prefix(root).unwrap_or(path);
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         let name = path
             .file_name()
@@ -736,13 +743,11 @@ fn walk_directory(root: &Path, collect_scripts: bool) -> Result<ProjectGraph, Do
             .unwrap_or("script.luau")
             .to_string();
         let exec_context = infer_context_from_filename(&name, rel);
-        let top_service = infer_service_from_path(rel, exec_context);
-        let is_in_workspace = rel_str
-            .split('/')
-            .any(|seg| seg.eq_ignore_ascii_case("workspace"));
+        let is_in_workspace = root_workspace || workspace_parent(rel);
+        let top_service = infer_service_from_path(rel, exec_context, is_in_workspace);
 
         scripts.push(ScriptUnit {
-            id: format!("fs-{}", scripts.len() + 1),
+            id: format!("fs-{script_count}"),
             name,
             roblox_path: rel_str,
             disk_path: Some(path.to_path_buf()),
@@ -768,7 +773,7 @@ fn walk_directory(root: &Path, collect_scripts: bool) -> Result<ProjectGraph, Do
         blink_files,
         zap_files,
         server_authority: false,
-        config: load_arbiter_config(root),
+        config: try_load_arbiter_config(root)?,
     })
 }
 
@@ -830,11 +835,63 @@ fn infer_context_from_filename(name: &str, path: &Path) -> ExecContext {
     }
 }
 
-fn infer_service_from_path(path: &Path, ctx: ExecContext) -> String {
+fn workspace_folder(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("Workspace"))
+}
+
+fn workspace_parent(path: &Path) -> bool {
+    path.parent().is_some_and(|parent| {
+        parent
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("Workspace"))
+    })
+}
+
+// A checkout in /workspace/project is not itself a Roblox Workspace. Only
+// discount ancestors of a known project cwd. Never search arbitrary parent
+// directories or let a nested checkout mask an in-project Workspace.
+fn single_script_workspace(path: &Path) -> bool {
+    if path.is_relative() {
+        return workspace_parent(path)
+            || std::env::current_dir().is_ok_and(|cwd| workspace_folder(&cwd));
+    }
+    if !workspace_parent(path) {
+        return false;
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return true;
+    };
+    // MCP canonicalizes targets. Windows canonical paths use a verbatim prefix.
+    #[cfg(windows)]
+    let cwd = if path.starts_with(&cwd) {
+        cwd
+    } else {
+        cwd.canonicalize().unwrap_or(cwd)
+    };
+    let Ok(relative) = path.strip_prefix(&cwd) else {
+        return true;
+    };
+    if workspace_folder(&cwd)
+        || workspace_parent(relative)
+        || relative
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return true;
+    }
+    !fs::symlink_metadata(cwd.join(".git")).is_ok_and(|m| m.is_dir() || m.is_file())
+        && !fs::symlink_metadata(cwd.join("default.project.json")).is_ok_and(|m| m.is_file())
+}
+
+/// Roblox service a file's folders point to. Whether it is under Workspace is decided
+/// by the caller (see [`workspace_parent`] and [`single_script_workspace`]), because an
+/// absolute ancestor named `workspace` is often just where the checkout lives.
+fn infer_service_from_path(path: &Path, ctx: ExecContext, is_in_workspace: bool) -> String {
     let segs = dir_segments(path);
     if has_segment(&segs, &["replicatedstorage", "replicatedfirst", "shared"]) {
         "ReplicatedStorage".to_string()
-    } else if has_segment(&segs, &["workspace"]) {
+    } else if is_in_workspace {
         "Workspace".to_string()
     } else if has_segment(&segs, &["serverscriptservice"]) || ctx == ExecContext::Server {
         "ServerScriptService".to_string()
@@ -961,40 +1018,52 @@ mod tests {
     }
 
     #[test]
-    fn toml_config_supports_multiline_arrays_and_comments() {
-        let cfg = parse_simple_toml(
+    fn toml_config_supports_multiline_arrays_comments_and_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |body: &str| fs::write(dir.path().join("arbiter.toml"), body).unwrap();
+        write(
             "# Arbiter config\n\
-             [arbiter]\n\
              sanitizers = [\n\
                  \"Validate.number\", # numeric guard\n\
                  'Guard.string',\n\
              ]\n\
              conservation = [\"Coins\"] # trailing comment\n\
-             max_quantity = 1_000 # bulk buys\n\
-             max_string_length = 0\n\
-             other = 5\n",
+             max_quantity = 1_000 # bulk buys\n",
         );
+        let cfg = try_load_arbiter_config(dir.path()).unwrap();
         assert_eq!(cfg.max_quantity, Some(1000));
-        assert_eq!(cfg.max_string_length, None, "0 is not a usable cap");
         assert_eq!(cfg.max_string_length(), DEFAULT_MAX_STRING_LENGTH);
         assert_eq!(cfg.sanitizers, vec!["Validate.number", "Guard.string"]);
         assert_eq!(cfg.conservation_invariants, vec!["Coins"]);
-        assert_eq!(strip_toml_comment("a = \"x # y\" # z"), "a = \"x # y\" ");
+        // A cap of 0 would reject every value, and an unknown key is a typo: both
+        // are errors rather than a silently different policy.
+        write("max_string_length = 0\n");
+        assert!(try_load_arbiter_config(dir.path()).is_err());
+        write("max_quantiy = 5\n");
+        assert!(try_load_arbiter_config(dir.path()).is_err());
     }
 
     #[test]
     fn path_inference_uses_whole_segments() {
         let p = Path::new;
         assert_eq!(
-            infer_service_from_path(p("src/workspace_utils/A.lua"), ExecContext::Module),
+            infer_service_from_path(
+                p("src/workspace_utils/A.lua"),
+                ExecContext::Module,
+                workspace_parent(p("src/workspace_utils/A.lua"))
+            ),
             "ServerStorage"
         );
         assert_eq!(
-            infer_service_from_path(p("src/Workspace/Tree/A.lua"), ExecContext::Module),
+            infer_service_from_path(
+                p("src/Workspace/Tree/A.lua"),
+                ExecContext::Module,
+                workspace_parent(p("src/Workspace/Tree/A.lua"))
+            ),
             "Workspace"
         );
         assert_eq!(
-            infer_service_from_path(p("src/shared/A.lua"), ExecContext::Module),
+            infer_service_from_path(p("src/shared/A.lua"), ExecContext::Module, false),
             "ReplicatedStorage"
         );
         assert_eq!(

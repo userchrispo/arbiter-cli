@@ -8,8 +8,10 @@ use arbiter_fuzzer::{generate_fuzz_harness_for_project, FuzzMode};
 use arbiter_patcher::{apply_all_patches, generate_patches};
 use arbiter_taint::{all_rules, scan_project, to_sarif_json};
 use serde_json::{json, Value};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
+
+mod summary;
 
 /// Newest protocol revision this server speaks; returned when the client asks for one
 /// we do not know.
@@ -41,7 +43,11 @@ fn tool_annotations(name: &str) -> Value {
 
 /// Handles one JSON-RPC message, or a batch (array) of them.
 pub fn handle_message(msg: &Value) -> Option<Value> {
-    dispatch_message(msg, &mut ScanCache::default())
+    let mut cache = ScanCache {
+        disabled: true,
+        ..ScanCache::default()
+    };
+    dispatch_message(msg, &mut cache)
 }
 
 fn dispatch_message(msg: &Value, cache: &mut ScanCache) -> Option<Value> {
@@ -60,64 +66,103 @@ fn dispatch_message(msg: &Value, cache: &mut ScanCache) -> Option<Value> {
 }
 
 pub fn run_stdio_server() -> io::Result<()> {
-    let mut cache = ScanCache::default();
+    let mut cache = ScanCache {
+        disabled: std::env::var_os("ARBITER_MCP_NO_CACHE").is_some(),
+        ..ScanCache::default()
+    };
     let stdin = io::stdin();
     let mut stdout = io::stdout();
+    serve(&mut stdin.lock(), &mut stdout, &mut cache)
+}
 
-    for line in stdin.lock().lines() {
-        let line = line?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+// Current tools accept local paths and options. File contents stay out of the envelope.
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+
+fn frame_error(code: i32, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": null, "error": {"code": code, "message": message}})
+}
+
+fn serve(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    cache: &mut ScanCache,
+) -> io::Result<()> {
+    loop {
+        // Read at most the cap plus a possible LF. Drop the buffer after each
+        // message so a large request does not set the session's working size.
+        let mut frame = Vec::new();
+        let size = input
+            .by_ref()
+            .take((MAX_REQUEST_BYTES + 1) as u64)
+            .read_until(b'\n', &mut frame)?;
+        if size == 0 {
+            return Ok(());
         }
-        let req = match serde_json::from_str::<Value>(trimmed) {
-            Ok(v) => v,
-            Err(err) => {
-                let parse_err = json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("Parse error: {}", err) }
-                });
-                writeln!(stdout, "{}", parse_err)?;
-                stdout.flush()?;
+        let response = if size > MAX_REQUEST_BYTES && !frame.ends_with(b"\n") {
+            // Never interpret a suffix of the rejected frame as another request.
+            input.skip_until(b'\n')?;
+            Some(frame_error(-32000, "MCP request exceeds 1 MiB"))
+        } else if let Ok(line) = std::str::from_utf8(&frame) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
                 continue;
             }
+            match serde_json::from_str::<Value>(trimmed) {
+                Ok(req) => dispatch_message(&req, cache),
+                Err(err) => Some(frame_error(-32700, &format!("Parse error: {err}"))),
+            }
+        } else {
+            Some(frame_error(-32700, "Parse error: invalid UTF-8"))
         };
-        if let Some(resp) = dispatch_message(&req, &mut cache) {
-            writeln!(stdout, "{}", resp)?;
-            stdout.flush()?;
+        if let Some(resp) = response {
+            writeln!(output, "{resp}")?;
+            output.flush()?;
         }
     }
-    Ok(())
 }
 
 pub fn handle_request(req: &Value) -> Option<Value> {
-    dispatch(req, &mut ScanCache::default())
+    let mut cache = ScanCache {
+        disabled: true,
+        ..ScanCache::default()
+    };
+    dispatch(req, &mut cache)
 }
 
 // Only the stdio session owns this entry. Compare the freshly loaded graph,
 // including configuration and paths, so even same-size edits invalidate it.
 #[derive(Default)]
 struct ScanCache {
+    disabled: bool,
     last: Option<(ProjectGraph, bool, String)>,
+    directory: arbiter_taint::DirectoryCache,
 }
 
 impl ScanCache {
+    fn scan(&mut self, graph: &ProjectGraph) -> arbiter_taint::ScanReport {
+        self.last = None;
+        if self.disabled {
+            scan_project(graph)
+        } else {
+            self.directory.scan(graph)
+        }
+    }
+
     fn render(&mut self, graph: ProjectGraph, sarif: bool) -> String {
         if let Some((previous, format, text)) = &self.last {
             if sarif == *format && graph == *previous {
                 return text.clone();
             }
         }
-        self.last = None;
-        let report = scan_project(&graph);
+        let report = self.scan(&graph);
         let text = if sarif {
             serde_json::to_string_pretty(&to_sarif_json(&report)).unwrap()
         } else {
             serde_json::to_string_pretty(&report).unwrap()
         };
         // Bound retained data to one small editor document and its response.
-        if graph.source_format == "Luau source"
+        if !self.disabled
+            && graph.source_format == "Luau source"
             && graph.scripts.len() == 1
             // A waiver may expire during a long-running session.
             && !graph.scripts[0].source.contains("arbiter-ignore")
@@ -163,7 +208,8 @@ fn dispatch(req: &Value, cache: &mut ScanCache) -> Option<Value> {
                             "type": "object",
                             "properties": {
                                 "path": { "type": "string", "description": "Path to .rbxl, .rbxlx, Rojo directory, or .luau file" },
-                                "format": { "type": "string", "enum": ["json", "sarif"] }
+                                "format": { "type": "string", "enum": ["json", "sarif"] },
+                                "summary": { "type": "boolean", "default": false, "description": "JSON only. Return counts by severity and rule, waivers and ledger totals. Omits individual findings, paths and source on success." }
                             },
                             "required": ["path"]
                         }
@@ -365,13 +411,25 @@ fn call_tool(name: &str, args: &Value, cache: &mut ScanCache) -> Value {
                 Ok(p) => p,
                 Err(e) => return tool_error(e),
             };
-            let format = args
-                .get("format")
-                .and_then(|v| v.as_str())
-                .unwrap_or("json");
+            let counts_only = match args.get("summary") {
+                None | Some(Value::Bool(false)) => false,
+                Some(Value::Bool(true)) => true,
+                _ => return tool_error("Expected a boolean for `summary`"),
+            };
+            let format = args.get("format").map_or(Some("json"), Value::as_str);
+            if counts_only && !format.is_some_and(|f| f.eq_ignore_ascii_case("json")) {
+                return tool_error("Summary requires JSON. Omit `format` or use `json`.");
+            }
             match ProjectGraph::load(&path) {
                 Ok(graph) => {
-                    let text = cache.render(graph, format.eq_ignore_ascii_case("sarif"));
+                    let text = if counts_only {
+                        summary::render(&scan_project(&graph), &graph)
+                    } else {
+                        cache.render(
+                            graph,
+                            format.is_some_and(|f| f.eq_ignore_ascii_case("sarif")),
+                        )
+                    };
                     json!({ "content": [{ "type": "text", "text": text }] })
                 }
                 Err(e) => tool_error(e.to_string()),
@@ -441,7 +499,7 @@ fn call_tool(name: &str, args: &Value, cache: &mut ScanCache) -> Value {
             };
             match ProjectGraph::load(&path) {
                 Ok(graph) => {
-                    let report = scan_project(&graph);
+                    let report = cache.scan(&graph);
                     let text =
                         serde_json::to_string_pretty(&report.coverage_ledger).unwrap_or_default();
                     json!({ "content": [{ "type": "text", "text": text }] })
@@ -604,6 +662,47 @@ mod tests {
     }
 
     #[test]
+    fn directory_scans_match_stateless_requests_as_slots_shift() {
+        let dir = std::env::temp_dir().join(format!("arbiter-directory-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let a = dir.join("a.server.luau");
+        let b = dir.join("b.server.luau");
+        let c = dir.join("c.server.luau");
+        let mut cache = ScanCache::default();
+        let mut verify = || {
+            for (name, format) in [
+                ("scan_place", "json"),
+                ("check_ledger", "json"),
+                ("scan_place", "sarif"),
+            ] {
+                let args = json!({"path": dir, "format": format});
+                let mut uncached = ScanCache {
+                    disabled: true,
+                    ..ScanCache::default()
+                };
+                let expected = call_tool(name, &args, &mut uncached);
+                assert!(expected.get("isError").is_none());
+                assert_eq!(call_tool(name, &args, &mut cache), expected);
+            }
+        };
+        std::fs::write(&b, "print(12345)  ").unwrap();
+        std::fs::write(&c, "Buy.OnServerEvent:Connect(function() end)").unwrap();
+        verify();
+        std::fs::write(&b, "require(12345)").unwrap();
+        verify();
+        std::fs::write(&a, "return 123").unwrap();
+        verify();
+        std::fs::remove_file(&a).unwrap();
+        std::fs::rename(&c, &a).unwrap();
+        verify();
+        std::fs::write(&b, "require(12345)\nlocal =").unwrap();
+        verify();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let missing = call_tool("scan_place", &json!({"path": dir}), &mut cache);
+        assert_eq!(missing["isError"], true);
+    }
+
+    #[test]
     fn mcp_initialize_ping_list_tools_and_sandboxing() {
         let init =
             handle_request(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"})).unwrap();
@@ -673,5 +772,62 @@ mod tests {
         );
         assert_eq!(handle_message(&json!([])).unwrap()["error"]["code"], -32600);
         assert_eq!(handle_message(&json!(42)).unwrap()["error"]["code"], -32600);
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use std::io::BufReader;
+
+    const PING: &[u8] = r#"{"jsonrpc":"2.0","id":"🌱","method":"ping"}"#.as_bytes();
+
+    fn replies(input: &[u8], chunk: usize) -> Vec<Value> {
+        let mut output = Vec::new();
+        serve(
+            &mut BufReader::with_capacity(chunk, input),
+            &mut output,
+            &mut ScanCache::default(),
+        )
+        .unwrap();
+        output
+            .as_slice()
+            .lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn rejects_the_whole_oversize_frame_and_resumes_at_the_next_line() {
+        let mut bytes = vec![b' '; MAX_REQUEST_BYTES - PING.len()];
+        bytes.extend_from_slice(PING);
+        bytes.push(b'\n');
+        bytes.extend(vec![b' '; MAX_REQUEST_BYTES + 1]);
+        bytes.extend_from_slice(PING);
+        bytes.extend_from_slice(b"\r\n");
+        bytes.extend_from_slice(PING);
+        bytes.push(b'\n');
+        bytes.extend(vec![b' '; MAX_REQUEST_BYTES + 1]);
+        let out = replies(&bytes, 4093);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0]["id"], "🌱");
+        assert_eq!(out[0], out[2]);
+        assert_eq!(out[1]["error"]["code"], -32000);
+        assert!(out[1]["id"].is_null());
+        assert_eq!(out[1], out[3]);
+    }
+
+    #[test]
+    fn fragmented_utf8_invalid_bytes_and_final_line_are_independent() {
+        let mut bytes = b"\r\n{\"method\":\"notifications/initialized\"}\n\xff\n".to_vec();
+        bytes.extend_from_slice(PING);
+        bytes.extend_from_slice(b"\r\n{");
+        let out = replies(&bytes, 1);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0]["error"]["code"], -32700);
+        assert!(out[0]["id"].is_null());
+        assert_eq!(out[1]["id"], "🌱");
+        assert_eq!(out[2]["error"]["code"], -32700);
+        assert_eq!(replies(PING, 1), [out[1].clone()]);
     }
 }

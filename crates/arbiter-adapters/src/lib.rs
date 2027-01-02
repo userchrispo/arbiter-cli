@@ -1,4 +1,4 @@
-use arbiter_dom::{ExecContext, ProjectGraph};
+use arbiter_dom::{ExecContext, ProjectGraph, ScriptUnit};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -61,6 +61,14 @@ pub struct DiscoveredRemote {
 }
 
 pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
+    let mut found = discover_schema_remotes(graph);
+    discover_script_remotes(&graph.scripts, &mut found);
+    append_dom_remotes(graph, &mut found);
+    found
+}
+
+/// Blink and Zap declarations, which precede script handlers in the report.
+pub fn discover_schema_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
     let mut found = Vec::new();
     let mut seen_names: HashSet<String> = HashSet::new();
 
@@ -86,9 +94,15 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
         );
     }
 
+    found
+}
+
+/// Appends the handlers and network definitions found in `scripts`, in source order.
+pub fn discover_script_remotes(scripts: &[ScriptUnit], found: &mut Vec<DiscoveredRemote>) {
+    let mut seen_names: HashSet<String> = HashSet::new();
     // 3. Scan server-side Luau for handlers and network definitions. Client scripts
     // cannot host server surfaces, and disabled scripts never run.
-    for script in &graph.scripts {
+    for script in scripts {
         if script.disabled || script.exec_context == ExecContext::Client {
             continue;
         }
@@ -343,7 +357,11 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
             }
         }
     }
+}
 
+/// Appends place instances no script handler or definition already names.
+pub fn append_dom_remotes(graph: &ProjectGraph, found: &mut Vec<DiscoveredRemote>) {
+    let seen_names: HashSet<String> = found.iter().map(|r| r.name.clone()).collect();
     // 4. Merge any DOM-only client-triggerable surfaces not yet matched by script handlers
     for node in &graph.remotes {
         if seen_names.contains(&node.name) {
@@ -370,8 +388,6 @@ pub fn discover_remotes(graph: &ProjectGraph) -> Vec<DiscoveredRemote> {
             script_id: String::new(),
         });
     }
-
-    found
 }
 
 /// A remote declared in a contracts table that a helper turns into instances, like
