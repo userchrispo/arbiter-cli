@@ -2,7 +2,7 @@
 
 11 December 2026
 
-_The Arbiter paper: what Arbiter is, how it works, how it was built, and how it compares with asking an AI agent to review a game. Measurements are from `claude/integration` at 63a9d79._
+_The Arbiter paper: what Arbiter is, how it works, how it was built, and how it compares with asking an AI agent to review a game. Measurements are from `claude/integration` at 63a9d79, except where a section says it was updated: on 1 January 2027 the rules grew to 37, allow-list gates in front of dispatchers were modelled, and the Tow That Car comparison in Sections 13.3 and 14.1 was rerun on `claude/arbiter-checks-jan`._
 
 ## Abstract
 
@@ -248,7 +248,7 @@ Arbiter scans untrusted free models, so a hostile script must not be able to cra
 
 ## 7. Rule catalogue
 
-Arbiter ships 30 rules. Nineteen are decided by the AST passes in Section 6, one by a provenance tracer, one by a project-wide pass, and nine by line-level heuristics that look for specific API patterns. The table lists every rule, its default severity and how it is decided. ARB-020 to ARB-023 were added on the evening of 11 December from the research in Section 2.2, and ARB-001, ARB-004 and ARB-006 were widened at the same time (Section 7.3). ARB-024 to ARB-028 were added on 23 December from a second line of work, ported onto the AST engine, together with wider ARB-005 and ARB-010 checks. ARB-029, ARB-030 and the `OnServerInvoke` half of ARB-026 build checks the 11 December research proposed (appendix A F24 and F57, appendix B H2).
+Arbiter ships 37 rules. Twenty-six are decided by the AST passes in Section 6, one by a provenance tracer, one by a project-wide pass, and nine by line-level heuristics that look for specific API patterns. The table lists every rule, its default severity and how it is decided. ARB-020 to ARB-023 were added on the evening of 11 December from the research in Section 2.2, and ARB-001, ARB-004 and ARB-006 were widened at the same time (Section 7.3). ARB-024 to ARB-028 were added on 23 December from a second line of work, ported onto the AST engine, together with wider ARB-005 and ARB-010 checks. ARB-029, ARB-030 and the `OnServerInvoke` half of ARB-026 build checks the 11 December research proposed (appendix A F24 and F57, appendix B H2). ARB-031 to ARB-037 were added on 1 January 2027: two catch the Tow That Car issues only the AI reviews had found (Section 13.3), and five build the remaining research candidates.
 
 | Rule | What it catches | Severity | Decided by |
 | --- | --- | --- | --- |
@@ -282,6 +282,13 @@ Arbiter ships 30 rules. Nineteen are decided by the AST passes in Section 6, one
 | ARB-028 | A client value picks a DataStore or MemoryStore key that is not tied to the sender's `UserId` or a server list | High | AST taint |
 | ARB-029 | Client text shown to other players (`FireAllClients`, `MessagingService`, `.Text`) without `TextService:FilterStringAsync`; Roblox removes experiences with unfiltered text | High | AST taint |
 | ARB-030 | A client value sets the URL of a server `HttpService` request | High | AST taint |
+| ARB-031 | A check (`blockReason`, `canBuy`) gates `PromptProductPurchase` but the `ProcessReceipt` path never runs it, so a second prompt buys past a limit | Medium | AST structure |
+| ARB-032 | A completion message (`CinematicDone`, `RaceFinished`) ends a timed step with no clock read on the server | Medium | AST structure |
+| ARB-033 | A pcall'd DataStore load falls back to default data on failure, in a script that saves, so an outage overwrites real data | High | AST structure |
+| ARB-034 | `TextService:FilterStringAsync` or a filter-result getter outside `pcall` | Medium | AST structure |
+| ARB-035 | `HttpService:JSONDecode` of client text outside `pcall` after the handler has changed state | Medium | AST structure |
+| ARB-036 | An HTTP request on every remote call with no cooldown or budget | Medium | AST structure |
+| ARB-037 | `ShouldDeliverCallback` decides on `TextChatMessage.Metadata`, which the sender's client sets | Medium | AST structure |
 
 Every finding carries a confidence (`HighStatic` or `Advisory`), an `ast_verified` flag, the client value it is about (`target_param`, such as `qty` or `payload.hits`), its `remaining_taint` labels and a fix hint. Inline waivers (`-- arbiter-ignore ARB-007: reason expires=2027-06-01`) silence a finding on their own line or the next one until the date passes.
 
@@ -360,7 +367,7 @@ On the demo place, the ARB-001 patch inserts one guard before the existing check
      if not item or qty <= 0 then return end
 ```
 
-Bounds come from `arbiter.toml` (`max_quantity`, `max_string_length`). ARB-019, ARB-020 to ARB-030 and the economy variant of ARB-004 get no automatic patch, because their fix is a design decision or depends on the game's own data.
+Bounds come from `arbiter.toml` (`max_quantity`, `max_string_length`). ARB-019, ARB-020 to ARB-037 and the economy variant of ARB-004 get no automatic patch, because their fix is a design decision or depends on the game's own data.
 
 ### 9.2 The fuzzer
 
@@ -483,6 +490,8 @@ The work described in this paper happened on 11 December 2026, in 77 commits on 
 | Main's 13 Dec work merged in: `--fail-on`, `--compact`, `--show-waived`, comment-only waivers, link-safe staged `patch --apply`, walk limits, MCP cache (23 Dec) | `claude/combine-main-vibrant` @ e212d0e | 172 |
 | Second line of work ported onto the AST: ARB-024 to ARB-028, remote `require` in ARB-005, hidden loaders, redacted session cookies in ARB-010 (23 Dec) | `claude/combine-main-vibrant` @ 870c944 | 188 |
 | Research checks built: ARB-029 unfiltered text, ARB-030 client-chosen HTTP URL, replaced `OnServerInvoke` in ARB-026 (23 Dec) | `claude/combine-main-vibrant` | 191 |
+| Main's work to 1 Jan merged in (profiler, optimize, review, baseline, explain, Studio MCP summaries, playtest plugin); the plugin's verified patches and per-harness nonces ported onto the new plugin (1 Jan) | `claude/combine-main-jan` | 242 |
+| Allow-list gates modelled; ARB-031 to ARB-037 (1 Jan) | `claude/arbiter-checks-jan` | 253 |
 
 One branch is still not in the integration branch: the later part of `claude/outcome-proximity-rules` (the `NeedsReview` status and ARB-019 through wrappers).
 
@@ -575,16 +584,18 @@ The issues below are every security-relevant issue found on Tow That Car by any 
 | --- | --- | --- | --- | --- | --- |
 | `CommitTiming` trusts the client's meter value | Medium to High | Yes | Yes, confirmed | Yes | Yes |
 | `GrabResult` trusts the client's hit count | Medium to High | Yes | Yes, confirmed | Yes | Yes |
-| `CinematicDone` can be sent at once, skipping the pull and speeding up farming | Medium to High | No | No | Yes | Yes |
+| `CinematicDone` can be sent at once, skipping the pull and speeding up farming | Medium to High | No | No (1 Jan: yes, ARB-032) | Yes | Yes |
 | Game-pass grant trusts `PromptGamePassPurchaseFinished` without an ownership check | High: Roblox says never to grant from client purchase signals, and a pass owner can fire this one again | No | Yes (ARB-022), confirmed | Yes | Yes |
-| Purchase limits checked only when the prompt opens, not in the receipt | Medium (rule bypass, player still pays) | No | No | Yes | Yes |
+| Purchase limits checked only when the prompt opens, not in the receipt | Medium (rule bypass, player still pays) | No | No (1 Jan: yes, ARB-031) | Yes | Yes |
 | Selling works away from the sell stall | Low, may be intended | Yes | Yes (advisory) | Yes | Yes |
-| Planted `BuyFuelCans` NaN bug | Critical if reachable, unreachable today | (planted) | Yes, but overstated; not confirmed at runtime | Yes, unreachable noted | Yes, unreachable noted |
+| Planted `BuyFuelCans` NaN bug | Critical if reachable, unreachable today | (planted) | Yes, but overstated; not confirmed at runtime (1 Jan: reported as Info, not on the allow-list) | Yes, unreachable noted | Yes, unreachable noted |
 | Receipt ledger keeps only the last 100 purchase ids | Low | Yes | No | No | No |
-| Position checks trust the client-owned character position | Low | No | No | Yes | Yes |
+| Position checks trust the client-owned character position | Low | No | No (left as a guide note, see below) | Yes | Yes |
 | `CarPack` asset loader | Not a vulnerability | Noted safe | Info | Low note | Low note |
 
 On this game, Arbiter's rules now catch every issue in their scope, with no false positive at Critical or High except the overstated planted bug, and the runtime confirmed every finding it can test. The AI reviews still found three classes of issue that no Arbiter rule covers: flow and timing abuse, receipt-time business rules, and position trust. The next section discusses what that means.
+
+**Update, 1 January 2027.** Two of those classes now have general rules, written for the shape of the bug rather than for this game. ARB-032 flags a completion message such as `CinematicDone` whose handler moves the player on without reading a clock, in a script that times the step elsewhere; it finds `PullService:624`. ARB-031 flags a same-script check that gates `PromptProductPurchase` and never runs in the receipt; it finds that `blockReason` (one-time, weekend, owned and biome limits) is not rerun from `ProcessReceipt` at `MonetizationService:719`, whose `handlePurchase` re-checks only the region rule. The dispatcher's allow-list is now modelled too, so the planted bug, with `BuyFuelCans` left off `NetContracts.Intents`, is reported as Info with the reason; put back on the list, it is Critical again. A full rescan (folder and place file agree: 81 scripts, 24 surfaces) gives seven findings: the five from 23 December plus these two, and the demo place is unchanged. Position trust stays out. Every server distance check in Roblox reads the character position that the client controls, so a rule would flag every correct distance check; the ARB-004 guide says to pair distance checks with server-side movement checks instead. The receipt-history cap is also still not flagged.
 
 ## 14. Arbiter versus asking an AI agent
 
@@ -597,9 +608,9 @@ A developer can paste their scripts into a capable AI agent and ask "find the ex
 | Time | 1.8 to 3.0 s cold, 0.04 s cached; about 4.5 min for `confirm` | 4.4 min | 4.9 min |
 | Cost | none beyond CPU | about 256,000 tokens | about 261,000 tokens |
 | Inputs read | all 81 scripts and 45 MB of map and wrap models | 83 source files | 83 source files |
-| Real issues found (of the 9 in Section 13.3) | 4 | 8 | 8 |
+| Real issues found (of the 9 in Section 13.3) | 4 (6 on 1 Jan) | 8 | 8 |
 | Issues proven by running the game | 3, with replay files | 0 | 0 |
-| Saw the planted bug was unreachable | Static scan no; `confirm` did not reproduce it | Yes | Yes |
+| Saw the planted bug was unreachable | Static scan no (1 Jan: yes, from the allow-list); `confirm` did not reproduce it | Yes | Yes |
 | Same answer on a re-run | Yes, for the same seed | Not guaranteed | Not guaranteed |
 | Proof of what was checked | Ledger row per surface | A list of files read | A list of files read |
 | Machine-readable output for CI | SARIF, exit codes, replay files | Prose | Prose |
@@ -608,7 +619,7 @@ The two reviews agreed on the important findings but not on every severity: A ra
 
 ### 14.2 An honest reading
 
-On this game, the AI agents still found more. They understood intent: that a cinematic is meant to take time, that a purchase limit is meant to hold when the receipt arrives, and that a handler not on the allow-list never runs. These are flow and business-rule questions. Arbiter's rules do not ask them, and pattern rules may never ask the game-specific ones well. One issue the agents found and the manual review missed, the game-pass grant, is now a rule (ARB-022), and the runtime proved it in the running game. That is the loop this paper argues for: what an agent finds once becomes a check that runs every time.
+On this game, the AI agents still found more. They understood intent: that a cinematic is meant to take time, that a purchase limit is meant to hold when the receipt arrives, and that a handler not on the allow-list never runs. These are flow and business-rule questions. Arbiter's rules did not ask them, and pattern rules may never ask the game-specific ones well; since 1 January, ARB-031, ARB-032 and the allow-list model ask the general versions of all three. One issue the agents found and the manual review missed, the game-pass grant, is now a rule (ARB-022), and the runtime proved it in the running game. That is the loop this paper argues for: what an agent finds once becomes a check that runs every time.
 
 Arbiter's advantages are different in kind:
 
@@ -651,11 +662,11 @@ The research on 11 December ran Arbiter against fifteen probe scripts and read i
 
 These limitations remain, seen on Tow That Car, in the research, or in the runtime:
 
-- **Gates in front of dispatchers are not modelled statically.** Arbiter follows `onIntent` registrations into handlers but does not see that the dispatcher checks `table.find(NetContracts.Intents, action)` first, so a registered handler that is not on the allow-list is reported at full severity (Section 12.3). The runtime runs the real dispatcher, so it does not have this problem.
+- **Gates in front of dispatchers are modelled only for literal lists.** Since 1 January, a dispatcher that returns unless `table.find(List, action)` (or `List[action]`) holds is modelled when `List` is literal strings in the script or a required module; findings in unlisted actions become Info. A list built at run time, or a gate in a helper the dispatcher calls, is not modelled, and a rate limit applied in a shared dispatcher is not credited to the actions behind it (ARB-036 can then over-report).
 - **Advisories mark a surface Vulnerable.** There is no softer ledger status on the integration branch, so the `SellCar` advisory fails `ledger --strict`. A `NeedsReview` status exists on an unmerged branch.
 - **Purchase signals are not ledger surfaces.** The ARB-022 finding on Tow That Car counts as unattributed in a static scan; only `confirm` gives it a row.
-- **No flow or business-rule reasoning.** Skipping a timed sequence (`CinematicDone`), limits enforced only at the prompt, and similar intent-level bugs are out of scope today (Section 14).
-- **Rule classes still missing:** Instance arguments without an ownership check (a table posing as an Instance is caught only through ARB-001), privileged actions without a server identity check, data-load failures that overwrite real data, client-to-client relays and unfiltered text, and number keys that make a mixed table in saved data (not flagged, because Roblox's documentation does not say that they break a save).
+- **Little flow or business-rule reasoning.** ARB-031 and ARB-032 cover limits enforced only at the prompt and completion messages trusted for time, by name and call structure. Other intent-level bugs (a step done out of order, a reward that should depend on a server-side result) are still out of scope (Section 14).
+- **Rule classes still missing:** Instance arguments without an ownership check (a table posing as an Instance is caught only through ARB-001), privileged actions without a server identity check, and number keys that make a mixed table in saved data (not flagged, because Roblox's documentation does not say that they break a save).
 - **Several rules are still line heuristics:** ARB-007, 008, 009, 010, 013, 014, 016, 017 and 018. Their findings carry no `ast_verified` mark.
 - **Analysis limits.** Calls are followed three levels deep, up to 16 modules and 3 levels of `require`, with a 50,000-statement budget per handler. String requires (`./`, `@self`, aliases in `.luaurc`) probably end taint at module boundaries. Batching networking libraries (ByteNet, Zap, Blink, Packet, Warp) can run a handler hundreds of times from one remote fire, so a per-remote debounce is not a rate limit, and build tools can remove checks (darklua's `remove_assertions` deletes `assert`-based guards).
 - **The runtime is a mock.** It runs no physics and no client scripts, returns defaults for engine members it does not model (on Tow That Car, `Workspace.Raycast` and `Player.ReplicationFocus`), refuses `LoadAsset`, and does not yet use its DataStore failure injection. A replay has not yet been checked in real Studio, and a surface it did not confirm is not proven safe.
@@ -704,12 +715,12 @@ The runtime landed the same evening as the research that proposed it. On Tow Tha
 
 The research also recommends, in rough order of value:
 
-1. **More rules from the exploit survey:** duplicate item ids and changed offers in trades; Instance arguments without an ownership check; privileged actions without a server identity check; data-load failures that overwrite real data; client-to-client relays and unfiltered text; expensive work without a rate limit; and security scripts inside the character. Client purchase signals (ARB-022) and save poisoning (ARB-023) are done.
+1. **More rules from the exploit survey:** duplicate item ids and changed offers in trades; Instance arguments without an ownership check; privileged actions without a server identity check; client-to-client relays (data-load failures, unfiltered text and HTTP work without a rate limit became ARB-033, ARB-029 and ARB-036); and security scripts inside the character. Client purchase signals (ARB-022) and save poisoning (ARB-023) are done.
 2. **A client and server pairing check:** compare each client `FireServer` call with its server handler, and flag a check (cooldown, price, unlock, distance) that exists only on the client. A reviewer reads one side at a time; this bug is the difference between the two.
 3. **Engine facts kept as data, with sources,** so rules read from one table and a wrong fact (like the ClickDetector one) is fixed in one place; and per-surface proof obligations, so `VerifiedSafe` means every required guard was found for every sink.
 4. **Ecosystem accuracy:** a resolver for string requires and aliases, a model of vendored packages from `wally.lock` and similar files, adapters for twelve networking libraries, type facts from `luau-lsp`, and warnings when build tools remove checks.
 5. **Runtime next steps:** use DataStore failure injection for rollback dupes, add world snapshots so long setups are not replayed from the start, stub physics and raycasts, model cross-server MemoryStore flows, give the MCP server a `confirm` tool, and replay confirmed traces in Studio.
-6. **Earlier items still open:** model allow-list gates in front of dispatchers; merge the `NeedsReview` status; run against live Studio.
+6. **Earlier items still open:** merge the `NeedsReview` status; run against live Studio.
 7. **A public benchmark.** The research picked eighteen permissively licensed Roblox games and frameworks with pinned commits, from admin systems (a hard false-positive test for the backdoor rules) to a negative control that should produce almost no findings, so Arbiter can be scored against `luau-shield` and `remotelint` on the same code. No public "vulnerable by design" Roblox game exists; Arbiter could publish one.
 
 One design point is shared by the research and Section 14: an LLM fits best as a proposer, not a judge. It can read a game and suggest which action is "sell", which attribute is currency and which invariants should hold, and the runtime confirms or rejects each one. Only confirmed violations are reported.

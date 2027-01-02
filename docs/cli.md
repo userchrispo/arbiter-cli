@@ -215,7 +215,7 @@ cargo build --release --locked --bin arbiter
 | --- | --- |
 | `crates/arbiter-dom` | Read saved files and source trees into the project graph. |
 | `crates/arbiter-adapters` | Recognize interactions and framework callbacks. |
-| `crates/arbiter-taint` | Run the 18 rules and produce findings, the ledger and SARIF. |
+| `crates/arbiter-taint` | Run the 37 rules and produce findings, the ledger and SARIF. |
 | `crates/arbiter-patcher` | Build and syntax-check proposed edits. |
 | `crates/arbiter-cli` | Select the scan scope, compare snapshots, explain rules and format reports. |
 | `crates/arbiter-mcp` | Serve editor tools over standard input and output. |

@@ -33,7 +33,7 @@ pub fn guide(id: &str) -> Option<Guide> {
         "ARB-004" => (
             "Confirm the player is close enough",
             "A prompt on screen does not establish that a player can collect the item.",
-            "Have the server check the character, target, allowed range and eligibility before granting the reward.",
+            "Have the server check the character, target, allowed range and eligibility before granting the reward. The character's position comes from the player's client, so for valuable rewards also check on the server that the character could have moved there (speed since the last check).",
             "Walk up to the pickup. Confirm it becomes available at the intended range and grants once.",
         ),
         "ARB-005" => (

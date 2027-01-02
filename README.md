@@ -1,6 +1,6 @@
 # Arbiter
 
-**Check your game in Studio and review Luau after every edit.** Arbiter runs 18 local checks on a saved Studio place, a model, a source folder or a single script. It points to the script and line, explains what could go wrong, and gives you a way to test the change.
+**Check your game in Studio and review Luau after every edit.** Arbiter runs 37 local checks on a saved Studio place, a model, a source folder or a single script. It points to the script and line, explains what could go wrong, and gives you a way to test the change.
 
 Say an assistant adds a “Ready” popup. In a quick playtest, the popup appears. But does the server need to wait for the client to reply before starting the round?
 
@@ -10,7 +10,7 @@ Say an assistant adds a “Ready” popup. In a quick playtest, the popup appear
   InvokeClient waits for the client code to return. A notification can stall the server task that sent it.
 ```
 
-[See a sample report](docs/example.md) · [Try the before-and-after example](#try-it-on-one-line) · [CLI reference](docs/cli.md) · [GitHub Actions](docs/cli.md#github-actions) · [Benchmarks](benches/README.md)
+[See a sample report](docs/example.md) · [Try the before-and-after example](#try-it-on-one-line) · [CLI reference](docs/cli.md) · [GitHub Actions](docs/cli.md#github-actions) · [Benchmarks](benches/README.md) · [Security rules](docs/security-engine.md)
 
 ## Compare playtests in Studio
 
