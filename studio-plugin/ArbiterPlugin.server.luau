@@ -1001,8 +1001,8 @@ local function attachAdvice()
 	local function request(pair: boolean)
 		if busy or not page.Visible or not widget.Enabled or not RunService:IsStudio() or stopProfile then return end
 		if not pair and (session == "" or question.Text ~= original) then return end
-		local token = pair and access.Text or session
-		if #token ~= 36 or not token:match("^ARB%-%x+$") then
+		local token: string = if pair then tostring(access.Text) else session
+		if #token ~= 36 or not string.match(token, "^ARB%-%x+$") then
 			access.Text = ""
 			status.Text = "Paste the ARB- code. Keep your API key out of Studio."
 			arrange()
@@ -1037,7 +1037,7 @@ local function attachAdvice()
 			status.Text = "Ready. No question has been sent yet."
 		elseif res.Success and not pair and type(data.answer) == "string" and #data.answer <= 4800 then
 			status.Text = provider == "MCP" and "Question shared. Continue in your AI app." or "AI advice can be wrong. Check it in a saved copy before making changes."
-			answer.Text = data.answer:gsub("%s+", " ")
+			answer.Text = (string.gsub(tostring(data.answer), "%s+", " "))
 		else
 			status.Text = "No answer. Check the model name, provider access and account limits."
 		end
@@ -1246,24 +1246,20 @@ local function startTraceRecording()
 	if RunService:IsServer() then
 		for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
 			if desc:IsA("RemoteEvent") then
-				table.insert(
-					traceConns,
-					desc.OnServerEvent:Connect(function(_player: Player, ...: any)
-						pushTraceEvent("remote_event", desc:GetFullName(), desc.Name, { ... })
-					end)
-				)
+				local conn: RBXScriptConnection = desc.OnServerEvent:Connect(function(_player: Player, ...: any)
+					pushTraceEvent("remote_event", desc:GetFullName(), desc.Name, { ... })
+				end)
+				table.insert(traceConns, conn)
 			end
 		end
 	end
 
 	for _, desc in ipairs(workspace:GetDescendants()) do
 		if desc:IsA("ClickDetector") then
-			table.insert(
-				traceConns,
-				desc.MouseClick:Connect(function(_player: Player)
-					pushTraceEvent("click_detector", desc:GetFullName(), desc.Name, {})
-				end)
-			)
+			local conn: RBXScriptConnection = desc.MouseClick:Connect(function(_player: Player)
+				pushTraceEvent("click_detector", desc:GetFullName(), desc.Name, {})
+			end)
+			table.insert(traceConns, conn)
 		end
 	end
 end
