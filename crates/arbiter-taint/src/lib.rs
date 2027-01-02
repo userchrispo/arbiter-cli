@@ -5,6 +5,7 @@ mod ast_taint;
 use ast_rules::{Receipt, StructRule};
 use ast_taint::{AstRule, HandlerSpan};
 mod ast_outcome;
+mod ast_load;
 mod ast_rules;
 mod directory;
 mod gates;
@@ -441,6 +442,13 @@ pub fn all_rules() -> Vec<RuleMetadata> {
             category: "Economy",
             severity: Severity::Medium,
             summary: "A handler for a client message such as CinematicDone or RaceFinished moves the player on without checking how much time has passed, in a script that times the step elsewhere, so a client can send it at once and skip the wait.",
+        },
+        RuleMetadata {
+            id: "ARB-033",
+            name: "Default data used after a failed load",
+            category: "DataStore",
+            severity: Severity::High,
+            summary: "A pcall'd GetAsync or UpdateAsync falls back to default data on failure as well as for new players, in a script that saves, so an outage makes the next save overwrite the player's real data with defaults.",
         },
     ]
 }
@@ -1840,6 +1848,17 @@ fn analyze_script(
                 true,
             ));
         }
+        // ARB-033: default data after a failed load, in a script that saves.
+        for line in ast_load::failed_load_defaults(&script.source) {
+            findings.push(structural_rule_finding(
+                "ARB-033",
+                &clean_script,
+                &lines,
+                line,
+                None,
+                true,
+            ));
+        }
         // ARB-031: checks run before the prompt but not in the receipt.
         for f in structural.iter().flat_map(|s| &s.receipt_rechecks) {
             findings.push(structural_rule_finding(
@@ -3081,6 +3100,14 @@ fn structural_rule_finding(
             format!("{method} ends a step that this script otherwise times (os.clock, task.delay), but its handler never checks how long the step took. A client can send {method} at once and skip the wait, finishing the step, and whatever it rewards, faster than intended."),
             "Record on the server when the step started (os.clock()) and ignore, or hold until the minimum time, a completion that arrives too early. Treat the client's message as a hint, not as proof that the time has passed.",
             vec!["CLIENT_TIMED_STEP".into()],
+        ),
+        "ARB-033" => (
+            "Default data used after a failed load".into(),
+            "DataStore",
+            Severity::High,
+            "This DataStore load falls back to default data when the pcall fails, not only when the player is new, and the script saves later. During an outage or a throttle, the player plays on defaults and the next save writes them over their real progress.".into(),
+            "On failure do not use defaults: retry with a backoff, then kick the player or mark the session as not loaded and skip every save for it. Use defaults only when the load succeeded and returned nil. Session-locking libraries such as ProfileStore do this for you.",
+            vec!["FAILED_LOAD_OVERWRITE".into()],
         ),
         "ARB-015" => (
             format!("Unguarded DataStore:{method} without pcall"),

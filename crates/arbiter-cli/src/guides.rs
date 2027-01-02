@@ -204,6 +204,12 @@ pub fn guide(id: &str) -> Option<Guide> {
             "Record when the step started with os.clock() and ignore a completion that arrives before the minimum time.",
             "Send the completion right after the step starts from a test client and check that nothing moves on early.",
         ),
+        "ARB-033" => (
+            "Stop when a save fails to load",
+            "If the game goes on with default data after a failed load, the next save writes those defaults over the player's real progress.",
+            "On failure, retry with a backoff, then kick the player or mark the session as not loaded and skip its saves. Use defaults only when the load worked and found nothing.",
+            "Make GetAsync fail in a test (for example with arbiter confirm's DataStore failure mode or a mock) and check that nothing is saved for that player.",
+        ),
         _ => return None,
     };
     Some(Guide {
