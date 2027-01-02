@@ -4,8 +4,8 @@ mod asset_provenance;
 mod ast_taint;
 use ast_rules::{Receipt, StructRule};
 use ast_taint::{AstRule, HandlerSpan};
-mod ast_outcome;
 mod ast_load;
+mod ast_outcome;
 mod ast_rules;
 mod directory;
 mod gates;
@@ -449,6 +449,34 @@ pub fn all_rules() -> Vec<RuleMetadata> {
             category: "DataStore",
             severity: Severity::High,
             summary: "A pcall'd GetAsync or UpdateAsync falls back to default data on failure as well as for new players, in a script that saves, so an outage makes the next save overwrite the player's real data with defaults.",
+        },
+        RuleMetadata {
+            id: "ARB-034",
+            name: "Text filter call outside pcall",
+            category: "Compliance",
+            severity: Severity::Medium,
+            summary: "TextService:FilterStringAsync or a TextFilterResult getter runs outside pcall in a handler; a filter failure stops the handler, and showing the text anyway breaks Roblox's filtering rules.",
+        },
+        RuleMetadata {
+            id: "ARB-035",
+            name: "JSONDecode of client text after a state change",
+            category: "Availability",
+            severity: Severity::Medium,
+            summary: "A remote handler changes state and then calls HttpService:JSONDecode outside pcall, so malformed client text stops it halfway through.",
+        },
+        RuleMetadata {
+            id: "ARB-036",
+            name: "HTTP request on every remote call with no rate limit",
+            category: "Availability",
+            severity: Severity::Medium,
+            summary: "A remote handler calls HttpService:GetAsync, PostAsync or RequestAsync each time it fires, with no cooldown or budget, so one client can use up the 500 requests per minute that every HTTP feature shares.",
+        },
+        RuleMetadata {
+            id: "ARB-037",
+            name: "Chat message metadata trusted on the server",
+            category: "Trust Boundary",
+            severity: Severity::Medium,
+            summary: "A TextChannel.ShouldDeliverCallback reads TextChatMessage.Metadata, which the sender's client sets, to decide delivery.",
         },
     ]
 }
@@ -1786,6 +1814,10 @@ fn analyze_script(
                         StructRule::DataStorePcall => "ARB-015",
                         StructRule::ClientOutcome => "ARB-019",
                         StructRule::TimedStep => "ARB-032",
+                        StructRule::FilterPcall => "ARB-034",
+                        StructRule::DecodeAfterChange => "ARB-035",
+                        StructRule::HttpRate => "ARB-036",
+                        StructRule::ChatMetadata => "ARB-037",
                         StructRule::PromptPurchaseGrant
                         | StructRule::GamePassGrant
                         | StructRule::ReceiptRecheck => continue,
@@ -3108,6 +3140,38 @@ fn structural_rule_finding(
             "This DataStore load falls back to default data when the pcall fails, not only when the player is new, and the script saves later. During an outage or a throttle, the player plays on defaults and the next save writes them over their real progress.".into(),
             "On failure do not use defaults: retry with a backoff, then kick the player or mark the session as not loaded and skip every save for it. Use defaults only when the load succeeded and returned nil. Session-locking libraries such as ProfileStore do this for you.",
             vec!["FAILED_LOAD_OVERWRITE".into()],
+        ),
+        "ARB-034" => (
+            format!("Text filter call {method} outside pcall"),
+            "Compliance",
+            Severity::Medium,
+            format!("TextService:{method} is a web call that can fail, and it runs here outside pcall. When it fails the handler stops with an error, and code that works around that by showing the text anyway sends unfiltered text, which Roblox does not allow."),
+            "Wrap the filter and the getter in pcall. When either fails, show nothing (or a placeholder such as \"[message not sent]\"); never fall back to the raw text.",
+            vec!["UNGUARDED_FILTER".into()],
+        ),
+        "ARB-035" => (
+            "JSONDecode of client text after a state change".into(),
+            "Availability",
+            Severity::Medium,
+            "This handler changes state and then calls HttpService:JSONDecode outside pcall. A client string that is not valid JSON makes JSONDecode throw, so the handler stops with the first half of its work done and the rest never run.".into(),
+            "Decode first, inside pcall, and return early if it fails or the result is not the shape you expect; change state only after the input is known to be good.",
+            vec!["PARTIAL_UPDATE_ON_ERROR".into()],
+        ),
+        "ARB-036" => (
+            format!("HTTP request on every remote call ({method}) with no rate limit"),
+            "Availability",
+            Severity::Medium,
+            format!("This remote handler makes an HttpService:{method} request each time a client fires it, with no cooldown. Roblox caps HttpService at 500 requests per minute, shared by every HTTP feature of the game, so one client can use the budget up and break the others (and spend the quota of the service being called)."),
+            "Keep a per-player cooldown (compare os.clock() with the player's last request) and a server-wide budget, cache results where you can, and queue or drop requests past the limit.",
+            vec!["UNBOUNDED_HTTP".into()],
+        ),
+        "ARB-037" => (
+            "Chat message metadata trusted on the server".into(),
+            "Trust Boundary",
+            Severity::Medium,
+            "This ShouldDeliverCallback reads TextChatMessage.Metadata. The sender's client sets Metadata (TextChannel:SendAsync(text, metadata)), so a client can send any value, for example one that claims a staff role or a team, and change who receives the message.".into(),
+            "Decide delivery from server state only: the sender's TextSource.UserId, their team or attributes the server set. Use Metadata only for display on the client.",
+            vec!["CLIENT_METADATA".into()],
         ),
         "ARB-015" => (
             format!("Unguarded DataStore:{method} without pcall"),

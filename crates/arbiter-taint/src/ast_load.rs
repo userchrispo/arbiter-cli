@@ -131,7 +131,9 @@ fn is_default(e: &Expression) -> bool {
             default_word(head)
                 || call.suffixes().any(|s| match s {
                     Suffix::Call(Call::AnonymousCall(a)) => a.to_string().split(',').any(|arg| {
-                        default_word(arg.trim_matches(|c: char| c == '(' || c == ')' || c.is_whitespace()))
+                        default_word(
+                            arg.trim_matches(|c: char| c == '(' || c == ')' || c.is_whitespace()),
+                        )
                     }),
                     _ => false,
                 })
@@ -141,9 +143,12 @@ fn is_default(e: &Expression) -> bool {
 }
 
 fn default_word(text: &str) -> bool {
-    text.split(['.', ':'])
-        .flat_map(words)
-        .any(|w| matches!(w.as_str(), "default" | "defaults" | "template" | "new" | "copy" | "clone" | "blank" | "fresh"))
+    text.split(['.', ':']).flat_map(words).any(|w| {
+        matches!(
+            w.as_str(),
+            "default" | "defaults" | "template" | "new" | "copy" | "clone" | "blank" | "fresh"
+        )
+    })
 }
 
 /// Lines of statements in `block` that assign default data.
@@ -192,7 +197,7 @@ impl Loads {
             let Stmt::LocalAssignment(la) = stmt else {
                 continue;
             };
-            let names: Vec<String> = la.names().iter().map(|n| ident(n)).collect();
+            let names: Vec<String> = la.names().iter().map(ident).collect();
             let (Some(ok), Some(first)) = (names.first(), la.expressions().iter().next()) else {
                 continue;
             };
@@ -200,7 +205,8 @@ impl Loads {
                 continue;
             }
             let rest = &stmts[i + 1..];
-            let mut exit = matches!(block.last_stmt(), Some(LastStmt::Return(_))) && rest.is_empty();
+            let mut exit =
+                matches!(block.last_stmt(), Some(LastStmt::Return(_))) && rest.is_empty();
             let mut defaults = Vec::new();
             for s in rest {
                 match s {
@@ -208,8 +214,7 @@ impl Loads {
                         if tests_failure(ifs.condition(), ok) && exits(ifs.block()) {
                             exit = true;
                         }
-                        if tests_success(ifs.condition(), ok)
-                            && ifs.else_block().is_some_and(exits)
+                        if tests_success(ifs.condition(), ok) && ifs.else_block().is_some_and(exits)
                         {
                             exit = true;
                         }
@@ -279,7 +284,8 @@ pub(crate) fn failed_load_defaults(src: &str) -> Vec<usize> {
 mod tests {
     use super::failed_load_defaults;
 
-    const SAVE: &str = "Players.PlayerRemoving:Connect(function(p) store:SetAsync(p.UserId, sessions[p]) end)\n";
+    const SAVE: &str =
+        "Players.PlayerRemoving:Connect(function(p) store:SetAsync(p.UserId, sessions[p]) end)\n";
 
     fn load(body: &str) -> Vec<usize> {
         failed_load_defaults(&format!(

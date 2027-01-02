@@ -210,6 +210,30 @@ pub fn guide(id: &str) -> Option<Guide> {
             "On failure, retry with a backoff, then kick the player or mark the session as not loaded and skip its saves. Use defaults only when the load worked and found nothing.",
             "Make GetAsync fail in a test (for example with arbiter confirm's DataStore failure mode or a mock) and check that nothing is saved for that player.",
         ),
+        "ARB-034" => (
+            "Filter text inside pcall",
+            "The text filter is a web call that can fail, and a failure outside pcall stops the handler or tempts a fallback to the raw text.",
+            "Wrap FilterStringAsync and the getter in pcall, and show nothing when either fails.",
+            "Make the filter call fail in a test and check that no text reaches other players.",
+        ),
+        "ARB-035" => (
+            "Decode client JSON before changing anything",
+            "Bad JSON makes JSONDecode throw, and a handler that already changed state stops halfway.",
+            "Decode first inside pcall, check the result's shape, and change state only after that.",
+            "Fire the remote with text that is not JSON and check that nothing changed.",
+        ),
+        "ARB-036" => (
+            "Rate-limit remotes that make HTTP requests",
+            "Every HTTP feature of the game shares 500 requests per minute, and one client firing a remote can use them up.",
+            "Keep a per-player cooldown and a server-wide budget, and cache results where you can.",
+            "Fire the remote many times a second from a test client and check that only a few requests go out.",
+        ),
+        "ARB-037" => (
+            "Decide chat delivery from server state",
+            "The sender's client sets a chat message's Metadata, so it can claim anything.",
+            "Use the sender's UserId, team or server-set attributes in ShouldDeliverCallback, and keep Metadata for display.",
+            "Send a message with made-up Metadata from a test client and check that delivery does not change.",
+        ),
         _ => return None,
     };
     Some(Guide {

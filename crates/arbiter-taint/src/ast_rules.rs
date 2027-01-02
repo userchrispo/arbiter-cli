@@ -76,6 +76,15 @@ pub(crate) enum StructRule {
     /// ARB-032: a "done" / "finished" message that ends a timed step with no check of
     /// the time that has passed; `method` is the message's name.
     TimedStep,
+    /// ARB-034: a TextService filter call outside `pcall`; `method` is the call.
+    FilterPcall,
+    /// ARB-035: `JSONDecode` outside `pcall` after the handler has changed state.
+    DecodeAfterChange,
+    /// ARB-036: an HTTP request on every remote call with no rate limit; `method`
+    /// is the HttpService method.
+    HttpRate,
+    /// ARB-037: `ShouldDeliverCallback` decides on `TextChatMessage.Metadata`.
+    ChatMetadata,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,6 +185,11 @@ fn analyze_ast(
         if facts.timed {
             findings.extend(timed_step(&w.events, anchor_text, &view));
         }
+        findings.extend(filter_outside_pcall(&w.events));
+        findings.extend(decode_after_change(&w.events));
+        if !h.instance_event && !h.engine_bounded {
+            findings.extend(http_without_rate_limit(&w.events));
+        }
         match crate::ast_outcome::client_outcome(&view, h) {
             Ok(Some((line, target))) => findings.push(StructFinding {
                 rule: StructRule::ClientOutcome,
@@ -185,6 +199,28 @@ fn analyze_ast(
             }),
             Ok(None) => {}
             Err(()) => handlers_complete = false,
+        }
+    }
+    for (line, cb) in &facts.deliver_callbacks {
+        let body = match cb {
+            Callback::Body(b) => Some(*b),
+            Callback::Named(n) => view.functions.get(n).copied(),
+            Callback::Unknown => None,
+        };
+        let Some(body) = body else { continue };
+        let mut w = Walker::new(&view);
+        w.body(body);
+        let reads = w
+            .events
+            .iter()
+            .any(|e| matches!(&e.kind, Kind::Index(k) if k == "Metadata"));
+        if reads && !w.exhausted() {
+            findings.push(StructFinding {
+                rule: StructRule::ChatMetadata,
+                line: *line,
+                method: None,
+                target: None,
+            });
         }
     }
     findings.sort_by_key(|f| (f.line, f.rule));
@@ -286,38 +322,177 @@ fn step_end_name(anchor_text: &str) -> Option<String> {
 /// message at once and skip the wait the step was meant to take.
 fn timed_step(events: &[Event], anchor_text: &str, view: &IndexView<'_>) -> Option<StructFinding> {
     let name = step_end_name(anchor_text)?;
-    let on_path = || events.iter().filter(|e| !e.deferred);
-    let reads_clock = on_path().any(|e| match &e.kind {
-        Kind::Call { name, .. } => matches!(
-            last_segment(name),
-            "clock" | "tick" | "time" | "GetServerTimeNow" | "now"
-        ),
-        Kind::Index(k) => k == "DistributedGameTime",
-        Kind::Condition(roots) => roots.iter().any(|r| {
-            let low = r.to_ascii_lowercase();
-            // `os.clock() - t < MIN`, `tick() >= readyAt`: the roots of a clock read.
-            matches!(r.as_str(), "os" | "tick" | "time" | "DateTime")
-                || low.contains("elapsed")
-                || low.contains("deadline")
-        }),
-        _ => false,
-    });
-    if reads_clock {
+    if reads_clock(events) {
         return None;
     }
-    let acts = on_path().find(|e| match &e.kind {
-        Kind::Call {
-            name,
-            method: false,
-            ..
-        } => view.functions.contains_key(name.as_str()),
-        Kind::Assign { .. } | Kind::CurrencyUpdate => true,
-        _ => false,
-    })?;
+    let acts = events
+        .iter()
+        .filter(|e| !e.deferred)
+        .find(|e| match &e.kind {
+            Kind::Call {
+                name,
+                method: false,
+                ..
+            } => view.functions.contains_key(name.as_str()),
+            Kind::Assign { .. } | Kind::CurrencyUpdate => true,
+            _ => false,
+        })?;
     Some(StructFinding {
         rule: StructRule::TimedStep,
         line: acts.line,
         method: Some(name),
+        target: None,
+    })
+}
+
+/// Whether the handler's own path reads a clock: `os.clock()`, `tick()`,
+/// `workspace:GetServerTimeNow()`, `DateTime.now()`, or compares an elapsed time.
+fn reads_clock(events: &[Event]) -> bool {
+    events
+        .iter()
+        .filter(|e| !e.deferred)
+        .any(|e| match &e.kind {
+            Kind::Call { name, .. } => matches!(
+                last_segment(name),
+                "clock" | "tick" | "time" | "GetServerTimeNow" | "now"
+            ),
+            Kind::Index(k) => k == "DistributedGameTime",
+            Kind::Condition(roots) => roots.iter().any(|r| {
+                let low = r.to_ascii_lowercase();
+                // `os.clock() - t < MIN`, `tick() >= readyAt`: the roots of a clock read.
+                matches!(r.as_str(), "os" | "tick" | "time" | "DateTime")
+                    || low.contains("elapsed")
+                    || low.contains("deadline")
+            }),
+            _ => false,
+        })
+}
+
+const FILTER_METHODS: [&str; 5] = [
+    "FilterStringAsync",
+    "GetNonChatStringForBroadcastAsync",
+    "GetNonChatStringForUserAsync",
+    "GetChatForUserAsync",
+    "FilterAndTranslateStringAsync",
+];
+
+/// ARB-034. `TextService:FilterStringAsync` and the `TextFilterResult` getters are web
+/// calls that can fail, and Roblox's documentation says to wrap them in `pcall`.
+/// Outside one, a failure stops the handler with an error, and the usual way around
+/// that (showing the text anyway) breaks Roblox's filtering rules.
+fn filter_outside_pcall(events: &[Event]) -> Vec<StructFinding> {
+    events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            Kind::Call {
+                name,
+                method: true,
+                in_pcall: false,
+                ..
+            } if FILTER_METHODS.contains(&name.as_str()) => Some(StructFinding {
+                rule: StructRule::FilterPcall,
+                line: e.line,
+                method: Some(name.clone()),
+                target: None,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// ARB-035. A remote handler that changes shared state (a field, currency, an economy
+/// call or a DataStore write) and then calls `HttpService:JSONDecode` outside `pcall`:
+/// a client string that is not valid JSON raises an error there, and the handler stops
+/// with the first half of its work done and the rest (the refund, the matching write)
+/// never run.
+fn decode_after_change(events: &[Event]) -> Option<StructFinding> {
+    let on_path: Vec<&Event> = events.iter().filter(|e| !e.deferred).collect();
+    let decode = on_path.iter().position(|e| {
+        matches!(&e.kind, Kind::Call { name, method: true, in_pcall: false, .. } if name == "JSONDecode")
+    })?;
+    let changed = on_path[..decode].iter().any(|e| match &e.kind {
+        Kind::Assign { .. } | Kind::CurrencyUpdate => true,
+        Kind::Call { name, method, .. } => {
+            is_economy_call(name)
+                || (*method
+                    && matches!(
+                        name.as_str(),
+                        "SetAsync"
+                            | "UpdateAsync"
+                            | "IncrementAsync"
+                            | "RemoveAsync"
+                            | "SetAttribute"
+                    ))
+        }
+        _ => false,
+    });
+    changed.then(|| StructFinding {
+        rule: StructRule::DecodeAfterChange,
+        line: on_path[decode].line,
+        method: None,
+        target: None,
+    })
+}
+
+/// Names that show a handler limits how often it runs: a cooldown, a rate limit, a
+/// throttle, a token bucket, a last-request time, a lock.
+fn rate_limit_name(text: &str) -> bool {
+    words(last_segment(text)).iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "cooldown"
+                | "cooldowns"
+                | "rate"
+                | "ratelimit"
+                | "throttle"
+                | "throttled"
+                | "limit"
+                | "limiter"
+                | "bucket"
+                | "buckets"
+                | "budget"
+                | "debounce"
+                | "busy"
+                | "lock"
+                | "locked"
+                | "last"
+                | "allow"
+                | "quota"
+                | "pending"
+                | "inflight"
+        )
+    })
+}
+
+/// ARB-036. Roblox caps HttpService at 500 requests per minute, shared by every HTTP
+/// feature of the game. A remote handler that makes a request on each call, with no
+/// cooldown, lets one client use that budget up (and the quota of the service it
+/// calls) and break the game's other HTTP features.
+fn http_without_rate_limit(events: &[Event]) -> Option<StructFinding> {
+    let request = events.iter().find(|e| {
+        matches!(&e.kind, Kind::Call { name, method: true, receiver, .. }
+            if matches!(name.as_str(), "GetAsync" | "PostAsync" | "RequestAsync")
+                && receiver.contains("Http"))
+    })?;
+    if reads_clock(events) {
+        return None;
+    }
+    let limited = events.iter().any(|e| match &e.kind {
+        Kind::Condition(roots) => roots.iter().any(|r| rate_limit_name(r)),
+        Kind::Assign { root, .. } => rate_limit_name(root),
+        Kind::Call { name, .. } => rate_limit_name(name),
+        _ => false,
+    });
+    if limited {
+        return None;
+    }
+    let Kind::Call { name, .. } = &request.kind else {
+        return None;
+    };
+    Some(StructFinding {
+        rule: StructRule::HttpRate,
+        line: request.line,
+        method: Some(name.clone()),
         target: None,
     })
 }
@@ -863,6 +1038,8 @@ struct ScriptFacts<'a> {
     receipts: Vec<(usize, Callback<'a>)>,
     /// `MarketplaceService.Prompt...PurchaseFinished:Connect(handler)` registrations.
     purchase_handlers: Vec<(usize, PurchaseSignal, Callback<'a>)>,
+    /// `TextChannel.ShouldDeliverCallback = fn` assignments (ARB-037).
+    deliver_callbacks: Vec<(usize, Callback<'a>)>,
 }
 
 const DATASTORE_GETTERS: [&str; 3] = ["GetDataStore", "GetOrderedDataStore", "GetGlobalDataStore"];
@@ -938,6 +1115,13 @@ impl<'a> ScriptFacts<'a> {
                         || var_ends_with(v, "ProcessReceipt")
                     {
                         self.receipts.push((line, Callback::of(e)));
+                    }
+                    if path
+                        .as_deref()
+                        .is_some_and(|p| last_segment(p) == "ShouldDeliverCallback")
+                        || var_ends_with(v, "ShouldDeliverCallback")
+                    {
+                        self.deliver_callbacks.push((line, Callback::of(e)));
                     }
                 }
                 for e in a.expressions() {
@@ -1631,6 +1815,43 @@ end)\n";
         // A one-word name such as Done or End is too vague to call a step.
         let vague = skippable.replace("CinematicDone", "Done");
         assert!(hits(&vague, StructRule::TimedStep).is_empty());
+    }
+
+    #[test]
+    fn filter_calls_need_pcall() {
+        let bare = "Chat.OnServerEvent:Connect(function(player, text)\n    local r = TextService:FilterStringAsync(text, player.UserId)\n    local shown = r:GetNonChatStringForBroadcastAsync()\nend)\n";
+        assert_eq!(hits(bare, StructRule::FilterPcall), vec![2, 3]);
+        let guarded = "Chat.OnServerEvent:Connect(function(player, text)\n    local ok, shown = pcall(function()\n        return TextService:FilterStringAsync(text, player.UserId):GetNonChatStringForBroadcastAsync()\n    end)\nend)\n";
+        assert!(hits(guarded, StructRule::FilterPcall).is_empty());
+    }
+
+    #[test]
+    fn json_decode_after_a_change_needs_pcall() {
+        let half = "Save.OnServerEvent:Connect(function(player, blob)\n    player:SetAttribute(\"Saving\", true)\n    local data = HttpService:JSONDecode(blob)\nend)\n";
+        assert_eq!(hits(half, StructRule::DecodeAfterChange), vec![3]);
+        // Decoding first, or inside pcall, leaves nothing half done.
+        let first = "Save.OnServerEvent:Connect(function(player, blob)\n    local data = HttpService:JSONDecode(blob)\n    player:SetAttribute(\"Saving\", true)\nend)\n";
+        assert!(hits(first, StructRule::DecodeAfterChange).is_empty());
+        let guarded = "Save.OnServerEvent:Connect(function(player, blob)\n    player:SetAttribute(\"Saving\", true)\n    local ok, data = pcall(HttpService.JSONDecode, HttpService, blob)\nend)\n";
+        assert!(hits(guarded, StructRule::DecodeAfterChange).is_empty());
+    }
+
+    #[test]
+    fn http_per_remote_call_needs_a_rate_limit() {
+        let open = "Lookup.OnServerEvent:Connect(function(player, id)\n    local body = HttpService:GetAsync(BASE .. tostring(player.UserId))\nend)\n";
+        assert_eq!(hits(open, StructRule::HttpRate), vec![2]);
+        let timed = "local last = {}\nLookup.OnServerEvent:Connect(function(player, id)\n    if last[player] and os.clock() - last[player] < 10 then return end\n    last[player] = os.clock()\n    local body = HttpService:GetAsync(BASE)\nend)\n";
+        assert!(hits(timed, StructRule::HttpRate).is_empty());
+        let limiter = "Lookup.OnServerEvent:Connect(function(player, id)\n    if not RateLimiter.check(player) then return end\n    HttpService:PostAsync(URL, \"{}\")\nend)\n";
+        assert!(hits(limiter, StructRule::HttpRate).is_empty());
+    }
+
+    #[test]
+    fn deliver_callbacks_must_not_trust_metadata() {
+        let trusting = "channel.ShouldDeliverCallback = function(message, target)\n    if message.Metadata == \"staff\" then return true end\n    return target.UserId ~= 0\nend\n";
+        assert_eq!(hits(trusting, StructRule::ChatMetadata), vec![1]);
+        let server_state = "channel.ShouldDeliverCallback = function(message, target)\n    return message.TextSource.UserId ~= target.UserId\nend\n";
+        assert!(hits(server_state, StructRule::ChatMetadata).is_empty());
     }
 
     #[test]
