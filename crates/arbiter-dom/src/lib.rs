@@ -145,7 +145,7 @@ impl ProjectGraph {
         let keep = |p: &Path| include(p.strip_prefix(path).unwrap_or(p));
         graph
             .scripts
-            .retain(|s| s.disk_path.as_deref().is_some_and(&keep));
+            .retain(|s| s.disk_path.as_deref().is_some_and(keep));
         graph.blink_files.retain(|f| keep(&f.path));
         graph.zap_files.retain(|f| keep(&f.path));
         Ok(graph)

@@ -6,6 +6,12 @@
 
 local ChangeHistoryService = game:GetService("ChangeHistoryService")
 local HttpService = game:GetService("HttpService")
+
+-- Request headers typed for HttpService:RequestAsync (a table literal would be
+-- inferred as a sealed table, which the checker won't pass as headers).
+local function httpHeaders(values: { [string]: string | Secret }): { [string]: string | Secret }
+	return values
+end
 local LogService = game:GetService("LogService")
 local Players = game:GetService("Players")
 local ProximityPromptService = game:GetService("ProximityPromptService")
@@ -293,7 +299,7 @@ local traceBtn = button(bridgePanel, "Trace", 110, "Record Phase-1 Playtest Trac
 local disclaimer = label(footer, "Scope", 0, 39, "Recording stays on this device and leaves your game unchanged.", 13, muted)
 
 local function layout()
-	local wide = scroll.AbsoluteSize ~= nil and scroll.AbsoluteSize.X >= 675
+	local wide = scroll.AbsoluteSize.X >= 675
 	localTag.Visible = scroll.AbsoluteSize.X >= 450
 	local empty = guide.Visible
 	local rowY = if empty then 60 else 67
@@ -451,9 +457,9 @@ local function compareCaptures(before: Summary, after: Summary)
 end
 
 local function snapshotStats()
-	local ok, snapshot = pcall(function()
+	local ok, snapshot = pcall(function(): { [string]: number }?
 		local stats = game:GetService("Stats")
-		local values = {
+		local values: { [string]: number } = {
 			memory_mb = stats:GetTotalMemoryUsageMb(),
 			instances = stats.InstanceCount,
 			data_receive_kbps = stats.DataReceiveKbps,
@@ -1003,11 +1009,12 @@ local function attachAdvice()
 		local ok, res, data = pcall(function()
 			local response = HttpService:RequestAsync({
 				Url = "http://127.0.0.1:49123/" .. (pair and "connect" or "advice"),
-				Method = "POST", Headers = {["Content-Type"]="application/json", ["X-Arbiter-Code"]=token},
+				Method = "POST", Headers = httpHeaders({["Content-Type"]="application/json", ["X-Arbiter-Code"]=token}),
 				Body = pair and "{}" or HttpService:JSONEncode({question=original}),
 			})
-			if #response.Body > 12000 then error("Large answer") end
-			return response, HttpService:JSONDecode(response.Body)
+			local body = response.Body or ""
+			if #body > 12000 then error("Large answer") end
+			return response, HttpService:JSONDecode(body)
 		end)
 		if seq ~= ticket then return end
 		busy = false
@@ -1222,10 +1229,10 @@ local function stopAndUploadTrace()
 		return HttpService:RequestAsync({
 			Url = LOOPBACK_BASE .. "/api/studio/trace",
 			Method = "POST",
-			Headers = {
+			Headers = httpHeaders({
 				["Content-Type"] = "application/json",
 				["Authorization"] = "Bearer " .. activeToken,
-			},
+			}),
 			Body = HttpService:JSONEncode(payload),
 		})
 	end)
@@ -1328,10 +1335,10 @@ local function ackCommand(sessionToken: string, cmdId: any, applied: boolean, ms
 		HttpService:RequestAsync({
 			Url = LOOPBACK_BASE .. "/api/studio/ack",
 			Method = "POST",
-			Headers = {
+			Headers = httpHeaders({
 				["Content-Type"] = "application/json",
 				["Authorization"] = "Bearer " .. sessionToken,
-			},
+			}),
 			Body = HttpService:JSONEncode({
 				id = cmdId,
 				applied = applied,
@@ -1349,9 +1356,9 @@ local function pollOnce(sessionToken: string, session: number)
 		return HttpService:RequestAsync({
 			Url = LOOPBACK_BASE .. "/api/studio/next-command",
 			Method = "GET",
-			Headers = {
+			Headers = httpHeaders({
 				["Authorization"] = "Bearer " .. sessionToken,
-			},
+			}),
 		})
 	end)
 	-- A pending bridge request may outlive pairing or a Studio mode change.
@@ -1365,11 +1372,13 @@ local function pollOnce(sessionToken: string, session: number)
 		statusLabel.Text = " [AUTH] Invalid session token — paste token & click Pair"
 		return
 	end
-	if not resp.Success or resp.Body == "" then
+	-- Body is nil on some failures, not only an empty string.
+	local body = resp.Body
+	if not resp.Success or body == nil or body == "" then
 		return
 	end
 	local decodedOk, cmd = pcall(function()
-		return HttpService:JSONDecode(resp.Body)
+		return HttpService:JSONDecode(body)
 	end)
 	if not decodedOk or type(cmd) ~= "table" then
 		return
@@ -1483,10 +1492,10 @@ local logConn = LogService.MessageOut:Connect(function(message: string, _msgType
 		HttpService:RequestAsync({
 			Url = LOOPBACK_BASE .. endpoint,
 			Method = "POST",
-			Headers = {
+			Headers = httpHeaders({
 				["Content-Type"] = "application/json",
 				["Authorization"] = "Bearer " .. activeToken,
-			},
+			}),
 			Body = jsonBody,
 		})
 	end)
