@@ -139,6 +139,9 @@ pub(crate) struct Dispatch {
     pub registrars: Vec<String>,
     /// Actions registered in the dispatcher's own script (`handlers.Buy = fn`).
     pub local_actions: usize,
+    /// The allow-list checked before the dispatch (`NetContracts.Intents`), and the
+    /// Roblox path of the ModuleScript its first segment is bound to, if required.
+    pub gate: Option<(String, Option<String>)>,
 }
 
 /// A function that registers actions into a dispatch table, and the remote they
@@ -825,6 +828,11 @@ impl<'a> ScriptIndex<'a> {
             let Some(table) = dispatch_table(body.block(), &client) else {
                 continue;
             };
+            let gate = crate::gates::allow_gate(body.block(), &client, &table).map(|list| {
+                let root = list.split('.').next().unwrap_or(&list);
+                let module = (root != list).then(|| self.imports.get(root).cloned()).flatten();
+                (list, module)
+            });
             let remote = site
                 .surface
                 .clone()
@@ -861,6 +869,7 @@ impl<'a> ScriptIndex<'a> {
                 remote,
                 registrars,
                 local_actions,
+                gate,
             });
         }
         // An entry registered both ways (a registrar call that also appears as a

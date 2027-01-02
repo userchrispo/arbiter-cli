@@ -7,6 +7,7 @@ use ast_taint::{AstRule, HandlerSpan};
 mod ast_outcome;
 mod ast_rules;
 mod directory;
+mod gates;
 mod parse_guard;
 mod waivers;
 
@@ -556,6 +557,7 @@ pub fn scan_project_with_diff(
         let spans = analyze_script(script, graph, &registrars, &mut raw_findings);
         handler_spans.insert(script.id.clone(), spans);
     }
+    demote_unlisted_actions(graph, &handler_spans, &mut raw_findings);
     let unresolved_dispatchers = add_action_surfaces(graph, &handler_spans, &mut remotes);
     check_competing_receipts(graph, &mut raw_findings);
     check_competing_invoke_callbacks(graph, &mut raw_findings);
@@ -710,6 +712,64 @@ fn check_competing_invoke_callbacks(graph: &ProjectGraph, findings: &mut Vec<Fin
                 ast_verified: false,
             });
         }
+    }
+}
+
+/// Reports findings in an action that the dispatcher's allow-list leaves out as Info:
+/// the dispatcher returns before looking the action up, so no client can reach it.
+/// Only lists that resolve to string literals count (see `gates`).
+fn demote_unlisted_actions(
+    graph: &ProjectGraph,
+    handler_spans: &HashMap<String, Vec<HandlerSpan>>,
+    findings: &mut [Finding],
+) {
+    // remote -> (list name, entries)
+    let mut allowed: HashMap<String, (String, HashSet<String>)> = HashMap::new();
+    for script in &graph.scripts {
+        let Some(spans) = handler_spans.get(&script.id) else {
+            continue;
+        };
+        for d in spans.iter().filter_map(|s| s.dispatch.as_ref()) {
+            let Some((list, module)) = &d.gate else {
+                continue;
+            };
+            let module_of = |_: &str| module.as_deref().and_then(|m| module_source(graph, m));
+            if let Some(entries) = gates::resolve_list(&script.source, list, &module_of) {
+                allowed.insert(d.remote.clone(), (list.clone(), entries.into_iter().collect()));
+            }
+        }
+    }
+    if allowed.is_empty() {
+        return;
+    }
+    for f in findings.iter_mut() {
+        if f.severity == Severity::Info {
+            continue;
+        }
+        let Some(action) = handler_spans.get(&f.script_id).and_then(|spans| {
+            spans
+                .iter()
+                .filter(|s| s.start_line <= f.line && f.line <= s.end_line)
+                .find_map(|s| s.action.as_deref())
+        }) else {
+            continue;
+        };
+        let Some((remote, name)) = action.split_once(':') else {
+            continue;
+        };
+        let Some((list, entries)) = allowed.get(remote) else {
+            continue;
+        };
+        if entries.contains(name) {
+            continue;
+        }
+        f.message = format!(
+            "Unreachable today: the {remote} dispatcher only runs actions listed in {list}, and {name} is not on it. {} It becomes {} if {name} is added to {list}.",
+            f.message,
+            f.severity.as_str(),
+        );
+        f.severity = Severity::Info;
+        f.remaining_taint.push("NOT_ON_ALLOW_LIST".into());
     }
 }
 
@@ -4032,6 +4092,59 @@ end)
         assert!(rows.contains(&("Intent:Buy".into(), SurfaceStatus::Vulnerable)));
         assert!(rows.contains(&("Intent:Equip".into(), SurfaceStatus::VerifiedSafe)));
         assert_eq!(report.coverage_ledger.dispatcher_unresolved, 0);
+    }
+
+    #[test]
+    fn actions_missing_from_the_dispatcher_allow_list_are_reported_as_info() {
+        let dispatcher = module(
+            "ps",
+            "ServerScriptService/Server/PlayerService",
+            "local Contracts = require(game:GetService(\"ReplicatedStorage\").Contracts)\n\
+             local PlayerService = {}\n\
+             local intentHandlers = {}\n\
+             function PlayerService.onIntent(action, fn)\n\
+             \x20   intentHandlers[action] = fn\n\
+             end\n\
+             function PlayerService.init()\n\
+             \x20   local intent = Net.remote(\"Intent\")\n\
+             \x20   intent.OnServerEvent:Connect(function(player, action, payload)\n\
+             \x20       if type(action) ~= \"string\" or not table.find(Contracts.Intents, action) then return end\n\
+             \x20       local fn = intentHandlers[action]\n\
+             \x20       if fn then fn(player, payload) end\n\
+             \x20   end)\n\
+             end\n\
+             return PlayerService\n",
+        );
+        let contracts = module(
+            "c",
+            "ReplicatedStorage/Contracts",
+            "local Contracts = { Intents = table.freeze({ \"Buy\" }) }\nreturn table.freeze(Contracts)\n",
+        );
+        let shop = module(
+            "shop",
+            "ServerScriptService/Server/ShopService",
+            "local PlayerService = require(script.Parent.PlayerService)\n\
+             PlayerService.onIntent(\"Buy\", function(player, qty)\n\
+             \x20   player:SetAttribute(\"Cash\", player:GetAttribute(\"Cash\") - 500 * qty)\n\
+             end)\n\
+             PlayerService.onIntent(\"Sell\", function(player, qty)\n\
+             \x20   player:SetAttribute(\"Cash\", player:GetAttribute(\"Cash\") + 500 * qty)\n\
+             end)\n",
+        );
+        let report = scan_project(&graph_of(vec![dispatcher, contracts, shop]));
+        let arb001: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "ARB-001")
+            .map(|f| (f.line, f.severity))
+            .collect();
+        // Buy is on the list: full severity. Sell is not: the dispatcher drops it.
+        assert_eq!(arb001, vec![(3, Severity::Critical), (6, Severity::Info)]);
+        let sell = report.findings.iter().find(|f| f.line == 6).unwrap();
+        assert!(sell.message.starts_with("Unreachable today"), "{}", sell.message);
+        let rows = ledger_rows(&report);
+        assert!(rows.contains(&("Intent:Buy".into(), SurfaceStatus::Vulnerable)));
+        assert!(!rows.contains(&("Intent:Sell".into(), SurfaceStatus::Vulnerable)));
     }
 
     #[test]
