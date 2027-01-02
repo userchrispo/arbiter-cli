@@ -35,7 +35,16 @@ local SCRIPT_CLASSES = { Script = true, LocalScript = true, ModuleScript = true 
 local SIGNALS = { MouseButton1Click = true, FocusLost = true, OnServerEvent = true, MouseClick = true }
 
 local function newInstance(className, name)
-	local props = { Name = name or className, ClassName = className, children = {}, changed = {} }
+	local props = {
+		Name = name or className,
+		ClassName = className,
+		children = {},
+		changed = {},
+		-- GUI layout reads these; the values only need to be plausible.
+		AbsoluteSize = { X = 800, Y = 600 },
+		AbsolutePosition = { X = 0, Y = 0 },
+		TextBounds = { X = 100, Y = 20 },
+	}
 	local inst = {}
 	local methods = {}
 	function methods:GetChildren()
@@ -222,13 +231,26 @@ function Mock.newStudio(opts)
 
 	local run = {}
 	function run:IsEdit()
-		return true
+		return opts.playtest ~= true
 	end
 	function run:IsServer()
 		return true
 	end
 	function run:IsClient()
 		return false
+	end
+	function run:IsStudio()
+		return true
+	end
+	function run:IsRunning()
+		return false
+	end
+	function run:IsRunMode()
+		return false
+	end
+	run.Heartbeat = newSignal()
+	function run:GetPropertyChangedSignal(_prop)
+		return newSignal()
 	end
 	services.RunService = run
 

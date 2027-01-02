@@ -34,6 +34,14 @@ type Instance = {
 type LuaSourceContainer = Instance;
 type Player = Instance;
 type ProximityPrompt = Instance;
+type GuiObject = Instance;
+type Frame = Instance;
+type ScrollingFrame = Instance;
+type TextLabel = Instance;
+type TextButton = Instance;
+type TextBox = Instance;
+type Stats = Instance;
+type Color3 = { R: number, G: number, B: number };
 
 type Secret = { _secret: boolean };
 type HttpRequestOptions = {
@@ -85,6 +93,10 @@ type RunService = {
 	IsClient: (self: RunService) -> boolean,
 	IsStudio: (self: RunService) -> boolean,
 	IsRunning: (self: RunService) -> boolean,
+	IsRunMode: (self: RunService) -> boolean,
+	Heartbeat: RBXScriptSignal<number>,
+	GetPropertyChangedSignal: (self: RunService, property: string) -> RBXScriptSignal<>,
+	[string]: any,
 };
 type DataModel = {
 	Name: string,
@@ -104,6 +116,7 @@ type DataModel = {
 		& ((self: DataModel, name: "ProximityPromptService") -> ProximityPromptService)
 		& ((self: DataModel, name: "RunService") -> RunService)
 		& ((self: DataModel, name: "ScriptEditorService") -> ScriptEditorService)
+		& ((self: DataModel, name: "Stats") -> Stats)
 		& ((self: DataModel, name: string) -> Instance),
 	[string]: any,
 };
@@ -140,3 +153,4 @@ local Enum: any = nil;
 local DockWidgetPluginGuiInfo: any = nil;
 local UDim2: any = nil;
 local Color3: any = nil;
+local UDim: any = nil;

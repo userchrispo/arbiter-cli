@@ -34,7 +34,7 @@ checked="$work/ArbiterPlugin.server.luau"
 # The trailing print marks the stub globals as used for the unused-local lint.
 {
 	cat "$shim"
-	echo "print(game, workspace, plugin, task, Instance, Enum, DockWidgetPluginGuiInfo, UDim2, Color3)"
+	echo "print(game, workspace, plugin, task, Instance, Enum, DockWidgetPluginGuiInfo, UDim2, Color3, UDim)"
 } > "$work/roblox-shim.luau"
 if ! (cd "$work" && "$analyze" --mode=strict "roblox-shim.luau" && "$analyze" --mode=strict --solver=old "roblox-shim.luau"); then
 	echo "roblox-shim.luau has errors" >&2

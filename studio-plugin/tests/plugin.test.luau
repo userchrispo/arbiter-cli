@@ -38,29 +38,35 @@ local function boot(opts)
 		studio.Enum,
 		studio.ctor,
 		studio.ctor,
+		studio.ctor,
 		studio.ctor
 	)
-	local function child(className, text)
-		for _, c in ipairs(studio.widget:GetChildren()) do
-			if c.ClassName == className and (text == nil or c.Text == text) then
+	-- The widget nests its controls, so find them by instance name.
+	local function named(name)
+		for _, c in ipairs(studio.widget:GetDescendants()) do
+			if c.Name == name then
 				return c
 			end
 		end
-		error("no " .. className)
+		error("no " .. name)
 	end
 	studio.status = function()
-		return child("TextLabel").Text
+		return named("Status").Text
+	end
+	studio.tokenBox = function()
+		return named("Token")
 	end
 	studio.pair = function(token)
-		child("TextBox").Text = token
-		child("TextButton", "Pair").MouseButton1Click:Fire()
+		named("Token").Text = token
+		named("Pair").MouseButton1Click:Fire()
 	end
 	return studio
 end
 
--- Boots a paired plugin with the widget open and no requests recorded yet.
+-- Boots a plugin with the widget open, pairs it, and clears the recorded requests.
 local function paired()
-	local studio = boot({ settings = { ArbiterSessionToken = "tok" }, widgetEnabled = true })
+	local studio = boot({ widgetEnabled = true })
+	studio.pair("tok")
 	table.clear(studio.requests)
 	return studio
 end
@@ -75,8 +81,12 @@ local PATCHED = "local x = 2\nreturn x\n"
 
 -- Polling and connection state -------------------------------------------------
 
-test("restored open widget with a saved token starts polling", function()
+test("a remembered token waits for Pair before any request", function()
 	local studio = boot({ settings = { ArbiterSessionToken = "tok" }, widgetEnabled = true })
+	eq(studio.tokenBox().Text, "tok", "token filled in")
+	eq(studio:liveLoops(), 0, "no poll loop before Pair")
+	eq(#studio.requests, 0, "no requests before Pair")
+	studio.pair("tok")
 	eq(studio:liveLoops(), 1, "poll loops")
 	eq(#studio:posts("/api/studio/next-command"), 1, "first poll")
 	eq(studio.requests[1].Headers.Authorization, "Bearer tok", "auth header")
@@ -84,7 +94,8 @@ test("restored open widget with a saved token starts polling", function()
 end)
 
 test("closed widget does not poll; toolbar opens it and closing stops the loop", function()
-	local studio = boot({ settings = { ArbiterSessionToken = "tok" } })
+	local studio = boot()
+	studio.pair("tok")
 	eq(#studio.requests, 0, "no polls while closed")
 	studio.button.Click:Fire()
 	eq(studio:liveLoops(), 1, "loop after opening")
@@ -92,6 +103,15 @@ test("closed widget does not poll; toolbar opens it and closing stops the loop",
 	studio:tick()
 	eq(studio:liveLoops(), 0, "loop exits after closing")
 	eq(studio.button.active, false, "toolbar button inactive")
+end)
+
+test("a widget reopened without the toolbar resumes polling for a paired token", function()
+	local studio = paired()
+	studio.widget.Enabled = false
+	studio:tick()
+	eq(studio:liveLoops(), 0, "loop exits after closing")
+	studio.widget.Enabled = true
+	eq(studio:liveLoops(), 1, "loop after reopening")
 end)
 
 test("reopening quickly never runs two poll loops", function()
@@ -358,7 +378,7 @@ test("nonces of the three harness slots are all accepted and persisted", functio
 	assert(stored.redteam and stored.redteam ~= stored.collusion, "redteam nonce stored separately")
 
 	-- A playtest starts a fresh plugin copy that reads the stored nonces.
-	local playCopy = boot({ settings = studio.settings })
+	local playCopy = boot({ settings = studio.settings, playtest = true })
 	playCopy.services.LogService.MessageOut:Fire("[Arbiter RedTeam:" .. stored.redteam .. "] RESULTS_JSON={}")
 	playCopy.services.LogService.MessageOut:Fire("[Arbiter RedTeam:" .. stored.collusion .. "] RESULTS_JSON={}")
 	eq(#playCopy:posts("/api/studio/redteam-result"), 2, "both forwarded")
@@ -402,9 +422,10 @@ end)
 
 test("legacy shared nonce works until every slot is reinstalled", function()
 	local studio = boot({
-		settings = { ArbiterSessionToken = "tok", ArbiterRedTeamNonce = "legacy-nonce" },
+		settings = { ArbiterRedTeamNonce = "legacy-nonce" },
 		widgetEnabled = true,
 	})
+	studio.pair("tok")
 	local log = studio.services.LogService.MessageOut
 	log:Fire("[Arbiter RedTeam:legacy-nonce] RESULTS_JSON={}")
 	eq(#studio:posts("/api/studio/redteam-result"), 1, "legacy forwarded")
@@ -422,7 +443,13 @@ test("legacy shared nonce works until every slot is reinstalled", function()
 end)
 
 test("no token means harness output is not forwarded", function()
-	local studio = boot({ settings = { ArbiterHarnessNonces = { redteam = "n1" } } })
+	local studio = boot({ settings = { ArbiterHarnessNonces = { redteam = "n1" } }, playtest = true })
+	studio.services.LogService.MessageOut:Fire("[Arbiter RedTeam:n1] RESULTS_JSON={}")
+	eq(#studio.requests, 0, "requests")
+end)
+
+test("in edit mode a remembered token forwards nothing until Pair", function()
+	local studio = boot({ settings = { ArbiterSessionToken = "tok", ArbiterHarnessNonces = { redteam = "n1" } } })
 	studio.services.LogService.MessageOut:Fire("[Arbiter RedTeam:n1] RESULTS_JSON={}")
 	eq(#studio.requests, 0, "requests")
 end)

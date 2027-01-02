@@ -15,7 +15,7 @@ trap 'rm -rf "$work"' EXIT
 	echo "local Mock = (function()"
 	cat "$here/mock-studio.luau"
 	echo "end)()"
-	echo "local function loadPlugin(game, workspace, plugin, task, Instance, Enum, DockWidgetPluginGuiInfo, UDim2, Color3)"
+	echo "local function loadPlugin(game, workspace, plugin, task, Instance, Enum, DockWidgetPluginGuiInfo, UDim2, Color3, UDim)"
 	tail -n +2 "$here/../ArbiterPlugin.server.luau"
 	echo "end"
 	cat "$here/plugin.test.luau"

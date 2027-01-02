@@ -15,9 +15,14 @@ reference for the client side. The host is not part of this repository.
   `[AUTH]` and keeps polling. It shows `[CONNECTED]` again after the next
   answer that is not a 401.
 - Bodies are JSON (`Content-Type: application/json`).
-- The plugin only polls while Studio is in edit mode (`RunService:IsEdit()`)
-  and the widget is open, once every 1.5 s. That includes a widget that Studio
-  reopens on its own when it restores the last layout.
+- The plugin only polls while Studio is in edit mode (`RunService:IsEdit()`),
+  the widget is open and the user has clicked **Pair** in this Studio session,
+  once every 1.5 s. A remembered token is filled into the box but starts no
+  request until Pair. After Pair, polling resumes whenever the widget reopens,
+  by the toolbar button or by Studio itself.
+- A playtest runs its own copy of the plugin. That copy never polls. It only
+  forwards harness result lines (see below) with the remembered token, and only
+  for nonces that a paired edit session installed.
 
 ## Endpoints
 
