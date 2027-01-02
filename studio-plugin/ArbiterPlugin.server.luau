@@ -226,8 +226,8 @@ local beforeNumber, beforeInfo, beforeLabel, beforeDot, beforeRoot = metric(0, "
 local nowNumber, nowInfo, nowLabel, nowDot, nowRoot = metric(1, "After", blue)
 local split = block(rail, "Rule", 0, 0, lineColor)
 box(split, 0, 134, 1, 67, 0.5)
-local chartTitle = label(results, "ChartTitle", 0, 26, "When did the game slow down?", 18, ink, bold)
-local chartHelp = label(results, "How to read", 29, 34, "Taller bars mean longer waits. Try to stay below the dashed line.", 13, muted)
+label(results, "ChartTitle", 0, 26, "When did the game slow down?", 18, ink, bold)
+label(results, "How to read", 29, 34, "Taller bars mean longer waits. Try to stay below the dashed line.", 13, muted)
 local plot = block(results, "Chart", 0, 0, bg)
 local scaleText: {TextLabel} = {}
 local grid: {Frame} = {}
@@ -431,16 +431,16 @@ local function compareCaptures(before: Summary, after: Summary)
 	local direction = if faster then 1 else -1
 	local spike = math.round((after.worst - before.worst) * 1000) / 1000
 	local conflicting = if direction * spike >= 0.01 then
-		(if faster then "The longest wait grew." else "The longest wait shrank.")
-	elseif direction * math.round((after.p50 - before.p50) * 1000) >= 10 then
-		(if faster then "The typical gap grew." else "The typical gap shrank.")
-	elseif direction * math.round((after.p99 - before.p99) * 1000) >= 10 then
-		(if faster then "The 99% mark rose." else "The 99% mark fell.")
-	elseif direction * (after.severe * before.n - before.severe * after.n) > 0 then
-		(if faster then "Gaps over 33.34 ms were more common." else "Gaps over 33.34 ms were less common.")
-	elseif direction * (after.over * before.n - before.over * after.n) > 0 then
-		(if faster then "Gaps over 16.67 ms were more common." else "Gaps over 16.67 ms were less common.")
-	else nil
+			(if faster then "The longest wait grew." else "The longest wait shrank.")
+		elseif direction * math.round((after.p50 - before.p50) * 1000) >= 10 then
+			(if faster then "The typical gap grew." else "The typical gap shrank.")
+		elseif direction * math.round((after.p99 - before.p99) * 1000) >= 10 then
+			(if faster then "The 99% mark rose." else "The 99% mark fell.")
+		elseif direction * (after.severe * before.n - before.severe * after.n) > 0 then
+			(if faster then "Gaps over 33.34 ms were more common." else "Gaps over 33.34 ms were less common.")
+		elseif direction * (after.over * before.n - before.over * after.n) > 0 then
+			(if faster then "Gaps over 16.67 ms were more common." else "Gaps over 16.67 ms were less common.")
+		else nil
 	if math.abs(delta) >= 0.01 then
 		local shift = string.format("The 95%% mark %s %.2f ms.", if faster then "fell" else "rose", math.abs(delta))
 		if conflicting then
@@ -1041,7 +1041,10 @@ local function attachAdvice()
 		question.SelectionStart = 1
 	end)
 	connect.MouseButton1Click:Connect(function()
-		if session == "" then request(true) return end
+		if session == "" then
+			request(true)
+			return
+		end
 		ticket += 1
 		busy, session, provider, answer.Text = false, "", "", ""
 		status.Text = "Disconnected. End the session in the app to invalidate the code."
@@ -1055,7 +1058,7 @@ local function attachAdvice()
 		if page.Visible then close() end
 	end
 end
-local openAdvisor, resetAdvisor = attachAdvice()
+local _openAdvisor, resetAdvisor = attachAdvice()
 
 widget:GetPropertyChangedSignal("Enabled"):Connect(function()
 	if not widget.Enabled then resetAdvisor() end
